@@ -1263,7 +1263,15 @@ int Run(HINSTANCE instance,void* sandbox) {
         /* Native view: its own child window is shown and the page's child window is hidden (below); the window follows the host window's size. */
         if(native_child){
           RECT area{};if(GetClientRect(hwnd,&area)&&area.right>0&&area.bottom>0){RECT mine{};GetClientRect(native_child,&mine);if(mine.right!=area.right||mine.bottom!=area.bottom)SetWindowPos(native_child,HWND_TOP,0,0,area.right,area.bottom,SWP_NOACTIVATE);}
-          if(tc_on!=tc_applied){tc_applied=tc_on;ShowWindow(native_child,tc_on?SW_SHOW:SW_HIDE);if(tc_on)SetWindowPos(native_child,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);}
+          if(tc_on!=tc_applied){
+            tc_applied=tc_on;
+            if(!tc_on){
+              native_drag=false;
+              if(GetCapture()==native_child)ReleaseCapture();
+            }
+            ShowWindow(native_child,tc_on?SW_SHOW:SW_HIDE);
+            if(tc_on)SetWindowPos(native_child,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+          }
         }
 #endif
         if(child&&page_hidden!=child_hidden) {

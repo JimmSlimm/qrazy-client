@@ -111,6 +111,7 @@ int matchOp(QcMatchOp op, double a, double b, double c, std::string_view text) {
   return text.size() <= 255 ? qc_ses_match(op, in, text.data(), int(text.size())) : -1;
 }
 int matchHud(QcHudFrame& out) { return qc_ses_hud(&out); }
+int matchHudKeys(int followed) { return qc_ses_hud_keys(followed); }
 #endif
 
 }  // namespace nc

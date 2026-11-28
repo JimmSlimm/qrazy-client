@@ -27,6 +27,7 @@ static CoreNet g_net;
 const CoreNet& coreNet() { return g_net; }
 static decltype(&qc_ses_match) g_match = nullptr;
 static decltype(&qc_ses_hud) g_hud = nullptr;
+static decltype(&qc_ses_hud_keys) g_hudKeys = nullptr;
 static long long g_build = 0;
 static constexpr size_t kMaxCoreBytes = 64 * 1024 * 1024;
 #if defined(NC_WINDOWS)
@@ -41,6 +42,7 @@ int matchOp(QcMatchOp op, double a, double b, double c, std::string_view text) {
   return coreHasMatchHud() && text.size() <= 255 ? g_match(op, in, text.data(), int(text.size())) : -1;
 }
 int matchHud(QcHudFrame& out) { return coreHasMatchHud() ? g_hud(&out) : -1; }
+int matchHudKeys(int followed) { return g_hudKeys ? g_hudKeys(followed) : -1; }
 
 // qrazy_core-<digits>-<64 lowercase hex>.<dll|so>
 static bool parseName(const std::string& n, CoreCandidate& c) {
@@ -94,6 +96,7 @@ bool loadCore(const std::vector<std::string>& dirs, const std::string& devPath, 
 #endif
     g_match = reinterpret_cast<decltype(g_match)>(symbol("qc_ses_match"));
     g_hud = reinterpret_cast<decltype(g_hud)>(symbol("qc_ses_hud"));
+    g_hudKeys = reinterpret_cast<decltype(g_hudKeys)>(symbol("qc_ses_hud_keys"));
     CoreNet net;
     net.in = reinterpret_cast<decltype(net.in)>(symbol("qc_ses_net_in"));
     net.out = reinterpret_cast<decltype(net.out)>(symbol("qc_ses_net_out"));

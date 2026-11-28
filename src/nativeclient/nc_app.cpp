@@ -493,6 +493,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   std::string watchedKeysSender;
   uint32_t watchedKeys = 0;
   unsigned watchedKeysGeneration = 0;
+  const bool coreProvidesHudKeys = nc::matchHudKeys(0) >= 0;
   double slickCheckAt = 0;
   bool slickBelow = false;
   std::map<int, int> gunHandle;
@@ -694,11 +695,12 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     if (networkMatch) {
       hub.fact(QC_NET_WATCH_VIEW, followN < 0, g_watchPaused || suspended || g_input.typing.load());
       hub.service([&](int bits, const std::string& text) {
-        if (!(bits & QC_NET_FOLLOW_STATE) &&
-            (!(bits & QC_NET_FOLLOW_SOUND) || !sessionAudio || followN <= 0)) return;
+        const bool watchedSound = (bits & QC_NET_FOLLOW_SOUND) && sessionAudio && followN > 0;
+        const bool legacyWatchedState = (bits & QC_NET_FOLLOW_STATE) && !coreProvidesHudKeys;
+        if (!watchedSound && !legacyWatchedState) return;
         nc::J message;
         if (!nc::parseJson(text, message)) return;
-        if (bits & QC_NET_FOLLOW_SOUND) {
+        if (watchedSound) {
           nc::watchedSound(message, followN);
         } else if (message.str("type") == "keys") {
           const double mask = message.num("k", -1);
@@ -1385,8 +1387,12 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         if (optSim && haveHud) {
           uint32_t hudKeys = heldMask;
           if (followN >= 0) {
-            hudKeys = following && watchedKeysGeneration == hub.generation() &&
-                      nc::isFollowedSender(followN, watchedKeysSender) ? watchedKeys : 0;
+            hudKeys = 0;
+            if (following) {
+              if (coreProvidesHudKeys) hudKeys = static_cast<uint32_t>(nc::matchHudKeys(followN));
+              else if (watchedKeysGeneration == hub.generation() &&
+                       nc::isFollowedSender(followN, watchedKeysSender)) hudKeys = watchedKeys;
+            }
           }
           const double* feet = followN < 0 ? cur.pos : following && !(followPose.flags & (4 | 8)) ? followPose.pos : nullptr;
           if (!feet) {

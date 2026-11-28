@@ -197,6 +197,7 @@ typedef struct QcHudFrame {
   QcHud numbers; // local-player live HUD values, in the existing qc_sim_hud layout
 } QcHudFrame;
 int qc_ses_hud(QcHudFrame* out);  // 0 on success, -1 for null. Raw values for the existing HUD recipes.
+int qc_ses_hud_keys(int followed);  // Watched movement bits 0-5 for the current hub follow. Pass the POV peer number, or <=0 outside POV.
 
 const double* qc_sim_out(void);          // the 50 doubles the last tick produced (position, velocity, crouched at 13, ...)
 int qc_sim_weapon_held(void);

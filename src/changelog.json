@@ -1,6 +1,17 @@
 {
   "releases": [
     {
+      "version": "0.6.4",
+      "date": "2026-11-28",
+      "added": [],
+      "changed": [],
+      "fixed": [
+        "Fixed missing movement keys for the player you're watching in native POV.",
+        "Mouse button binds work again while watching a player in native POV.",
+        "Fixed menu clicks, including Disconnect, after opening the Windows native menu from spectator POV."
+      ]
+    },
+    {
       "version": "0.6.3",
       "date": "2026-11-28",
       "added": [],

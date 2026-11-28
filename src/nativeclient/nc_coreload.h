@@ -30,6 +30,7 @@ void* coreModule();   // the loaded library (windows: HMODULE), for the delay-lo
 bool coreHasMatchHud();
 int matchOp(QcMatchOp op, double a = 0, double b = 0, double c = 0, std::string_view text = {});
 int matchHud(QcHudFrame& out);
+int matchHudKeys(int followed);  // -1 if the optional core export is unavailable.
 
 // Background retrieval of a newer core from the selected channel.
 void startCoreUpdate(const std::string& cacheDir, bool staging, int interfaceVersion);

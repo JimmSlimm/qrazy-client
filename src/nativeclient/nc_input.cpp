@@ -236,19 +236,21 @@ bool Input::handle(UINT msg, WPARAM w, LPARAM l) {
   switch (msg) {
     case WM_INPUT: {
       if (gate_ && !gate_()) return true;   // embedded and not the active view: raw input is ignored
-      if (!captured_ && !rawKeys_) return false;
+      if (!captured_ && !rawKeys_ && !followingPov.load()) return false;
       alignas(8) uint8_t buf[64]; UINT size = sizeof buf;
       if (GetRawInputData((HRAWINPUT)l, RID_INPUT, buf, &size, sizeof(RAWINPUTHEADER)) == (UINT)-1) return true;
       const RAWINPUT* ri = (const RAWINPUT*)buf;
       if (ri->header.dwType == RIM_TYPEKEYBOARD && rawKeys_) { const RAWKEYBOARD& k = ri->data.keyboard; keyScan(k.VKey == VK_PAUSE ? 0x245 : (k.MakeCode | ((k.Flags & RI_KEY_E0) ? 0x100 : 0)), !(k.Flags & RI_KEY_BREAK), false, 0); return true; }
       if (ri->header.dwType == RIM_TYPEMOUSE && !(ri->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
-        const bool free = mouseFree();   // the mouse is free (cursor shown): no look, no clicks, no wheel into the game
+        const bool uiMouse = uiWantsMouse();
+        const bool look = !uiMouse && !followingPov.load();
         const int64_t at = qpcNow();
-        if (!free) motion(ri->data.mouse.lLastX, ri->data.mouse.lLastY, at);
+        if (look) motion(ri->data.mouse.lLastX, ri->data.mouse.lLastY, at);
         const USHORT bf = ri->data.mouse.usButtonFlags;
         static const struct { USHORT down, up; int dom; } buttons[] = {{RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, 0}, {RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP, 1}, {RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, 2}, {RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP, 3}, {RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, 4}};
-        for (const auto& bt : buttons) { if ((bf & bt.down) && !free) mouseButton(bt.dom, true, at); if (bf & bt.up) mouseButton(bt.dom, false, at); }   // a release still arrives when the mouse is free
-        if ((bf & RI_MOUSE_WHEEL) && !free) { const short delta = (short)ri->data.mouse.usButtonData; wheel(double(delta) / WHEEL_DELTA, at); }
+        // POV keeps the cursor free while still accepting the spectator's button binds.
+        for (const auto& bt : buttons) { if ((bf & bt.down) && !uiMouse) mouseButton(bt.dom, true, at); if (bf & bt.up) mouseButton(bt.dom, false, at); }
+        if ((bf & RI_MOUSE_WHEEL) && look) { const short delta = (short)ri->data.mouse.usButtonData; wheel(double(delta) / WHEEL_DELTA, at); }
       }
       return true;
     }
@@ -277,7 +279,7 @@ bool Input::onSdlEvent(const SDL_Event& e) {
     case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: return keyScan((int)e.key.scancode, e.type == SDL_EVENT_KEY_DOWN, e.key.repeat, (int64_t)e.key.timestamp);
     case SDL_EVENT_MOUSE_MOTION: if (!captured_ || mouseFree()) return false; motion(e.motion.xrel, e.motion.yrel, (int64_t)e.motion.timestamp); return true;   // relative mode: the raw device motion
     case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP: { const int dom = e.button.button == SDL_BUTTON_LEFT ? 0 : e.button.button == SDL_BUTTON_MIDDLE ? 1 : e.button.button == SDL_BUTTON_RIGHT ? 2 : e.button.button == SDL_BUTTON_X1 ? 3 : e.button.button == SDL_BUTTON_X2 ? 4 : -1;
-      if (dom < 0) return false; const bool down = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN; const bool gameMouse = captured_ && !mouseFree(); if (!down || gameMouse) mouseButton(dom, down, (int64_t)e.button.timestamp); return gameMouse; }
+      if (dom < 0) return false; const bool down = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN; const bool gameMouse = (captured_ || followingPov.load()) && !uiWantsMouse(); if (!down || gameMouse) mouseButton(dom, down, (int64_t)e.button.timestamp); return gameMouse; }
     case SDL_EVENT_MOUSE_WHEEL: if (!captured_ || mouseFree()) return false; wheel(e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y, (int64_t)e.wheel.timestamp); return true;
     case SDL_EVENT_WINDOW_FOCUS_LOST: tabEdge = 2; releaseAllKeys(); setCapture(false); return false;
   }
