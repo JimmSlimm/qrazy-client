@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define QC_INTERFACE_VERSION 11   // 11: the hub wire codec qc_wire_* (state / peer frames, stateless) and the peer table qc_peer_* / qc_track_point (peer clock, interpolation, node poses, plate data, the send window; research/PEERS-IN-CORE-DESIGN.md); 10: qc_dry_cues (the sounds of other players' / recorded shots, the browser's soundDryCues); 9: the dry shot queries qc_dry_* (peer hitscan / missile flights / hook fire, mover override); 8: the !showtriggers overlay (render_core.h rc_trigger_overlay, rc_trigger_styles; a model record material may ask for REPEAT wrapping)
+#define QC_INTERFACE_VERSION 12   // 12: qc_sim_trail_push / qc_sim_trail_clear for followed players; 11: the hub wire codec and peer table; 10: qc_dry_cues; 9: dry shot queries; 8: trigger overlay
 
 #ifdef __cplusplus
 extern "C" {
@@ -36,7 +36,7 @@ enum {
 // flags=SPECIAL for the special pack. WR_CLIP bit 0 bypasses funnySounds (own WR and preview).
 // MUTE: flags bit 0 active, bit 1 chat open, bit 2 multiplayer. PEERS: gain=now after qc_peer_fx_frame.
 // RESET: clear chat/vote/funny dedup for a new connection. FOLLOW: relayed normalized QcCue;
-// FOLLOW_FLIGHT: flags bit 0 thrust on. FOLLOW_END: clears followed-player loop.
+// FOLLOW_FLIGHT: flags bit 0 on, bit 1 selects grapple instead of flight. FOLLOW_END: clears both followed-player loops.
 // FOLLOW_DRY: group=dry kind 9 (speaker), 10 (checkpoint) or 11 (effect), emitter=index,
 // flags=POS if applicable, pos=source. FUNNY_STOP: cancel pending and playing clips and reset cooldown.
 // EXPLICIT_VOICE: name is voice/clip. WORLD_MUTE: gain is 0 or 1. WR_CLIP: pos[0] is max seconds.
@@ -306,6 +306,9 @@ int qc_sim_cgaz(QcCgaz* out);
 // The minimap trail: the player's path since the last reset, kept by the sim (a ring of 4096 points: one every 32 units of travel, a NaN pair where the pen lifts after a teleport / jump over 600 units; cleared by a reset or a map load).
 // Copies the newest min(count, maxPoints) points, OLDEST FIRST, as x, z float pairs (scene axes, like qc_sim_out) into out_xz (2 * maxPoints floats) and returns that count. Pass it to text_hud_minimap as trail_xz with trailCount.
 int qc_sim_trail(float* out_xz, int maxPoints);
+// The same ring as qc_sim_trail and the local sim: push a followed player's interpolated scene x,z, and clear on follow changes or the followed run's reset/restart. Local sim ticks also write this ring.
+void qc_sim_trail_push(double x, double z);
+void qc_sim_trail_clear(void);
 
 int qc_sim_event_count(void);
 int qc_sim_event(int index, QcEvent* out);   // 1 and fills out, 0 for no such event

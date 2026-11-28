@@ -4,7 +4,7 @@ parser=argparse.ArgumentParser(description='Prepare an unsigned Linux candidate 
 parser.add_argument('--workspace',required=True);parser.add_argument('--dependencies',required=True)
 parser.add_argument('--version',required=True);parser.add_argument('--sequence',required=True,type=int)
 parser.add_argument('--notes-file',help='Finalized release notes; replaces the packaged CHANGES.txt')
-parser.add_argument('--native-core',type=pathlib.Path,help='Linux interface-11 core to bundle as the startup fallback')
+parser.add_argument('--native-core',type=pathlib.Path,help='Linux interface-12 core to bundle as the startup fallback')
 parser.add_argument('--native-core-manifest',type=pathlib.Path,help='Publisher manifest for the bundled Linux core')
 args=parser.parse_args()
 assert re.fullmatch(r'(0|[1-9][0-9]{0,5})[.](0|[1-9][0-9]{0,5})[.](0|[1-9][0-9]{0,5})',args.version) and args.sequence>0
@@ -21,10 +21,10 @@ if native or args.native_core or args.native_core_manifest:
  manifest=json.loads(args.native_core_manifest.read_text())
  platform=manifest['files']['linux-x64']
  core_build=manifest['build']
- if (manifest['interfaceVersion']!=11 or type(core_build) is not int or not 1<=core_build<10**15
+ if (manifest['interfaceVersion']!=12 or type(core_build) is not int or not 1<=core_build<10**15
      or args.native_core.suffix!='.so' or args.native_core.stat().st_size!=platform['size']
      or sha(args.native_core)!=platform['sha256']):
-  parser.error('The bundled Linux core must match its interface-11 manifest entry')
+  parser.error('The bundled Linux core must match its interface-12 manifest entry')
 target=out/('Qrazy-SDLCEF-linux-x64-'+args.version);target.mkdir() # Refuse rebuilding a used/prepared candidate.
 runtime=target/'runtime';runtime.mkdir();control=target/'updater';control.mkdir()
 cef=pathlib.Path((old/'cef-path.txt').read_text().strip())
@@ -34,6 +34,11 @@ for p in (cef/'Resources').iterdir():
  if p.is_dir():shutil.copytree(p,runtime/p.name)
  else:shutil.copyfile(p,runtime/p.name)
 shutil.copyfile(old/'deps/baseline/sdl/lib/libSDL3.so.0.4.18',runtime/'libSDL3.so.0')
+if native:
+ # A video-only SDL builds and runs, but every native game sound is silently lost.
+ blob=(runtime/'libSDL3.so.0').read_bytes()
+ missing=[n for n in (b'libpulse.so.0',b'libpipewire-0.3.so.0',b'libasound.so.2') if n not in blob]
+ if missing:raise SystemExit('The bundled SDL3 lacks audio backends: '+b', '.join(missing).decode())
 shutil.copyfile(source/'update-notice.cjs',runtime/'update-notice.cjs')
 shutil.copyfile(source/'update-download.cjs',runtime/'update-download.cjs')
 for name in ('bridge.js','desktop_backend.py','SYSTEM-REQUIREMENTS.txt','CHANGES.txt'):shutil.copyfile(linux/name,runtime/name)

@@ -1,5 +1,5 @@
 {
-  "interfaceVersion": 11,
+  "interfaceVersion": 12,
   "files": {
     "render_core.h": {
       "sha256": "7ddc3a4839f8164cc7b80cf1e6f99998820c36f799536b668a2325e61f3853a4",
@@ -22,8 +22,8 @@
       "surface": "2bd41a57e000063a9f05b43fca96aa93bf49743e234a5f2df1e08fed189048ba"
     },
     "qrazy_core_api.h": {
-      "sha256": "123c83590a9ec55805fc011cf846c8947b27e6fccabcf83a6eacf504c5afe018",
-      "surface": "ab2d9968e95dbd83446cf9a98488bfcb4a697805c840253fbbac57d286a692dc"
+      "sha256": "bc752cd94b6586a2be81e1966d8b2f52921359941b3e96caec90a2df69fe65f9",
+      "surface": "cf6f0474222fcfb5ca47acf88a3b714f9a2ff5a1aafdcd6c3e27c160462de6be"
     }
   }
 }

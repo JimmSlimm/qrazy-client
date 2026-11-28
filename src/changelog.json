@@ -1,6 +1,20 @@
 {
   "releases": [
     {
+      "version": "0.6.6",
+      "date": "2026-11-29",
+      "added": [],
+      "changed": [],
+      "fixed": [
+        "Linux: Restored native match sounds in builds with audio-enabled SDL.",
+        "Linux: Fixed the client window disappearing while switching between the game page and a native match.",
+        "Windows: Fixed the native Tab scoreboard sometimes not opening after using a text field.",
+        "Native spectator POV: The minimap now follows the watched player's trail and height.",
+        "Native spectator POV: Restored grapple sounds for the player you are watching.",
+        "Native matches: Fixed the appearance and transparency of other players' weapons and accessories."
+      ]
+    },
+    {
       "version": "0.6.5",
       "date": "2026-11-28",
       "added": [],

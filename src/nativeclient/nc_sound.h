@@ -93,6 +93,9 @@ inline void watchedSound(const J& message, int followed) {
     } else if (const J* flight = item.get("flight"); flight && flight->t == J::Bool) {
       cue.flags = flight->b;
       soundEvent(QC_SOUND_FOLLOW_FLIGHT, cue);
+    } else if (const J* grapple = item.get("grapple"); grapple && grapple->t == J::Bool) {
+      cue.flags = 2 | int(grapple->b);
+      soundEvent(QC_SOUND_FOLLOW_FLIGHT, cue);
     } else {
       const std::string effect = item.str("fx");
       const auto at = std::find(std::begin(effects), std::end(effects), effect);

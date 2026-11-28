@@ -36,7 +36,7 @@ class DesktopWorker {
       } else {
         char bytes[4096];ssize_t count=read(output,bytes,sizeof(bytes));
         if(count<=0){if(count<0&&(errno==EAGAIN||errno==EINTR))continue;return false;}
-        for(ssize_t i=0;i<count;++i){if(bytes[i]=='\n')return i==count-1;if(response.size()>=1500000)return false;response.push_back(bytes[i]);}
+        for(ssize_t i=0;i<count;++i){if(bytes[i]=='\n')return i==count-1;if(response.size()>=12000000)return false;response.push_back(bytes[i]);}
       }
     }
     return false;

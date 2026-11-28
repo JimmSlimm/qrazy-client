@@ -60,10 +60,12 @@ void tc_core_prepare(const char* cacheDir,bool fetch,bool staging);void tc_core_
 void tc_set_sim_out(void (*f)(const char*));static std::mutex native_sim_mutex;static std::vector<std::string> native_sim;static void NativeSimOut(const char* json){std::lock_guard<std::mutex> lock(native_sim_mutex);if(native_sim.size()<64)native_sim.push_back(json);}   /* sim events for the page's HUD texts, queued from the render thread */
 void tc_log(const char* message);
 static void SendNativeShortcut(CefRefPtr<CefBrowserHost> host,bool tab,bool down){
+  // Native text fields consume Tab before this point. Do not send gameplay Tab
+  // to a stale focused page input, where the game's controls would ignore it.
   const UINT vk=tab?VK_TAB:VK_ESCAPE;
   const char* code=tab?"Tab":"Escape";
   const bool shift=(GetAsyncKeyState(VK_SHIFT)&0x8000)!=0,ctrl=(GetAsyncKeyState(VK_CONTROL)&0x8000)!=0,alt=(GetAsyncKeyState(VK_MENU)&0x8000)!=0;
-  char js[900];std::snprintf(js,sizeof js,"(function(){const e=new KeyboardEvent('%s',{code:'%s',key:'Unidentified',keyCode:%u,which:%u,shiftKey:%s,ctrlKey:%s,altKey:%s,bubbles:true,cancelable:true,composed:true});const c=document.querySelector('#qconsole.open .qcon-input'),w=document.getElementById('chat-input-wrap'),t=c||(w&&!w.hidden?document.getElementById('chat-input'):null)||document.activeElement||document;if(t!==document&&t.focus&&document.activeElement!==t)t.focus();t.dispatchEvent(e);})()",down?"keydown":"keyup",code,static_cast<unsigned>(vk),static_cast<unsigned>(vk),shift?"true":"false",ctrl?"true":"false",alt?"true":"false");host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(js,"qrazy-native-key",0);
+  char js[900];std::snprintf(js,sizeof js,"(function(){const e=new KeyboardEvent('%s',{code:'%s',key:'Unidentified',keyCode:%u,which:%u,shiftKey:%s,ctrlKey:%s,altKey:%s,bubbles:true,cancelable:true,composed:true});const c=document.querySelector('#qconsole.open .qcon-input'),w=document.getElementById('chat-input-wrap'),t=%s?document:(c||(w&&!w.hidden?document.getElementById('chat-input'):null)||document.activeElement||document);if(t!==document&&t.focus&&document.activeElement!==t)t.focus();t.dispatchEvent(e);})()",down?"keydown":"keyup",code,static_cast<unsigned>(vk),static_cast<unsigned>(vk),shift?"true":"false",ctrl?"true":"false",alt?"true":"false",tab?"true":"false");host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(js,"qrazy-native-key",0);
 }
 void tc_board(const char* json);void tc_settings(const char* json);void tc_hud(const char* json);static std::atomic<int> native_tab_edge{0};static void NativeTab(bool down){native_tab_edge=down?1:2;}   /* Tab in the native view: the main loop passes it to the page, which reports the information board */
 #include "nc_hub.h"
@@ -241,7 +243,7 @@ void NudgeCursor(){POINT p;if(!GetCursorPos(&p))return;const int step=p.x>0?-1:1
 bool lock_was_held=false;Uint64 lock_started_ns=0;
 HHOOK gesture_hook=nullptr,ui_gesture_hook=nullptr; /* ui_gesture_hook: the same hook on CEF's UI thread (multi-threaded mode), where the browser child's clicks arrive */
 LRESULT CALLBACK GestureHook(int code,WPARAM message,LPARAM data){if(code>=0&&(message==WM_LBUTTONDOWN||message==WM_NCLBUTTONDOWN)&&GetForegroundWindow()==hwnd)update_gesture=SDL_GetTicksNS();return CallNextHookEx(nullptr,code,message,data);}
-struct DialogResult {int id;unsigned epoch;bool save,error=false;std::string path,text;std::chrono::steady_clock::time_point expires=std::chrono::steady_clock::now()+std::chrono::minutes(5);};
+struct DialogResult {int id;unsigned epoch;bool save,error=false;std::string path,text;std::chrono::steady_clock::time_point expires=std::chrono::steady_clock::now()+std::chrono::minutes(5);bool model=false;};
 std::mutex dialog_mutex;std::deque<DialogResult> dialog_results;std::atomic<bool> dialog_active{false};
 void SDLCALL FileChosen(void* userdata,const char* const* files,int) {
   std::unique_ptr<DialogResult> result(static_cast<DialogResult*>(userdata));result->error=!files;
@@ -596,6 +598,7 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
   struct PickerState{CefRefPtr<CefFileDialogCallback> callback;std::string pattern;SDL_DialogFileFilter filter;};
   static void SDLCALL PickerChosen(void* userdata,const char* const* files,int) {
     std::unique_ptr<PickerState> state(static_cast<PickerState*>(userdata));
+    QuitLog(files?(files[0]?"file picker: file selected":"file picker: cancelled"):"file picker: SDL dialog failed");
     if(files&&files[0])state->callback->Continue({CefString(std::string(files[0]))});else state->callback->Cancel();
     dialog_active=false;
   }
@@ -630,7 +633,9 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
   bool OnFileDialog(CefRefPtr<CefBrowser> value,FileDialogMode mode,const CefString&,const CefString&,const std::vector<CefString>& filters,const std::vector<CefString>&,const std::vector<CefString>&,CefRefPtr<CefFileDialogCallback> callback) override{
     if(ToMain([self=CefRefPtr<Client>(this),value,mode,filters,callback]{self->OnFileDialog(value,mode,CefString(),CefString(),filters,{},{},callback);}))return true;
     std::string pattern;
-    if((static_cast<int>(mode)&0xFF)!=static_cast<int>(FILE_DIALOG_OPEN)||!BuildPickerPattern(filters,pattern)||closing||recovering||loading||captured||!Focused()||DemoDownload::active||!value||!Trusted(value->GetMainFrame()->GetURL())||dialog_active.exchange(true)){callback->Cancel();return true;}
+    if((static_cast<int>(mode)&0xFF)!=static_cast<int>(FILE_DIALOG_OPEN)||!BuildPickerPattern(filters,pattern)||closing||recovering||loading||!Focused()||DemoDownload::active||!value||!Trusted(value->GetMainFrame()->GetURL())||dialog_active.exchange(true)){char why[256];std::snprintf(why,sizeof why,"file picker rejected: mode=%d filters=%zu closing=%d recovering=%d loading=%d focused=%d dialog=%d",static_cast<int>(mode),filters.size(),(int)closing.load(),(int)recovering,(int)loading,(int)Focused(),(int)dialog_active.load());QuitLog(why);callback->Cancel();return true;}
+    QuitLog("file picker: opening SDL dialog");
+    Release("file-picker");NudgeCursor();
     auto* state=new PickerState{callback,std::move(pattern),{}};state->filter={"Files",state->pattern.c_str()};
     SDL_ShowOpenFileDialog(PickerChosen,state,window,&state->filter,1,nullptr,false);return true;
   }
@@ -818,14 +823,16 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
       if(asset_worker.Submit(id,operation,list))return true;
       result->SetBool("ok",false);result->SetString("error","Desktop storage worker unavailable or busy; normal loading can continue");
     }else if(op=="release"){Release("release");return true;}
-    else if(op=="config-import"||op=="config-export") {
-      if((!menu && !(op=="config-export" && !closing && !recovering && !loading && Focused())) || DemoDownload::active || dialog_active.exchange(true)){result->SetBool("ok",false);result->SetString("error","Config dialogs require a focused menu and no active dialog");Reply(id,result);return true;}
+    else if(op=="config-import"||op=="config-export"||op=="model-import") {
+      if((!menu && !((op=="config-export"||op=="model-import") && !closing && !recovering && !loading && Focused())) || DemoDownload::active || dialog_active.exchange(true)){result->SetBool("ok",false);result->SetString("error","File dialog requires a focused window and no active dialog");Reply(id,result);return true;}
       auto selected=new DialogResult{id,asset_worker.epoch.load(),op=="config-export"};
+      selected->model=op=="model-import";
       static const SDL_DialogFileFilter filter={"Qrazy configuration","cfg"};
+      static const SDL_DialogFileFilter model_filter={"GLB model","glb"};
       if(selected->save){std::string name=d?d->GetString("name"):CefString();selected->text=d?d->GetString("text"):CefString();
         if(name.size()<5||name.size()>100||name.substr(name.size()-4)!=".cfg"||name.find_first_of("/\\\r\n")!=std::string::npos||name.find('\0')!=std::string::npos||selected->text.size()>1048576||selected->text.find('\0')!=std::string::npos){delete selected;dialog_active=false;result->SetBool("ok",false);result->SetString("error","Expected a cfg filename and at most 1 MiB of text");Reply(id,result);return true;}
         Release("export-save");NudgeCursor();SDL_ShowSaveFileDialog(FileChosen,selected,window,&filter,1,name.c_str());
-      }else{NudgeCursor();SDL_ShowOpenFileDialog(FileChosen,selected,window,&filter,1,nullptr,false);}
+      }else{Release("file-picker");NudgeCursor();SDL_ShowOpenFileDialog(FileChosen,selected,window,selected->model?&model_filter:&filter,1,nullptr,false);}
       return true;
     }else if(op=="update-notice"||op=="update-state"||op=="update-check"||op=="update-stage"||op=="update-install") {
       if(localhost_mode
@@ -1141,9 +1148,9 @@ int Run(HINSTANCE instance,void* sandbox) {
         if(closing||choice.epoch!=asset_worker.epoch.load())continue;
         if(choice.error||std::chrono::steady_clock::now()>=choice.expires){client->Reply(choice.id,QrazyWindows::Error("Config dialog failed or expired"));continue;}
         if(choice.path.empty()){auto cancelled=Dict();cancelled->SetBool("cancelled",true);client->Reply(choice.id,QrazyWindows::Success(QrazyWindows::Value(cancelled)));continue;}
-        if(client->loading||client->recovering||captured||!Focused()){client->Reply(choice.id,QrazyWindows::Error("Return to the focused menu and select the config action again"));continue;}
+        if(client->loading||client->recovering||(!choice.model&&captured)||!Focused()){client->Reply(choice.id,QrazyWindows::Error("Return to the focused window and select the file again"));continue;}
         auto list=CefListValue::Create();list->SetString(0,choice.path);if(choice.save)list->SetString(1,choice.text);
-        if(!asset_worker.Submit(choice.id,choice.save?"config-write":"config-read",list))client->Reply(choice.id,QrazyWindows::Error("Config worker unavailable or busy"));
+        if(!asset_worker.Submit(choice.id,choice.model?"model-read":choice.save?"config-write":"config-read",list))client->Reply(choice.id,QrazyWindows::Error("File worker unavailable or busy"));
       }
       if(std::chrono::steady_clock::now()>=refresh){EnsureNormalPriority();update_display();client->ResizeChild();refresh=std::chrono::steady_clock::now()+std::chrono::seconds(1);}
       SDL_Event e;auto move_batch=CefListValue::Create(); /* captured-mouse samples from this pass go out as one message */

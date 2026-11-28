@@ -3,7 +3,7 @@
 // Models come from the core's GLB reader (rc_model_parse_glb); programs are the core's LIT variants in the Vulkan dialect.
 
 struct GeoPart { uint32_t first = 0, count = 0; Image tex; bool hasTex = false, flat = false, clamp = false; /* flat: sampled with repeat wrapping, level 0 only (Material.wrapS 10497) */ double color[3] = {1, 1, 1}; double rough = 1, metal = 0, opacity = 1; };
-struct ObjModel { bool transparent = false, hasEmission = false; float* opacityPtr = nullptr; float* diffusePtr = nullptr; int prog = -1; Buf vb, ib; std::vector<GeoPart> parts; std::vector<VkDescriptorSet> sets; std::vector<size_t> matOffs; double size = 1; };   // matOffs: each part's material block (768 bytes: 512 material + 256 stage)
+struct ObjModel { bool transparent = false, hasEmission = false; float* opacityPtr = nullptr; std::vector<float*> opacityPtrs; float* diffusePtr = nullptr; int prog = -1; Buf vb, ib; std::vector<GeoPart> parts; std::vector<VkDescriptorSet> sets; std::vector<size_t> matOffs; double size = 1; };   // matOffs: each part's material block (768 bytes: 512 material + 256 stage)
 enum { NODE_MESH = 16, NODE_SPRITE = 32, NODE_CLAIMED = 256, NODE_LINES = 4096 };   // NODE_LINES: the mesh is line segments (scene_store.hpp F_LINES -> the state's topology)
 constexpr int PICKUP_GLOW_MATERIAL = 9;
 enum { A_POS = 0, A_QUAT = 1, A_SCALE = 2, A_SPHERE = 5, A_PARENT = 16, A_RENDER_ORDER = 17, A_MATERIAL = 18, A_OBJECT_ID = 19, A_FLAGS = 20, A_LAYERS = 21, A_CLAIM_MASK = 23, A_MAT_FLAGS = 32, A_MAT_ID = 33 };
@@ -45,7 +45,8 @@ static void objInit(World::Impl& w) {
   for (int i = 0, n = rc_variant_const_count(); i < n; ++i) o->C[rc_variant_const_name(i)] = rc_variant_const_value(i);
   rc_scene_reset();
   int32_t* matId = (int32_t*)rc_scene_array(A_MAT_ID); uint32_t* matFlags = (uint32_t*)rc_scene_array(A_MAT_FLAGS);
-  for (int i = 0; i < 9; ++i) { matFlags[i] = 0; matId[i] = 10 + i; }   // class 1 = opaque lit meshes
+  for (int i = 0; i < 9; ++i) { matFlags[i] = 0; matId[i] = 10 + i; }
+  matFlags[2] = matFlags[6] = matFlags[7] = 1;   // transparent sorting for attachment and other alpha materials   // class 1 = opaque lit meshes
   // the pipeline state of class 1: three.js's MeshBasicMaterial defaults (an opaque, depth-tested, depth-writing, front-face material); the core derives the record
   std::map<std::string, int> factIndex; for (int i = 0, n = rc_object_state_fact_count(); i < n; ++i) factIndex[rc_object_state_fact_name(i)] = i;
   const char* defaults = "transparent=0 blending=1 blendEquation=100 blendSrc=204 blendDst=205 blendEquationAlpha=-1 blendSrcAlpha=-1 blendDstAlpha=-1 blendColorR=0 blendColorG=0 blendColorB=0 blendAlpha=0 premultipliedAlpha=0 depthTest=1 depthWrite=1 depthFunc=3 colorWrite=1 polygonOffset=0 polygonOffsetFactor=0 polygonOffsetUnits=0 side=0 allowTwoPass=1 alphaTest=0 spriteRotation=0 lineWidth=1 dashSize=1 gapSize=1 dashScale=1 dashOffset=0 dashed=0 worldUnits=0";
@@ -100,7 +101,7 @@ static int objLitProgram(World::Impl& w, uint32_t facts) { return objProgram(w, 
 // fit = true: centred on the bounds and scaled so the largest side is `size` (pickups); false: the record's own coordinates, as the core placed them (the runway, the view weapon rig).
 // xf (may be null): turn about y, scale, then translation x y z (the fit of a contributed weapon file: rc_fit_weapon), applied to the baked vertices and normals
 // part (with rotorName): 0 the whole record, 1 everything but the named rotor node and what hangs below it, 2 only that rotor, its vertices relative to the rotor node's origin (pivotOut); a rotor is a child node the host spins.
-static int objModelFromRecord(World::Impl& w, const std::string& id, const std::string& glbRel, double size, bool fit, bool gun = false, const double* xf = nullptr, int part = 0, const char* rotorName = nullptr, double* pivotOut = nullptr, const char* meshName = nullptr, const double* tint = nullptr, int meshIndex = -1, const uint8_t* recIn = nullptr, std::string_view iconMaterial = {}) {
+static int objModelFromRecord(World::Impl& w, const std::string& id, const std::string& glbRel, double size, bool fit, bool gun = false, const double* xf = nullptr, int part = 0, const char* rotorName = nullptr, double* pivotOut = nullptr, const char* meshName = nullptr, const double* tint = nullptr, int meshIndex = -1, const uint8_t* recIn = nullptr, std::string_view iconMaterial = {}, int attachmentFlags = -1, bool replaceTint = false, bool forceBasic = false) {
   World::Impl::Obj& o = *w.obj;
   const uint8_t* rec = recIn ? recIn : rc_model_ptr(); const uint32_t nNodes = rd32(rec + 12), nMeshes = rd32(rec + 16), nMaterials = rd32(rec + 20), nImages = rd32(rec + 24), blobBytes = rd32(rec + 28), total = rd32(rec + 32);
   const uint8_t* blob = rec + total - blobBytes; const uint8_t* mshs = rec + 40 + 280 * nNodes; const uint8_t* mats = mshs + 48 * nMeshes; const uint32_t matStride = rd32(rec + 4) >= 2 ? 104 : 88;   /* Header.version 2 adds metalness and roughness to the 88-byte material (rc_layout(27)) */
@@ -154,7 +155,9 @@ static int objModelFromRecord(World::Impl& w, const std::string& id, const std::
     for (size_t v = 0; v < nv; ++v) for (int c = 0; c < 3; ++c) pos[v * 3 + c] = (pos[v * 3 + c] - (lo[c] + hi[c]) * 0.5f) * sc;
   }
   // the facts the page would give this material (variant-facts.js): a colour map only when the record has one (a map program with nothing bound darkens everything), standard for PBR, opaque for the core's own models
-  uint32_t facts = 0; if (anyMap || fit) facts |= o.C["FACT_MAP"]; if (standard) facts |= o.C["FACT_STANDARD"]; if (!fit) facts |= o.C["FACT_OPAQUE"];
+  if (attachmentFlags >= 0) transparent = (attachmentFlags & QC_PS_TRANSPARENT) != 0;
+  if (forceBasic) { basic = true; line = false; }
+  uint32_t facts = 0; if (attachmentFlags >= 0 && anyColors) facts |= o.C["FACT_COLORS"]; if (anyMap || fit) facts |= o.C["FACT_MAP"]; if (standard) facts |= o.C["FACT_STANDARD"]; if (!fit && (attachmentFlags < 0 || !transparent)) facts |= o.C["FACT_OPAQUE"];
   if (basic) { facts = (anyColors ? o.C["FACT_COLORS"] : 0u) | (anyMap ? o.C["FACT_MAP"] : 0u) | (transparent ? 0u : o.C["FACT_OPAQUE"]); }   // an unlit material (SHADE_BASIC): the basic program
   m.transparent = transparent;
   if (gun && !line) facts |= o.C["FACT_GLOW"];   // the powerup glow bands on every view weapon material (weapon-powerup-glow.js)
@@ -175,7 +178,7 @@ static int objModelFromRecord(World::Impl& w, const std::string& id, const std::
     vb[at + c] = x; } at += (size_t)a.second; } }
   m.vb = makeBuf(w.c, vb.size() * 4, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT); memcpy(m.vb.ptr, vb.data(), vb.size() * 4);
   m.ib = makeBuf(w.c, idx.size() * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT); memcpy(m.ib.ptr, idx.data(), idx.size() * 4);
-  for (auto& r : raws) { GeoPart g; g.first = r.first; g.count = r.count; memcpy(g.color, r.color, 24); g.rough = r.rough; g.metal = r.metal; g.opacity = r.opacity; if (tint) for (int c = 0; c < 3; ++c) g.color[c] *= tint[c]; if (!r.rgba.empty()) { g.tex = makeTexture(w.c, r.rgba.data(), r.iw, r.ih, false, r.raw || r.icon); g.hasTex = true; g.flat = r.flat; g.clamp = r.icon; } m.parts.push_back(std::move(g)); }
+  for (auto& r : raws) { GeoPart g; g.first = r.first; g.count = r.count; memcpy(g.color, r.color, 24); g.rough = r.rough; g.metal = r.metal; g.opacity = r.opacity; if (tint) for (int c = 0; c < 3; ++c) g.color[c] = replaceTint ? tint[c] : g.color[c] * tint[c]; if (!r.rgba.empty()) { g.tex = makeTexture(w.c, r.rgba.data(), r.iw, r.ih, false, r.raw || r.icon); g.hasTex = true; g.flat = r.flat; g.clamp = r.icon; } m.parts.push_back(std::move(g)); }
   // one descriptor set + material block per part (the values never change): the colour is the flattened colour of the glTF material, the map its texture or white
   for (const GeoPart& part : m.parts) {
     const size_t stageBytes = 256; size_t matOff; VkDescriptorSet set; auto& spare = o.freeSlots[m.prog];
@@ -192,7 +195,7 @@ static int objModelFromRecord(World::Impl& w, const std::string& id, const std::
     uint8_t* mb = w.matBuf.ptr + matOff; memset(mb, 0, 512); memset(w.matBuf.ptr + stageOff, 0, stageBytes);
     const double one[1] = {part.opacity}, zero3[3] = {0, 0, 0}, rough[1] = {part.rough}, metal[1] = {part.metal}, at0[1] = {0}, mt[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     for (auto& u : P.slots) { if (u.block != BLK_MATERIAL) continue; const std::string n(P.names + u.nameOffset, u.nameLen);
-      if (n == "diffuse") { putSlot(mb, u, part.color, 3); if (&part == &m.parts[0]) m.diffusePtr = (float*)(mb + u.offset); } else if (n == "emissive") putSlot(mb, u, zero3, 3); else if (n == "opacity") { putSlot(mb, u, one, 1); if (&part == &m.parts[0]) m.opacityPtr = (float*)(mb + u.offset); }
+      if (n == "diffuse") { putSlot(mb, u, part.color, 3); if (&part == &m.parts[0]) m.diffusePtr = (float*)(mb + u.offset); } else if (n == "emissive") putSlot(mb, u, zero3, 3); else if (n == "opacity") { putSlot(mb, u, one, 1); m.opacityPtrs.push_back((float*)(mb + u.offset)); if (&part == &m.parts[0]) m.opacityPtr = (float*)(mb + u.offset); }
       else if (n == "roughness") putSlot(mb, u, rough, 1); else if (n == "metalness") putSlot(mb, u, metal, 1); else if (n == "alphaTest") putSlot(mb, u, at0, 1);
       else if (n == "mapTransform" || n == "emissiveMapTransform") putSlot(mb, u, mt, 9); }
   }
@@ -230,13 +233,13 @@ static int objAddFittedWeapon(World::Impl& w, const std::string& glbRel, int kin
 }
 
 // one of the core's own models (rc_model_build kind: the runway, weapons ...) in the record's own coordinates
-static int objAddCoreModel(World::Impl& w, int kind, bool gun = false, int part = 0, const char* rotorName = nullptr, double* pivotOut = nullptr, const char* meshName = nullptr, const double* tint = nullptr, int uniqueId = 0) {
+static int objAddCoreModel(World::Impl& w, int kind, bool gun = false, int part = 0, const char* rotorName = nullptr, double* pivotOut = nullptr, const char* meshName = nullptr, const double* tint = nullptr, int uniqueId = 0, int attachmentFlags = -1) {
   World::Impl::Obj& o = *w.obj; const std::string id = std::string(gun ? "gun-model-" : "core-model-") + std::to_string(kind) + (part ? "-part" + std::to_string(part) : std::string()) + (meshName ? std::string("-") + meshName : std::string()) + (uniqueId ? "-u" + std::to_string(uniqueId) : std::string()); auto f = o.modelByFile.find(id); if (f != o.modelByFile.end()) return f->second;
   rc_frame_begin(); if (rc_model_build(kind) < 0) { logf("rc_model_build(%d): %s", kind, rc_model_error()); return -1; }
   if (kind == 16) {
     if (const double* bounds = rc_model_bounds(0)) memcpy(w.mapBounds, bounds, sizeof w.mapBounds);
   }
-  const int model = objModelFromRecord(w, id, id, 1.0, false, gun, nullptr, part, rotorName, pivotOut, meshName, tint);
+  const int model = objModelFromRecord(w, id, id, 1.0, false, gun, nullptr, part, rotorName, pivotOut, meshName, tint, -1, nullptr, {}, attachmentFlags);
   if (model < 0) o.modelByFile[id] = -1;   // the record has no such mesh: asked once
   return model;
 }

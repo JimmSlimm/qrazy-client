@@ -497,7 +497,7 @@
   function rpc(op, payload = null) {
     const id = ++next;
     return new Promise((resolve, reject) => {
-      const timeout=op==='config-import'||op==='config-export'?310000:op==='update-notice'||op==='update-check'||op==='update-stage'||op==='update-install'||op==='update-rollback'?910000:30000;
+      const timeout=op==='config-import'||op==='config-export'||op==='model-import'?310000:op==='update-notice'||op==='update-check'||op==='update-stage'||op==='update-install'||op==='update-rollback'?910000:30000;
       const timer = setTimeout(() => { pending.delete(id); reject(new Error('Native host reply timed out')); }, timeout);
       pending.set(id, value => { clearTimeout(timer); if (value?.ok === false && value.error) reject(new Error(value.error)); else resolve(value); });
       try { host(op, id, JSON.stringify(payload)); } catch (e) { clearTimeout(timer); pending.delete(id); reject(e); }
@@ -591,6 +591,7 @@
     status: Object.freeze({ version: 1, report: reportStatus }),
     graphics: Object.freeze({ getState: async () => (await rpc('diagnostics')).data }),
     config: Object.freeze({ version: 1, importFile: async () => (await rpc('config-import')).data, exportFile: async (name, text) => (await rpc('config-export', {name,text})).data }),
+    models: Object.freeze({ version: 1, pickFile: async () => { const d=(await rpc('model-import')).data;if(d.cancelled)return null;const s=atob(d.base64),b=new Uint8Array(s.length);for(let i=0;i<s.length;i++)b[i]=s.charCodeAt(i);return new File([b],d.name,{type:'model/gltf-binary'}); } }),
     quit: () => rpc('quit'),
     vsync, maxFps,
     pacingDump: () => window.__qrazyPacingDump(), // local debug text for the game console; nothing is sent anywhere

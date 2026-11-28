@@ -38,6 +38,13 @@ class View {
   bool captured_ = false;
   bool text_ = false;
   Uint64 next_pose_ = 0;
+  // A Wayland window is on screen only once it has a frame. The outgoing window
+  // stays up until the incoming one has presented, so there is never none.
+  SDL_Window* retired_ = nullptr;   // a stopped match's window, kept until the page is back
+  bool native_pending_ = false;
+  bool had_focus_ = false;
+  int page_swaps_ = 0;
+  uint32_t present_base_ = 0;
   std::string command_;
   std::vector<std::string> held_;
   std::atomic<bool> menu_{false};
@@ -99,14 +106,13 @@ class View {
       SDL_StopTextInput(surface_);
       captured_ = text_ = false;
     }
+    had_focus_ = SDL_GetKeyboardFocus() != nullptr;
     SDL_Window* incoming = visible ? surface_ : page;
-    SDL_Window* outgoing = visible ? page : surface_;
-    const bool transfer_focus = SDL_GetKeyboardFocus() == outgoing;
     SDL_ShowWindow(incoming);
     if (SDL_GetWindowFlags(incoming) & SDL_WINDOW_MINIMIZED) SDL_RestoreWindow(incoming);
-    // Wayland activation can use the focused surface's input serial.
-    if (transfer_focus) SDL_RaiseWindow(incoming);
-    SDL_HideWindow(outgoing);
+    native_pending_ = visible;
+    if (visible) present_base_ = appPresentCount();
+    else page_swaps_ = 2;
     Script(frame, visible ? "window.__qtcOn=true" : "window.__qtcOn=false");
   }
 
@@ -114,6 +120,16 @@ class View {
   bool Shown() const { return shown_; }
   bool HasKeyboardFocus() const { return shown_ && SDL_GetKeyboardFocus() == surface_; }
   void SetFrameCap(int fps) { if (surface_) tc_set_frame_cap(fps); }
+  // The host must draw and swap the page even if CEF painted nothing new.
+  bool NeedsPage() const { return page_swaps_ > 0; }
+  void PagePresented(SDL_Window* page) {
+    if (!page_swaps_ || --page_swaps_) return;
+    if (retired_) { SDL_DestroyWindow(retired_); retired_ = nullptr; }
+    if (shown_) return;
+    // Wayland activation can use the focused surface's input serial.
+    if (had_focus_) SDL_RaiseWindow(page);
+    if (surface_) SDL_HideWindow(surface_);
+  }
 
   void InstallHub() {
     nc::appHub().setSink([](const nc::HubEvent& event) {
@@ -133,7 +149,11 @@ class View {
     if (!surface_) return;
     if (shown_) Show(page, frame, false);
     tc_stop();
-    SDL_DestroyWindow(surface_);
+    if (retired_) SDL_DestroyWindow(retired_);
+    retired_ = nullptr;
+    if (page_swaps_) retired_ = surface_;
+    else SDL_DestroyWindow(surface_);
+    native_pending_ = false;
     surface_ = nullptr;
     started_ = false;
     command_.clear();
@@ -210,7 +230,11 @@ class View {
     if (!surface_) return false;
     const SDL_WindowID id = SDL_GetWindowID(surface_);
     SDL_Window* event_window = SDL_GetWindowFromEvent(&event);
-    if (!event_window || SDL_GetWindowID(event_window) != id) return shown_ && event_window;
+    if (!event_window || SDL_GetWindowID(event_window) != id) {
+      // The page is still on screen while the first native frame is pending.
+      if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) closing = true;
+      return shown_ && event_window;
+    }
     if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) closing = true;
     if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
         event.key.scancode == SDL_SCANCODE_RETURN && (event.key.mod & SDL_KMOD_ALT)) {
@@ -264,6 +288,11 @@ class View {
         std::snprintf(js, sizeof(js), "window.dispatchEvent(new CustomEvent('qrazy-native-menu',{detail:{x:%.3f,y:%.3f,z:%.3f,yaw:%.6f,pitch:%.6f}}))", p[0], p[1], p[2], p[3], p[4]);
         Script(frame, js);
       } else Script(frame, "window.dispatchEvent(new Event('qrazy-native-menu'))");
+    }
+    if (native_pending_ && appPresentCount() != present_base_) {
+      native_pending_ = false;
+      if (had_focus_) SDL_RaiseWindow(surface_);
+      SDL_HideWindow(page);
     }
     if (shown_) {
       const bool capture = appCaptureWanted() && SDL_GetKeyboardFocus() == surface_;

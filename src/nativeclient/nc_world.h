@@ -47,7 +47,7 @@ class World {
   void hideShadow(int slot);
   // Avatars (other players, the ghost): the host makes one node per part and writes the core's pose records into them.
   int addAvatarBody(const float rgb[3], int uniqueId);   // the core's ghost body (model 13) in this linear colour
-  int addAvatarGun(int weapon);   // a held-gun node (model 14, the mesh named by the weapon number); -1 when there is no mesh
+  int addAvatarGun(int weapon, int uniqueId);   // a held-gun node (model 14, the mesh named by the weapon number); -1 when there is no mesh
   int addAvatarAccessory(const float rgb[3], int uniqueId);   // rc_model_avatar_surface in this linear colour
   int addPlate(const uint8_t* rgba, int w, int h);   // a unit quad facing +z with this straight-alpha image
   void setNodePose(int handle, const double pos[3], const double quat[4], const double scale[3], bool visible);

@@ -84,6 +84,7 @@ DesktopWorker desktop_worker;
 struct DialogResult {
   int id; unsigned epoch; bool save, error; std::string path, text;
   std::chrono::steady_clock::time_point expires=std::chrono::steady_clock::now()+std::chrono::minutes(5);
+  bool model=false;
 };
 std::mutex dialog_mutex;
 std::deque<DialogResult> dialog_results;
@@ -151,7 +152,7 @@ class Native final : public CefV8Handler {
     if (!frame || !frame->IsMain() || !Trusted(frame->GetURL()) || args.size() != 3 || !args[2]->IsString() || args[2]->GetStringValue().length()>1500000 ||
         !args[0]->IsString() || !args[1]->IsInt()) { exception = "Unauthorized native bridge call"; return true; }
     const auto op = args[0]->GetStringValue().ToString();
-    if (op != "capture" && op != "release" && op != "clock" && op != "quit" && op != "fullscreen-state" && op != "fullscreen-toggle" && op != "assets" && op != "status" && op != "refresh-game" && op != "retry" && op != "diagnostics" && op != "clipboard-write" && op != "config-import" && op != "config-export" && op != "update-notice" && op != "update-state" && op != "update-check" && op != "update-install" && op != "changelog" && op != "vsync-get" && op != "vsync-set" && op != "max-fps-get" && op != "max-fps-set" && op != "steam-start" && op != "steam-cancel") {
+    if (op != "model-import" && op != "capture" && op != "release" && op != "clock" && op != "quit" && op != "fullscreen-state" && op != "fullscreen-toggle" && op != "assets" && op != "status" && op != "refresh-game" && op != "retry" && op != "diagnostics" && op != "clipboard-write" && op != "config-import" && op != "config-export" && op != "update-notice" && op != "update-state" && op != "update-check" && op != "update-install" && op != "changelog" && op != "vsync-get" && op != "vsync-set" && op != "max-fps-get" && op != "max-fps-set" && op != "steam-start" && op != "steam-cancel") {
       exception = "Unknown native operation"; return true;
     }
     auto message = CefProcessMessage::Create("qrazy-command-v1");
@@ -570,7 +571,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
       auto result=Dict();result->SetBool("ok",!selected.error);
       if(std::chrono::steady_clock::now()>=selected.expires){result->SetBool("ok",false);result->SetString("error","File dialog expired; select the action again");Reply(selected.id,result);continue;}
       if(selected.path.empty()){auto data=Dict();data->SetBool("cancelled",true);result->SetDictionary("data",data);if(selected.error)result->SetString("error","Native file dialog unavailable");Reply(selected.id,result);continue;}
-      auto request=Dict();request->SetString("op",selected.save?"config-write":"config-read");auto args=CefListValue::Create();args->SetString(0,selected.path);if(selected.save)args->SetString(1,selected.text);request->SetList("args",args);
+      auto request=Dict();request->SetString("op",selected.model?"model-read":selected.save?"config-write":"config-read");auto args=CefListValue::Create();args->SetString(0,selected.path);if(selected.save)args->SetString(1,selected.text);request->SetList("args",args);
       auto value=CefValue::Create();value->SetDictionary(request);
       if(!desktop_worker.Submit(selected.id,selected.epoch,CefWriteJSON(value,JSON_WRITER_DEFAULT))){result->SetBool("ok",false);result->SetString("error","Desktop worker busy; try again");Reply(selected.id,result);}
     }
@@ -840,18 +841,20 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
       int w,h;SDL_GetWindowSizeInPixels(window,&w,&h);d->SetInt("pixelWidth",w);d->SetInt("pixelHeight",h);
       d->SetBool("sandboxRequested",true);d->SetBool("gpuSandboxDisabled",true);d->SetBool("gpuSandboxFailuresFatal",false);d->SetBool("mesaDiskCachesDisabled",true);
       d->SetString("verification","Sandbox configuration, not a live per-thread audit. Presentation, input latency and physical GPU performance unverified.");result->SetDictionary("data",d);
-    } else if(op=="config-import"||op=="config-export") {
-      bool allowed=!hidden_check&&(!captured||op=="config-export")&&!closing&&!recovering&&!loading&&SDL_GetKeyboardFocus()==window&&!DemoDownload::active&&!dialog_active.exchange(true);
+    } else if(op=="config-import"||op=="config-export"||op=="model-import") {
+      bool allowed=!hidden_check&&(!captured||op=="config-export"||op=="model-import")&&!closing&&!recovering&&!loading&&SDL_GetKeyboardFocus()==window&&!DemoDownload::active&&!dialog_active.exchange(true);
       if(!allowed){result->SetBool("ok",false);result->SetString("error","File dialogs require focused menus and no active dialog");Reply(id,result);return true;}
       auto selected=new DialogResult{id,desktop_worker.epoch.load(),op=="config-export",false,{},{}};
+      selected->model=op=="model-import";
       static const SDL_DialogFileFilter filter={"Qrazy configuration","cfg"};
+      static const SDL_DialogFileFilter model_filter={"GLB model","glb"};
       if(selected->save){
         std::string name=data_payload?data_payload->GetString("name").ToString():"";selected->text=data_payload?data_payload->GetString("text").ToString():"";
         bool valid=name.size()>=5&&name.size()<=100&&name.substr(name.size()-4)==".cfg"&&name.find_first_of("/\\\r\n")==std::string::npos&&selected->text.size()<=1048576&&selected->text.find('\0')==std::string::npos;
         if(!valid){delete selected;dialog_active=false;result->SetBool("ok",false);result->SetString("error","Expected a cfg filename and at most 1 MiB of text");Reply(id,result);return true;}
         selected->path=name;
         Release("export-save");SDL_ShowSaveFileDialog(FileChosen,selected,window,&filter,1,selected->path.c_str());
-      }else SDL_ShowOpenFileDialog(FileChosen,selected,window,&filter,1,nullptr,false);
+      }else {if(selected->model)Release("file-picker");SDL_ShowOpenFileDialog(FileChosen,selected,window,selected->model?&model_filter:&filter,1,nullptr,false);}
       return true;
     } else if (op == "release") { Release("release"); return true; }
     else if (op == "clock") result->SetDouble("time", SDL_GetTicksNS()/1e6);
@@ -1324,7 +1327,8 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
       const auto present_period=std::chrono::nanoseconds(1000000000ll/std::clamp(present_rate,30,10000));
       const bool present_due=!pacing.active||present_now-last_present>=present_period*9/10;
 #ifdef QRAZY_NATIVE_VULKAN
-      const bool show_page = !native_view.Shown();
+      const bool show_page = !native_view.Shown() || native_view.NeedsPage();
+      if (native_view.NeedsPage()) client->dirty = true;
 #else
       const bool show_page = true;
 #endif
@@ -1339,6 +1343,9 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
           }
           swap_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
           if(errors==0){++client->presentation_count;client->NotePresent();}
+#ifdef QRAZY_NATIVE_VULKAN
+          native_view.PagePresented(window);
+#endif
         }
       }
       client->PresentationTick();

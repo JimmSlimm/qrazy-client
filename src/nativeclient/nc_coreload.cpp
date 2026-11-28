@@ -235,7 +235,7 @@ static void runUpdate(std::string cacheDir, bool staging, int iface, long long c
 }
 
 void startCoreUpdate(const std::string& cacheDir, bool staging, int interfaceVersion) {
-  if (g_updater.joinable() || cacheDir.empty() || interfaceVersion != 11) return;
+  if (g_updater.joinable() || cacheDir.empty() || interfaceVersion != QC_INTERFACE_VERSION) return;
   try {
     g_updater = std::thread(runUpdate, cacheDir, staging, interfaceVersion, g_build);
   } catch (const std::exception& error) {

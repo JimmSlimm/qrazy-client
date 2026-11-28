@@ -103,7 +103,7 @@ class AvatarView {
         auto lin = [](float v) { return (uint32_t)std::max(0.f, std::min(255.f, v * 255.f + .5f)); }; const uint64_t key = (uint64_t)slot << 32 | lin(r.tint[0]) << 16 | lin(r.tint[1]) << 8 | lin(r.tint[2]);
         auto f = body_.find(key); if (f == body_.end()) { if (body_.size() >= 96) continue; f = body_.emplace(key, w.addAvatarBody(r.tint, (int)body_.size() + 1)).first; } h = f->second; w.setOpacity(h, r.tint[3]);
       } else if (r.part == QC_PART_GUN) {
-        const int key = slot * 32 + r.variant; auto f = gun_.find(key); if (f == gun_.end()) f = gun_.emplace(key, w.addAvatarGun(r.variant)).first; h = f->second;
+        const int key = slot * 32 + r.variant; auto f = gun_.find(key); if (f == gun_.end()) f = gun_.emplace(key, w.addAvatarGun(r.variant, key)).first; h = f->second; w.setOpacity(h, r.tint[3]);
       } else if (r.part == QC_PART_ACCESSORY) {
         if (!accessories || r.variant <= 0) continue; const int key = slot * 64 + r.variant; auto f = acc_.find(key);
         if (f == acc_.end()) { QcPartSpec ps; if (!qc_peer_part_spec(QC_PART_ACCESSORY, r.variant, &ps)) continue; const uint32_t c = (uint32_t)ps.reserved[0]; const float rgb[3] = {srgbToLinear(((c >> 16) & 255) / 255.0), srgbToLinear(((c >> 8) & 255) / 255.0), srgbToLinear((c & 255) / 255.0)}; f = acc_.emplace(key, w.addAvatarAccessory(rgb, key)).first; }

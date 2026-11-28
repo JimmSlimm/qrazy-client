@@ -802,14 +802,15 @@ int World::addAvatarBody(const float rgb[3], int uniqueId) {
   Impl& w = *m; if (!w.obj) return -1; const double tint[3] = {rgb[0], rgb[1], rgb[2]};
   const int bm = objAddCoreModel(w, 13, false, 0, nullptr, nullptr, "ghost-body", tint, uniqueId); if (bm < 0) return -1; return objAddNode(w, bm, 160.0, w.obj->models[bm].transparent ? 6 : 1);   // front side only, like the page (QC_PS_* has no two-sided): double sided shows the eyes through the back
 }
-int World::addAvatarGun(int weapon) {
+int World::addAvatarGun(int weapon, int uniqueId) {
   Impl& w = *m; if (!w.obj) return -1; const std::string name = std::to_string(weapon);
-  const int gm = objAddCoreModel(w, 14, false, 0, nullptr, nullptr, name.c_str(), nullptr, 0); if (gm < 0) return -1; return objAddNode(w, gm, 160.0, w.obj->models[gm].transparent ? 2 : 1);
+  QcPartSpec ps; if (!qc_peer_part_spec(QC_PART_GUN, weapon, &ps)) return -1;
+  const int gm = objAddCoreModel(w, 14, false, 0, nullptr, nullptr, name.c_str(), nullptr, uniqueId + 1, ps.flags); if (gm < 0) return -1; return objAddNode(w, gm, 160.0, (ps.flags & QC_PS_TWO_SIDED) ? ((ps.flags & QC_PS_SINGLE_PASS) ? 7 : 2) : 6);
 }
 int World::addAvatarAccessory(const float rgb[3], int uniqueId) {
-  Impl& w = *m; if (!w.obj || rc_model_avatar_surface() < 0) return -1; const double tint[3] = {rgb[0], rgb[1], rgb[2]}; const std::string id = "avatar-surface-" + std::to_string(uniqueId);
-  const auto f = w.obj->modelByFile.find(id); const int am = f != w.obj->modelByFile.end() ? f->second : objModelFromRecord(w, id, id, 1.0, false, false, nullptr, 0, nullptr, nullptr, nullptr, tint);
-  if (am < 0) return -1; return objAddNode(w, am, 160.0, w.obj->models[am].transparent ? 6 : 1);
+  Impl& w = *m; if (!w.obj || rc_model_avatar_surface() < 0) return -1; QcPartSpec ps; if (!qc_peer_part_spec(QC_PART_ACCESSORY, uniqueId % 64, &ps)) return -1; const double tint[3] = {rgb[0], rgb[1], rgb[2]}; const std::string id = "avatar-surface-" + std::to_string(uniqueId);
+  const auto f = w.obj->modelByFile.find(id); const int am = f != w.obj->modelByFile.end() ? f->second : objModelFromRecord(w, id, id, 1.0, false, false, nullptr, 0, nullptr, nullptr, nullptr, tint, -1, nullptr, {}, ps.flags, true, true);
+  if (am < 0) return -1; return objAddNode(w, am, 160.0, (ps.flags & QC_PS_TWO_SIDED) ? ((ps.flags & QC_PS_SINGLE_PASS) ? 7 : 2) : 6);
 }
 int World::addPlate(const uint8_t* rgba, int tw, int th) {
   Impl& w = *m; if (!w.obj) return -1; const std::vector<float> pos = {-.5f, .5f, 0, .5f, .5f, 0, -.5f, -.5f, 0, .5f, -.5f, 0}, uv = {0, 0, 1, 0, 0, 1, 1, 1}; const std::vector<uint32_t> idx = {0, 2, 1, 1, 2, 3}; const double white[3] = {1, 1, 1};
@@ -820,7 +821,7 @@ void World::setNodePose(int handle, const double pos[3], const double quat[4], c
   double* p = (double*)rc_scene_array(A_POS); double* q = (double*)rc_scene_array(A_QUAT); double* s = (double*)rc_scene_array(A_SCALE); uint32_t* flags = (uint32_t*)rc_scene_array(A_FLAGS);
   for (int k = 0; k < 3; ++k) { p[node * 3 + k] = pos[k]; s[node * 3 + k] = scale[k]; } for (int k = 0; k < 4; ++k) q[node * 4 + k] = quat[k]; if (visible) flags[node] |= 2u; else flags[node] &= ~2u;
 }
-void World::setOpacity(int handle, double opacity) { Impl& w = *m; if (!w.obj || handle < 0 || handle >= (int)w.obj->insts.size()) return; float* o = w.obj->models[(size_t)w.obj->insts[handle].model].opacityPtr; if (o) *o = (float)opacity; }
+void World::setOpacity(int handle, double opacity) { Impl& w = *m; if (!w.obj || handle < 0 || handle >= (int)w.obj->insts.size()) return; auto& model = w.obj->models[(size_t)w.obj->insts[handle].model]; if (model.opacityPtrs.empty()) { if (model.opacityPtr) *model.opacityPtr = (float)opacity; } else for (float* o : model.opacityPtrs) *o = (float)opacity; }
 static bool objParseGlb(const std::vector<uint8_t>& glb) { if (glb.empty()) return false; rc_frame_begin(); const uint8_t* cp = putCore(glb); if (rc_model_parse_glb(cp, (int)glb.size()) < 0) { logf("custom model: %s", rc_model_error()); return false; } return true; }
 int World::addViewWeaponGlb(const std::vector<uint8_t>& glb, double scale) {
   Impl& w = *m; if (!w.obj) return -1; const double* f = rc_fit_standard(scale); if (!f) return -1; const double xf[5] = {f[4], f[0], f[1], f[2], f[3]}; if (!objParseGlb(glb)) return -1;

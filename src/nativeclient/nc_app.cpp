@@ -131,6 +131,7 @@ void appClearOps() {
   { std::lock_guard<std::mutex> g(g_pageMu); g_hudQueue.clear(); }
 }
 static std::atomic<bool> g_started{false}; bool appTakeStarted() { return g_started.exchange(false); }
+static std::atomic<uint32_t> g_presents{0}; uint32_t appPresentCount() { return g_presents.load(); }   // frames handed to the window: the host keeps the other window up until one arrives
 static std::atomic<bool> g_hudFeed{false}, g_hudReady{false}, g_audioFeed{false};
 bool appAudioFeed() { return g_audioFeed.load(); }
 bool appHudFeed() { return g_hudFeed.load(); }
@@ -469,7 +470,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     vkEndCommandBuffer(cb);
     VkPipelineStageFlags wait = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT; VkSubmitInfo sub = {VK_STRUCTURE_TYPE_SUBMIT_INFO}; sub.waitSemaphoreCount = 1; sub.pWaitSemaphores = &acq; sub.pWaitDstStageMask = &wait;
     sub.commandBufferCount = 1; sub.pCommandBuffers = &cb; sub.signalSemaphoreCount = 1; sub.pSignalSemaphores = &sc.done[idx]; NC_CK(vkQueueSubmit(c.queue, 1, &sub, fence));
-    VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR}; pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &sc.done[idx]; pi.swapchainCount = 1; pi.pSwapchains = &sc.sc; pi.pImageIndices = &idx; vkQueuePresentKHR(c.queue, &pi);
+    VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR}; pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &sc.done[idx]; pi.swapchainCount = 1; pi.pSwapchains = &sc.sc; pi.pImageIndices = &idx; vkQueuePresentKHR(c.queue, &pi); ++g_presents;
   };
   if (haveHud) {   // the page's pixel ratio is in its settings message that may already be waiting (the main loop applies it later): the loading text must have the right size
     std::string j; { std::lock_guard<std::mutex> g(g_pageMu); j = g_settingsJson; } nc::J r; if (!j.empty() && nc::parseJson(j, r) && r.t == nc::J::Obj) { const nc::J* ho = r.get("host"); const double dpr = ho ? ho->num("dpr", 0) : 0; if (dpr > 0) hud.setUiScale((float)dpr); } }
@@ -509,6 +510,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   const bool traceFollowHud = std::getenv("QRAZY_TRACE_FOLLOW_HUD") != nullptr;
   int tracedCoreKeys = -2, tracedHudKeys = -1, tracedTemplate = -1;
   int followN = -1; QcPeerPose followPose; bool haveFollow = false;   // op follow: -1 playing, 0 free fly, > 0 the followed player's number
+  std::string trailRun; double trailRunTime = 0, trailRunAt = 0; bool trailRunPaused = false;
   std::string watchedKeysSender;
   uint32_t watchedKeys = 0;
   unsigned watchedKeysGeneration = 0;
@@ -717,9 +719,15 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       hub.service([&](int bits, const std::string& text) {
         const bool watchedSound = (bits & QC_NET_FOLLOW_SOUND) && sessionAudio && followN > 0;
         const bool legacyWatchedState = (bits & QC_NET_FOLLOW_STATE) && !coreProvidesHudKeys;
-        if (!watchedSound && !legacyWatchedState && !traceFollowHud) return;
+        if (!watchedSound && !(bits & QC_NET_FOLLOW_STATE) && !traceFollowHud) return;
         nc::J message;
         if (!nc::parseJson(text, message)) return;
+        if ((bits & QC_NET_FOLLOW_STATE) && followN > 0 && message.str("type") == "run" && nc::isFollowedSender(followN, message.str("id"))) {
+          const std::string state = message.str("r"); const double t = message.num("t", 0);
+          const double previous = trailRunTime + (trailRun == "running" && !trailRunPaused ? std::max(0.0, now - trailRunAt) : 0);
+          if (!trailRun.empty() && state != "finished" && (state != trailRun || (state == "running" && t < previous - 0.1))) qc_sim_trail_clear();
+          trailRun = state; trailRunTime = t; trailRunAt = now; const nc::J* paused = message.get("p"); trailRunPaused = paused && paused->t == nc::J::Bool && paused->b;
+        }
         if (watchedSound) {
           nc::watchedSound(message, followN);
         } else if ((bits & QC_NET_FOLLOW_STATE) && message.str("type") == "keys") {
@@ -1105,6 +1113,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
             else if (followN == 0) sim.setNoclip(false);
           }
           if (followN != n) {
+            qc_sim_trail_clear(); trailRun.clear();
             // HUD deltas and sim ops drain separately. Keep a clock received after this follow op.
             followClockBoundary = std::max(followClockBoundary, message.receivedAt);
             if (n <= 0 || ghostClockReceived < followClockBoundary) ghostClock = {};
@@ -1233,7 +1242,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       hub.state(ws);
     }
     if (followN > 0 && qc_peer_pose(followN, &followPose)) haveFollow = true;
-    if (followN > 0 && haveFollow) { for (int k = 0; k < 3; ++k) { cur.pos[k] = followPose.pos[k]; cur.vel[k] = followPose.vel[k]; } cur.crouched = followPose.crouched != 0; g_input.yaw = followPose.yaw; g_input.pitch = followPose.pitch; }   // the camera, speedometer and minimap are the followed player's
+    if (followN > 0 && haveFollow) { for (int k = 0; k < 3; ++k) { cur.pos[k] = followPose.pos[k]; cur.vel[k] = followPose.vel[k]; } cur.crouched = followPose.crouched != 0; g_input.yaw = followPose.yaw; g_input.pitch = followPose.pitch; qc_sim_trail_push(cur.pos[0], cur.pos[2]); }   // the camera, speedometer and minimap are the followed player's
     if (sharedMatch) nc::matchHud(sessionHud);
     if (haveNet && sharedMatch) {
       const int board = (optPql ? 0 : 3) + (optHook ? 2 : optWeaponS ? 0 : 1);
@@ -1398,8 +1407,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           ~AllocationScope() { nc::frameAllocations = previous; if (previous) *previous += count; }
         } counters{nc::frameAllocations, allocs};
         if (optBench) nc::frameAllocations = &allocs;
-        // The browser clips relative to the local body even while spectating a peer.
-        const double playerY = followN > 0 && haveFollow ? sim.out()[1] : cur.pos[1];
+        // Use the same position as the minimap centre, including a followed player.
+        const double playerY = cur.pos[1];
         mmQueryValid = world.recordMinimap(b, sc.w, sc.h, box, mmView, playerY, mmMinY,
                                            t, poseBytes.data(), nPoses, optBench ? qpool : VK_NULL_HANDLE);
         if (optBench) benchMinimapAllocs += allocs;
@@ -1502,7 +1511,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           st.flags = mc.flags; st.boxPx = mc.boxPx; st.trailColor = mc.trailColor; st.ghostColor = mc.ghostColor;
           st.fovTenths = (uint32_t)lround(g_set->fov * 10); st.x = mc.x; st.y = mc.y; st.scale = mc.scale;
           static float trailBuf[2000];
-          if (mmView.w > 0 && (mc.flags & 4u)) st.trailCount = (uint32_t)sim.trail(trailBuf, 1000);
+          if (followN != 0 && mmView.w > 0 && (mc.flags & 4u)) st.trailCount = (uint32_t)sim.trail(trailBuf, 1000);
           hud.setMinimap(st, mmView, trailBuf, mmGhost);
         }
         if (optSim && haveHud) { uint8_t cg[136]; const bool have = sim.cgaz(cg); hud.setCgaz(g_cgazOn && have, cg, g_input.yaw * 180.0 / M_PI, 2 * atan(tan(fov * M_PI / 360) * ((double)sc.w / sc.h)) * 180 / M_PI, g_cgazY, g_set->cgazFull != 0 ? 2u : 0u); }   // the strafe HUD: this frame's view angle and horizontal fov
@@ -1587,6 +1596,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     NC_CK(vkQueueSubmit(c.queue, 1, &sub, fence));
     VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR}; pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &sc.done[idx]; pi.swapchainCount = 1; pi.pSwapchains = &sc.sc; pi.pImageIndices = &idx;
     VkResult pr = vkQueuePresentKHR(c.queue, &pi);
+    if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) ++g_presents;
     if (resizeStarted && (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR)) {
       nc::logf("resize: first Vulkan present accepted after %.1f ms", 1000.0 * (nc::qpcNow() - resizeStarted) / freq);
       resizeStarted = 0;

@@ -80,6 +80,8 @@ static const char* const kCoreFunctions[] = {
   "qc_sim_hud",
   "qc_sim_cgaz",
   "qc_sim_trail",
+  "qc_sim_trail_push",
+  "qc_sim_trail_clear",
   "qc_sim_event_count",
   "qc_sim_event",
   "qc_sim_events_clear",
@@ -529,6 +531,8 @@ static int (*p_qc_sim_item_visible)(int index);
 static void (*p_qc_sim_hud)(QcHud* out);
 static int (*p_qc_sim_cgaz)(QcCgaz* out);
 static int (*p_qc_sim_trail)(float* out_xz, int maxPoints);
+static void (*p_qc_sim_trail_push)(double x, double z);
+static void (*p_qc_sim_trail_clear)(void);
 static int (*p_qc_sim_event_count)(void);
 static int (*p_qc_sim_event)(int index, QcEvent* out);
 static void (*p_qc_sim_events_clear)(void);
@@ -965,6 +969,8 @@ int qc_sim_item_visible(int index) { return p_qc_sim_item_visible(index); }
 void qc_sim_hud(QcHud* out) { p_qc_sim_hud(out); }
 int qc_sim_cgaz(QcCgaz* out) { return p_qc_sim_cgaz(out); }
 int qc_sim_trail(float* out_xz, int maxPoints) { return p_qc_sim_trail(out_xz, maxPoints); }
+void qc_sim_trail_push(double x, double z) { p_qc_sim_trail_push(x, z); }
+void qc_sim_trail_clear(void) { p_qc_sim_trail_clear(); }
 int qc_sim_event_count(void) { return p_qc_sim_event_count(); }
 int qc_sim_event(int index, QcEvent* out) { return p_qc_sim_event(index, out); }
 void qc_sim_events_clear(void) { p_qc_sim_events_clear(); }
@@ -1408,6 +1414,8 @@ bool bindCoreTable(void* library, std::string& missing, bool bind) {
     {"qc_sim_hud", (void**)&p_qc_sim_hud},
     {"qc_sim_cgaz", (void**)&p_qc_sim_cgaz},
     {"qc_sim_trail", (void**)&p_qc_sim_trail},
+    {"qc_sim_trail_push", (void**)&p_qc_sim_trail_push},
+    {"qc_sim_trail_clear", (void**)&p_qc_sim_trail_clear},
     {"qc_sim_event_count", (void**)&p_qc_sim_event_count},
     {"qc_sim_event", (void**)&p_qc_sim_event},
     {"qc_sim_events_clear", (void**)&p_qc_sim_events_clear},

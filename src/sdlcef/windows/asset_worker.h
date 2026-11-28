@@ -49,6 +49,17 @@ inline bool Digest(const std::string& value){return value.size()==64&&value.find
 inline CefRefPtr<CefDictionaryValue> Error(const char* text){auto d=CefDictionaryValue::Create();d->SetBool("ok",false);d->SetString("error",text);return d;}
 inline CefRefPtr<CefDictionaryValue> Success(CefRefPtr<CefValue> value=nullptr){auto d=CefDictionaryValue::Create();d->SetBool("ok",true);if(value)d->SetValue("data",value);return d;}
 inline CefRefPtr<CefValue> Value(CefRefPtr<CefDictionaryValue> d){auto v=CefValue::Create();v->SetDictionary(d);return v;}
+inline CefRefPtr<CefDictionaryValue> ModelRead(CefRefPtr<CefListValue> args) {
+  if(!args||args->GetSize()!=1||args->GetType(0)!=VTYPE_STRING)return Error("Invalid model selection");
+  std::filesystem::path path(args->GetString(0).ToWString());auto ext=path.extension().wstring();
+  std::transform(ext.begin(),ext.end(),ext.begin(),[](wchar_t ch){return static_cast<wchar_t>(towlower(ch));});
+  if(!path.is_absolute()||ext!=L".glb"||!NoReparse(path))return Error("Expected a regular GLB file");
+  File file;if(!file.Open(path,GENERIC_READ,OPEN_EXISTING))return Error("Model file unavailable");
+  const auto size=file.Size();if(size<4||size>8ull*1024*1024)return Error("Model must be at most 8 MiB");
+  std::vector<char> bytes(static_cast<size_t>(size));if(!file.Read(bytes.data(),static_cast<DWORD>(size)))return Error("Model read failed");
+  if(std::memcmp(bytes.data(),"glTF",4)!=0)return Error("Expected a GLB file");
+  auto data=CefDictionaryValue::Create();data->SetBool("cancelled",false);data->SetString("name",path.filename().wstring());data->SetString("base64",CefBase64Encode(bytes.data(),bytes.size()));return Success(Value(data));
+}
 inline CefRefPtr<CefDictionaryValue> Config(const std::string& op,CefRefPtr<CefListValue> args) {
   if(!args||args->GetSize()!=(op=="config-write"?2u:1u)||args->GetType(0)!=VTYPE_STRING)return Error("Invalid config selection");
   std::filesystem::path path(args->GetString(0).ToWString());auto extension=path.extension().wstring();
@@ -178,7 +189,7 @@ class AssetWorker {
   std::atomic<unsigned> epoch{0};
   ~AssetWorker(){Stop();}
   std::filesystem::path PathOf(const std::string& kind,const std::string& key){return assets_.PathOf(kind,key);}
-  bool Start(const std::filesystem::path& profile){if(!assets_.Initialize(profile))return false;thread_=std::thread([this]{for(;;){AssetJob job;{std::unique_lock<std::mutex> lock(mutex_);wake_.wait(lock,[&]{return stopping_||!queue_.empty();});if(stopping_)break;job=std::move(queue_.front());queue_.pop_front();}if(job.op=="reset"||job.epoch==epoch.load())job.response=Serialize(job.op=="config-read"||job.op=="config-write"?Config(job.op,job.args):assets_.Call(job.op,job.args));{std::lock_guard<std::mutex> lock(mutex_);--pending_;if(job.id&&!job.response.empty())replies_.push_back(std::move(job));}}assets_.Reset();});return true;}
+  bool Start(const std::filesystem::path& profile){if(!assets_.Initialize(profile))return false;thread_=std::thread([this]{for(;;){AssetJob job;{std::unique_lock<std::mutex> lock(mutex_);wake_.wait(lock,[&]{return stopping_||!queue_.empty();});if(stopping_)break;job=std::move(queue_.front());queue_.pop_front();}if(job.op=="reset"||job.epoch==epoch.load())job.response=Serialize(job.op=="model-read"?ModelRead(job.args):job.op=="config-read"||job.op=="config-write"?Config(job.op,job.args):assets_.Call(job.op,job.args));{std::lock_guard<std::mutex> lock(mutex_);--pending_;if(job.id&&!job.response.empty())replies_.push_back(std::move(job));}}assets_.Reset();});return true;}
   bool Submit(int id,const std::string& op,CefRefPtr<CefListValue> args){std::lock_guard<std::mutex> lock(mutex_);if(!thread_.joinable()||stopping_||pending_>=16)return false;++pending_;queue_.push_back({id,epoch.load(),op,{},args->Copy()});wake_.notify_one();return true;}
   void Reset(){++epoch;std::lock_guard<std::mutex> lock(mutex_);pending_-=queue_.size();queue_.clear();replies_.clear();if(thread_.joinable()&&!stopping_){++pending_;queue_.push_back({0,epoch.load(),"reset",{},nullptr});wake_.notify_one();}}
   std::deque<AssetJob> Take(){std::lock_guard<std::mutex> lock(mutex_);std::deque<AssetJob> result;result.swap(replies_);return result;}

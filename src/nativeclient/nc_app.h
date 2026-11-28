@@ -23,6 +23,7 @@ bool appGetPose(double out[14]);   // as of the last frame, false before the fir
 bool appPoseScript(std::string& js);   // the window.qrazyNativePose(...) call for that frame, with its movers; false before the first
 void appClearOps();      // drop ops of an earlier match; call before starting one
 bool appTakeStarted();   // true once after the match loaded its map
+uint32_t appPresentCount();   // frames presented so far, any thread
 bool appHudFeed();
 bool appAudioFeed();
 void appHudReady();

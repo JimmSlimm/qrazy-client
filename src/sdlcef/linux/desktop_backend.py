@@ -178,6 +178,15 @@ def serve(profile):
                     if not reply.get('ok'): raise ValueError('Signed update verification failed')
                     value=reply['data']
                     if op=='update-install':value=dict(phase='close-required',message='Closing to install. Open Qrazy manually afterward.')
+                elif op=='model-read':
+                    path=pathlib.Path(args[0])
+                    if len(args)!=1 or not path.is_absolute() or path.suffix.lower()!='.glb' or path.is_symlink(): raise ValueError('Expected a regular GLB file')
+                    with open_file(path,os.O_RDONLY) as f:
+                        size=os.fstat(f.fileno()).st_size
+                        if size<4 or size>8*CHUNK: raise ValueError('Model must be at most 8 MiB')
+                        data=f.read(8*CHUNK+1)
+                    if len(data)!=size or data[:4]!=b'glTF': raise ValueError('Expected a GLB file')
+                    value=dict(cancelled=False,name=path.name,base64=base64.b64encode(data).decode('ascii'))
                 elif op in ('config-read','config-write'):
                     # Paths come only from SDL's native picker, never renderer args.
                     path=pathlib.Path(args[0])
