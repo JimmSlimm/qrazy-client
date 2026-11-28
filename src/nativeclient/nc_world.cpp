@@ -577,6 +577,17 @@ static void prepareGun(World::Impl& w, const CameraIn& cam, int slot, uint32_t d
   w.grab(g.list, false); if (g.list.ent.empty()) return;
   const int pb = rc_pass_block(cp); uint8_t* sl = w.passBuf.ptr + (size_t)slot * PASS_SLOT; memset(sl, 0, PASS_SLOT); if (pb > 0 && pb <= PASS_SLOT) memcpy(sl, rc_pass_block_ptr(), (size_t)pb);
   *(float*)(sl + 140) = 1.f; *(float*)(sl + 184) = (float)time; *(float*)(sl + 188) = (float)time;
+  const auto& obj = *w.obj;
+  if (obj.gunGlowOffset != PASS_SLOT) {
+    const float bands[] = {
+      (obj.gunGlowMask & 1) ? 1.f : 0.f,
+      (obj.gunGlowMask & 2) ? 1.f : 0.f,
+      (obj.gunGlowMask & 4) ? 1.f : 0.f,
+    };
+    memcpy(sl + obj.gunGlowOffset, bands, sizeof bands);
+  }
+  if (obj.gunGlowTimeOffset != PASS_SLOT)
+    memcpy(sl + obj.gunGlowTimeOffset, &obj.gunGlowTime, sizeof obj.gunGlowTime);
   memcpy(rc_lights_view(), cam.view, sizeof cam.view);
   const float* gunLights = rc_viewgun_lights(cam.pos[0], cam.pos[1], cam.pos[2], w.worldless ? 0 : 1);
   memcpy(w.lightBuf.ptr + (size_t)slot * LIGHT_SLOT, gunLights, 480);
@@ -910,13 +921,9 @@ int World::addCoreModel(int kind, double radius) {
 }
 
 void World::setGunGlow(uint32_t mask, double time) {
-  Impl& w = *m; if (!w.obj) return; const float phase = (float)fmod(time, 1.0 / 0.35);   // the shader's bands repeat every 1 / 0.35 s
-  for (int h : w.obj->gunHandles) { ObjModel& model = w.obj->models[(size_t)w.obj->insts[h].model];
-    for (float* v : model.glowPtrs) { v[0] = (mask & 1) ? 1.f : 0.f; v[1] = (mask & 2) ? 1.f : 0.f; v[2] = (mask & 4) ? 1.f : 0.f; }
-    for (float* v : model.glowTimePtrs) *v = phase; }
-  for (const auto& r : w.obj->rotors) { const int node = r.first; for (const auto& in : w.obj->insts) if (in.node == node) { ObjModel& model = w.obj->models[(size_t)in.model];   // the spinning barrel / rotor is its own node
-      for (float* v : model.glowPtrs) { v[0] = (mask & 1) ? 1.f : 0.f; v[1] = (mask & 2) ? 1.f : 0.f; v[2] = (mask & 4) ? 1.f : 0.f; }
-      for (float* v : model.glowTimePtrs) *v = phase; } }
+  if (!m->obj) return;
+  m->obj->gunGlowMask = mask;
+  m->obj->gunGlowTime = (float)fmod(time, 1.0 / 0.35);   // the shader's bands repeat every 1 / 0.35 s
 }
 
 static void recordDraws(World::Impl& w, VkCommandBuffer cb, int i, uint32_t base, size_t count,

@@ -3,12 +3,15 @@
 // Models come from the core's GLB reader (rc_model_parse_glb); programs are the core's LIT variants in the Vulkan dialect.
 
 struct GeoPart { uint32_t first = 0, count = 0; Image tex; bool hasTex = false, flat = false, clamp = false; /* flat: sampled with repeat wrapping, level 0 only (Material.wrapS 10497) */ double color[3] = {1, 1, 1}; double rough = 1, metal = 0, opacity = 1; };
-struct ObjModel { bool transparent = false, hasEmission = false; float* opacityPtr = nullptr; float* diffusePtr = nullptr; int prog = -1; Buf vb, ib; std::vector<GeoPart> parts; std::vector<VkDescriptorSet> sets; std::vector<size_t> matOffs; double size = 1; std::vector<float*> glowPtrs, glowTimePtrs; };   // matOffs: each part's material block (768 bytes: 512 material + 256 stage); glow*: each part's powerup glow uniforms (view weapons)
+struct ObjModel { bool transparent = false, hasEmission = false; float* opacityPtr = nullptr; float* diffusePtr = nullptr; int prog = -1; Buf vb, ib; std::vector<GeoPart> parts; std::vector<VkDescriptorSet> sets; std::vector<size_t> matOffs; double size = 1; };   // matOffs: each part's material block (768 bytes: 512 material + 256 stage)
 enum { NODE_MESH = 16, NODE_SPRITE = 32, NODE_CLAIMED = 256, NODE_LINES = 4096 };   // NODE_LINES: the mesh is line segments (scene_store.hpp F_LINES -> the state's topology)
 constexpr int PICKUP_GLOW_MATERIAL = 9;
 enum { A_POS = 0, A_QUAT = 1, A_SCALE = 2, A_SPHERE = 5, A_PARENT = 16, A_RENDER_ORDER = 17, A_MATERIAL = 18, A_OBJECT_ID = 19, A_FLAGS = 20, A_LAYERS = 21, A_CLAIM_MASK = 23, A_MAT_FLAGS = 32, A_MAT_ID = 33 };
 
 struct World::Impl::Obj {
+  uint32_t gunGlowOffset = PASS_SLOT, gunGlowTimeOffset = PASS_SLOT;
+  uint32_t gunGlowMask = 0;
+  float gunGlowTime = 0;
   std::map<std::string, uint32_t> C;                       // the core's variant constants by name
   std::vector<ObjModel> models; std::map<std::string, int> modelByFile;
   Image pickupGlowTexture;
@@ -158,7 +161,15 @@ static int objModelFromRecord(World::Impl& w, const std::string& id, const std::
   // rc_viewgun_lights packs one directional light and no hemisphere lights.
   m.prog = line ? objProgram(w, "FAMILY_LINE", anyColors ? o.C["FACT_COLORS"] : 0u, 0, 0, gun ? 0 : w.fogMode) : basic ? objProgram(w, "FAMILY_BASIC", facts, 0, 0, gun ? 0 : w.fogMode) : gun ? objProgram(w, "FAMILY_LIT", facts, 1, 0, 0) : objLitProgram(w, facts);
   // (the view weapon uses its own light counts and no fog)
-  const Prog& P = w.progs[m.prog]; const size_t floats = P.stride / 4; std::vector<float> vb(nv * floats);
+  const Prog& P = w.progs[m.prog];
+  if (gun) {
+    for (const UniformSlot& u : P.slots) {
+      if (u.block != BLK_PASS) continue;
+      if (u.source == US_GLOW_POWERUPS && u.offset <= PASS_SLOT - 3 * sizeof(float)) o.gunGlowOffset = u.offset;
+      if (u.source == US_GLOW_TIME && u.offset <= PASS_SLOT - sizeof(float)) o.gunGlowTimeOffset = u.offset;
+    }
+  }
+  const size_t floats = P.stride / 4; std::vector<float> vb(nv * floats);
   for (size_t v = 0; v < nv; ++v) { size_t at = v * floats; for (auto& a : P.inputs) { for (int c = 0; c < a.second; ++c) { float x = 0;
     if (a.first == "position") x = pos[v * 3 + c]; else if (a.first == "normal") x = nrm[v * 3 + c]; else if (a.first == "uv") x = uv[v * 2 + c]; else if (a.first == "color") x = c < 3 ? col[v * 3 + c] : 1.f;
     vb[at + c] = x; } at += (size_t)a.second; } }
@@ -182,7 +193,6 @@ static int objModelFromRecord(World::Impl& w, const std::string& id, const std::
     const double one[1] = {part.opacity}, zero3[3] = {0, 0, 0}, rough[1] = {part.rough}, metal[1] = {part.metal}, at0[1] = {0}, mt[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     for (auto& u : P.slots) { if (u.block != BLK_MATERIAL) continue; const std::string n(P.names + u.nameOffset, u.nameLen);
       if (n == "diffuse") { putSlot(mb, u, part.color, 3); if (&part == &m.parts[0]) m.diffusePtr = (float*)(mb + u.offset); } else if (n == "emissive") putSlot(mb, u, zero3, 3); else if (n == "opacity") { putSlot(mb, u, one, 1); if (&part == &m.parts[0]) m.opacityPtr = (float*)(mb + u.offset); }
-      else if (n == "weaponPowerups") m.glowPtrs.push_back((float*)(mb + u.offset)); else if (n == "weaponPowerupTime") m.glowTimePtrs.push_back((float*)(mb + u.offset));
       else if (n == "roughness") putSlot(mb, u, rough, 1); else if (n == "metalness") putSlot(mb, u, metal, 1); else if (n == "alphaTest") putSlot(mb, u, at0, 1);
       else if (n == "mapTransform" || n == "emissiveMapTransform") putSlot(mb, u, mt, 9); }
   }

@@ -12,6 +12,8 @@ function(qrazy_native_weapon_audio target)
       "${pack}" "${QRAZY_GAME_DIR}/hook-audio.js" "${QRAZY_GAME_DIR}/hook-style.js"
       "${QRAZY_GAME_DIR}/rocket-audio.js" "${QRAZY_GAME_DIR}/rocket-audio-data.js"
       "${QRAZY_GAME_DIR}/powerup-audio.js" "${QRAZY_GAME_DIR}/procedural-audio.js"
+      "${QRAZY_GAME_DIR}/water-audio.js" "${QRAZY_GAME_DIR}/spray-audio.js"
+      "${QRAZY_GAME_DIR}/mover-audio.js"
     VERBATIM)
   target_sources(${target} PRIVATE "${header}")
   target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

@@ -500,6 +500,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   std::array<bool, 11> customFire{};
   double gunKick = 0;
   std::vector<uint8_t> simBsp; std::string simFixes, simName;   // what the sim was loaded from: a respawn loads it again (the core has no reset call)
+  int audioMapArchive = -1;
   nc::Sim sim; nc::PlayerView cur; std::vector<uint8_t> poseBytes; int nPoses = 0; bool poseDirty = true; bool poseNowWanted = false; std::string heldEvents;   /* restart / page command: run events (JSON objects) waiting for the next state push */
   double simPushAt = -1e9; int pushTainted = -1, pushRun = -1;
   const auto loadSim = [&]() {
@@ -548,7 +549,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     simFixes = readText(optFixes);
     if (optRunway) { optMapName = "runway"; if (!loadSim()) nc::fatal("sim: %s", sim.error().c_str()); }
     else {
-    std::vector<uint8_t>& bsp = simBsp; if (!haveWorld || !fs.read(optBsp, bsp)) nc::fatal("--sim needs --root and --bsp");
+    std::vector<uint8_t>& bsp = simBsp; if (!haveWorld || !fs.read(optBsp, bsp, &audioMapArchive)) nc::fatal("--sim needs --root and --bsp");
     std::string name = optBsp.substr(optBsp.find_last_of('/') == std::string::npos ? 0 : optBsp.find_last_of('/') + 1); name = name.substr(0, name.find_last_of('.')); optMapName = name;
     simName = name; if (!loadSim()) nc::fatal("sim: %s", sim.error().c_str());
     }
@@ -603,7 +604,16 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   buildTriggers();
   if (haveHud && (haveWorld && !optRunway)) { world.onProgress = nullptr; showLoading("Loading " + loadName + ": starting", 0.98, true); hud.endLoading(); }
   nc::Audio audio; bool haveAudio = false;
-  if (sessionAudio && !optNoSound) { haveAudio = audio.init(&fs); }
+  if (sessionAudio && !optNoSound) { haveAudio = audio.init(&fs, audioMapArchive); }
+  const auto applyHookStyle = [&](const nc::J* pageHost) {
+    if (haveAudio) audio.setWebHook(pageHost && pageHost->str("hookStyle") == "web");
+  };
+  if (haveAudio) {
+    std::string json;
+    { std::lock_guard<std::mutex> g(g_pageMu); json = g_settingsJson; }
+    nc::J settings;
+    if (nc::parseJson(json, settings)) applyHookStyle(settings.get("host"));
+  }
   const bool pageSoundFeed = pageAudioFeed && sessionAudio && haveAudio;
   // what the client itself does with the settings values: once at the start and after each change
   const auto applyValues = [&]() {
@@ -798,6 +808,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       if (accepted && nc::parseJson(j, r) && r.t == nc::J::Obj) {
         auto flag = [](const nc::J* o, const char* k) { const nc::J* v = o ? o->get(k) : nullptr; return v && v->t == nc::J::Bool && v->b; };
         const nc::J* ho = r.get("host");   // what only the page can work out
+        applyHookStyle(ho);
         const auto part = [&](const char* k) { const nc::J* v = ho ? ho->get(k) : nullptr; return v && v->t == nc::J::Obj ? v : nullptr; };
         if (const nc::J* hl = part("hud")) {
           g_speedoMax = hl->num("speedBarMax", 1200);
@@ -999,7 +1010,11 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       ops.clear(); { std::lock_guard<std::mutex> g(g_opMu); ops.swap(g_ops); }
       auto keepRunEvents = [&]() {   // before a restart's events are dropped: the page still has to hear of the new life (RESET id 1..3; 0 is a load), a death and an aborted run
         evs.clear(); sim.drainEvents(evs);
-        for (const nc::Sim::Event& e : evs) if ((e.type == QC_EV_RESET && e.id >= 1 && e.id <= 3) || e.type == QC_EV_DEATH || e.type == QC_EV_RUN_ABORT) appendEventJson(heldEvents, e);
+        for (const nc::Sim::Event& e : evs) {
+          const bool newLife = e.type == QC_EV_RESET && e.id >= 1 && e.id <= 3;
+          if (newLife && haveAudio) audio.discardShots();   // before this frame's cues are drained
+          if (newLife || e.type == QC_EV_DEATH || e.type == QC_EV_RUN_ABORT) appendEventJson(heldEvents, e);
+        }
       };
       auto afterRespawn = [&](const char* why, int64_t r0) {
         // after a respawn or a mode reload: view angles from the spawn, the client's own caches start over (the trail is the core's; pending effect events are dropped)
@@ -1194,7 +1209,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           else if (e.type == QC_EV_HOOK_END)
             hub.effect(QC_NET_HOOK, 0, 0, 0, nullptr);
         }
-        if (e.type == QC_EV_RESET) cameraReset = true;
+        if (e.type == QC_EV_RESET) { cameraReset = true; if (e.id >= 1 && e.id <= 3 && haveAudio) audio.discardShots(); }
       }
       if (g_simOut) {   // the page's state push: events (all but the per-tick weapon flight updates: pickups, start speed, checkpoints, jump speeds ...) plus the core's taint and run state, which follow the core even without events. Sent with events, when taint or run change, and 4 times a second while the clock runs
         std::string& js = heldEvents;

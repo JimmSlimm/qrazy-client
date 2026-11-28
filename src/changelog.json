@@ -1,6 +1,21 @@
 {
   "releases": [
     {
+      "version": "0.6.3",
+      "date": "2026-11-28",
+      "added": [],
+      "changed": [
+        "Native matches use the browser's sounds for entering and leaving water, picking up Quad Damage, Regeneration, Invisibility and Battle Suit, using Flight, powerups wearing off, spray paint, and doors opening."
+      ],
+      "fixed": [
+        "Native matches cut lingering gameplay sounds when you restart a run.",
+        "Native matches now prefer a map's own sound when it shares a name with a sound in a shared archive.",
+        "Fixed stereo panning for positional sounds in native matches.",
+        "Native multiplayer now plays the Bluez and Stey chat sounds.",
+        "Fixed the held weapon's powerup glow in native matches."
+      ]
+    },
+    {
       "version": "0.6.2",
       "date": "2026-11-28",
       "added": [

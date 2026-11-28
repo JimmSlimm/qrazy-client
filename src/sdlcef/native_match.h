@@ -68,7 +68,7 @@ bool ParseNativeMatch(const std::string& json,AssetPath assetPath,const std::fil
     cmd+=std::string(openArena?" --oa-pk3 ":pooled?" --pooled-pk3 ":" --pk3 ")+"\""+p+"@"+std::to_string(AssetHeader)+"\"";++mounted;
   }
   if(cmd.find(" --audio-feed")!=std::string::npos){
-    for(const char* pack:{"funny-sounds.pk3","funny-special.pk3","funny-sounds-2.pk3","funny-sounds-3.pk3"}){
+    for(const char* pack:{"funny-sounds.pk3","funny-special.pk3","funny-sounds-2.pk3","funny-sounds-3.pk3","funny-sounds-4.pk3"}){
       auto path=assetPath("sound",std::string("https://qrazy-oa-cache.invalid/")+pack);
       const std::string p=path.string();
       if(NativeText(p,1024)&&cmd.find(p+"@")==std::string::npos)cmd+=" --funny-pk3 \""+p+"@"+std::to_string(AssetHeader)+"\"";
