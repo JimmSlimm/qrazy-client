@@ -50,6 +50,8 @@ struct FxState {
   struct Beam { std::vector<int> model, node; std::vector<float> base; std::vector<bool> spiral; double age = 0, life = 0; bool on = false; };   // one model + node per mesh of the core's beam record
   std::vector<Beam> beams; size_t beamNext = 0;
   struct HookSet { std::vector<int> links; int head = -1; bool on = false; }; std::vector<HookSet> hooks;   // the hook cables (slot 0 = the player's, one more for each other player): a node per chain link and the head
+  struct Spray { int id = 0, mover = 0, model = -1, node = -1; double pos[3] = {}; unsigned long long order = 0; };
+  std::vector<Spray> sprays; unsigned long long sprayOrder = 0;
   double markTime = 5.0; unsigned rng = 12345;
   double rnd() { rng = rng * 1664525u + 1013904223u; return (rng >> 8) / 16777216.0; }
   FxState() {
@@ -141,6 +143,81 @@ static void fxMarkImpl(World::Impl& w, int style, const double pos[3], const dou
   s.age = 0;
   s.life = fx.markTime;
   s.on = true;
+}
+
+// A spray's node: at its place, or carried by its mover's pose (pos + euler of the BSP model; at rest without poses).
+static void sprayPlace(World::Impl& w, const FxState::Spray& s, const uint8_t* poses, int nPoses) {
+  double at[3] = {s.pos[0], s.pos[1], s.pos[2]}, q[4] = {0, 0, 0, 1};
+  if (s.mover > 0 && poses && s.mover < nPoses) {
+    rc::fp::Pose m; memcpy(&m, poses + (size_t)s.mover * sizeof m, sizeof m);
+    if (m.reserved) {
+      for (int k = 0; k < 3; ++k) {   // x then y then z (a mover turns about one axis only)
+        double axis[4] = {0, 0, 0, cos(m.euler[k] / 2)}, out[4]; axis[k] = sin(m.euler[k] / 2); quatMul(q, axis, out); memcpy(q, out, sizeof q); }
+      const double* v = s.pos;
+      const double t[3] = {2 * (q[1] * v[2] - q[2] * v[1]), 2 * (q[2] * v[0] - q[0] * v[2]), 2 * (q[0] * v[1] - q[1] * v[0])};
+      const double turned[3] = {v[0] + q[3] * t[0] + q[1] * t[2] - q[2] * t[1], v[1] + q[3] * t[1] + q[2] * t[0] - q[0] * t[2], v[2] + q[3] * t[2] + q[0] * t[1] - q[1] * t[0]};
+      for (int k = 0; k < 3; ++k) at[k] = m.pos[k] + turned[k];
+    }
+  }
+  fxNode(w, s.node, at, q, 1, 1, 1, true);
+}
+
+static void sprayRemoveImpl(World::Impl& w, int id) {
+  if (!w.fxp) return;
+  for (auto& s : fxOf(w).sprays) if (s.id && (!id || s.id == id)) { s.id = 0; fxNodeHide(w, s.node); }
+}
+
+// Called between frames (the previous one's fence is waited for): a reused slot's texture and buffers are not in use.
+static bool sprayImpl(World::Impl& w, const World::SprayIn& in) {
+  if (in.id <= 0 || in.w < 1 || in.h < 1 || in.w > 256 || in.h > 256 || in.rgba.size() != (size_t)in.w * in.h * 4 || !(in.size > 0) || in.size > 1024) return false;
+  const size_t cut = in.verts.size() / 2;
+  if (in.verts.size() % 2 || cut % 3 || cut > (size_t)World::SPRAY_VERTICES) return false;
+  for (int k = 0; k < 3; ++k) if (!std::isfinite(in.pos[k]) || !std::isfinite(in.normal[k]) || !std::isfinite(in.right[k]) || !std::isfinite(in.up[k])) return false;
+  FxState& fx = fxOf(w);
+  sprayRemoveImpl(w, in.id);
+  FxState::Spray* slot = nullptr;
+  for (auto& s : fx.sprays) if (!s.id) { slot = &s; break; }
+  if (!slot && fx.sprays.size() < (size_t)World::SPRAY_SLOTS) { fx.sprays.emplace_back(); slot = &fx.sprays.back(); }
+  if (!slot) for (auto& s : fx.sprays) if (!slot || s.order < slot->order) slot = &s;
+  FxState::Spray& s = *slot;
+  if (s.model < 0) {
+    const double white[3] = {1, 1, 1};
+    s.model = objBasicModel(w, std::vector<float>((size_t)World::SPRAY_VERTICES * 3), {}, std::vector<uint32_t>(World::SPRAY_VERTICES), in.rgba.data(), in.w, in.h, white, 1, true);
+    s.node = objAddNode(w, s.model, 2.0 * in.size, 3);
+  } else {
+    ObjModel& model = w.obj->models[s.model]; Image& tex = model.parts[0].tex;
+    vkDestroyImageView(w.c.dev, tex.view, nullptr); vkDestroyImage(w.c.dev, tex.img, nullptr); vkFreeMemory(w.c.dev, tex.mem, nullptr);
+    tex = makeTexture(w.c, in.rgba.data(), in.w, in.h, false);
+    for (auto& u : w.progs[model.prog].slots) {
+      if (u.block != BLK_SAMPLER) continue;
+      const std::vector<VkDescriptorImageInfo> ii(u.count ? u.count : 1, VkDescriptorImageInfo{w.samp, tex.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+      VkWriteDescriptorSet wr = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; wr.dstSet = model.sets[0]; wr.dstBinding = u.binding; wr.descriptorCount = (uint32_t)ii.size(); wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; wr.pImageInfo = ii.data();
+      vkUpdateDescriptorSets(w.c.dev, 1, &wr, 0, nullptr);
+    }
+  }
+  if (s.node < 0) return false;
+  // the whole square as two triangles facing the normal (right x up)
+  const float square[12] = {-.5f, .5f, -.5f, -.5f, .5f, .5f, .5f, .5f, -.5f, -.5f, .5f, -.5f};
+  const float* xy = cut ? in.verts.data() : square; const size_t nv = cut ? cut : 6;
+  std::vector<float> points(nv * 3), uv(nv * 2);
+  for (size_t i = 0; i < nv; ++i) {
+    const float x = xy[i * 2], y = xy[i * 2 + 1];
+    for (int k = 0; k < 3; ++k) points[i * 3 + k] = (float)((in.right[k] * x + in.up[k] * y) * in.size + in.normal[k] * .15);
+    uv[i * 2] = x + .5f; uv[i * 2 + 1] = .5f - y;
+  }
+  ObjModel& model = w.obj->models[s.model];
+  auto* indices = reinterpret_cast<uint32_t*>(model.ib.ptr); for (size_t i = 0; i < nv; ++i) indices[i] = (uint32_t)i;
+  objWriteBasicVertices(w.progs[model.prog], reinterpret_cast<float*>(model.vb.ptr), points.data(), uv.data(), nv);
+  model.parts[0].count = (uint32_t)nv;
+  static_cast<double*>(rc_scene_array(A_SPHERE))[w.obj->insts[s.node].node * 4 + 3] = 2.0 * in.size;
+  s.id = in.id; s.mover = in.mover; s.order = ++fx.sprayOrder; for (int k = 0; k < 3; ++k) s.pos[k] = in.pos[k];
+  sprayPlace(w, s, nullptr, 0);
+  return true;
+}
+
+static void sprayPoses(World::Impl& w, const uint8_t* poses, int nPoses) {
+  if (!w.fxp) return;
+  for (const auto& s : fxOf(w).sprays) if (s.id && s.mover > 0) sprayPlace(w, s, poses, nPoses);
 }
 
 static void fxSparksImpl(World::Impl& w, const double pos[3], const double n[3]) {

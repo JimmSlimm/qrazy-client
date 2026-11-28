@@ -772,6 +772,8 @@ void World::drawGhostPath(bool on, int k, double width, double opacity, const do
     L.res[0] = (float)resW; L.res[1] = (float)resH; *L.width = (float)width; *L.opacity = (float)opacity; for (int c = 0; c < 3; ++c) L.diffuse[c] = (float)rgb[c];
     o.models[(size_t)L.model].parts[0].count = (uint32_t)segs * 18; flags[L.node] |= 2u; }
 }
+bool World::spray(const SprayIn& in) { return m->obj && sprayImpl(*m, in); }
+void World::removeSpray(int id) { if (m->obj) sprayRemoveImpl(*m, id); }
 void World::fxMark(int style, const double pos[3], const double normal[3], double radius, bool runway) { if (m->obj) fxMarkImpl(*m, style, pos, normal, radius, runway); }
 void World::fxSparks(const double pos[3], const double normal[3]) { if (m->obj) fxSparksImpl(*m, pos, normal); }
 void World::fxBlast(int weapon, const double pos[3], double radius, const double* normal, bool ghost) { if (m->obj) fxBlastImpl(*m, weapon, pos, radius, normal, ghost); }
@@ -951,6 +953,7 @@ static void recordDraws(World::Impl& w, VkCommandBuffer cb, int i, uint32_t base
 void World::record(VkCommandBuffer cb, VkFramebuffer mainFb, int sw, int sh, const CameraIn& cam, double time, const uint8_t* poses, int nPoses, const std::function<void(VkCommandBuffer)>& overlay) {
   if (m->worldless) { recordWorldless(*m, cb, mainFb, sw, sh, cam, time, overlay); return; }
   Impl& w = *m; const auto t0 = std::chrono::steady_clock::now(); ++w.frameStamp; w.st.worldDraws = 0; w.st.objectDraws = 0;
+  if (w.obj) sprayPoses(w, poses, nPoses);
   // ---- plan
   rc_frame_begin();
   PlanIn* in = (PlanIn*)rc_plan_in(); memset(in, 0, sizeof *in);

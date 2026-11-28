@@ -342,14 +342,18 @@ static void SDLCALL sdlFeed(void* user, SDL_AudioStream* stream, int additional,
 
 bool Audio::init(const FileSource* files, int mapArchive) {
   Impl& a = *m; a.files = files; a.mapArchive = mapArchive; a.voices.reserve(64);
-  if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) { logf("audio: SDL audio init failed: %s", SDL_GetError()); return false; }
+  if (!SDL_WasInit(SDL_INIT_AUDIO)) return false;
   SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "256");   // a small buffer: about 5 ms at 48 kHz (the backend may round it)
   SDL_AudioSpec spec; SDL_zero(spec); spec.format = SDL_AUDIO_F32; spec.channels = 2; spec.freq = 48000;
   a.rate = spec.freq; a.channels = spec.channels;
   a.cacheBrowserAudio();
   a.run = true; a.stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, sdlFeed, &a);
   if (!a.stream) { a.run = false; logf("audio: no output device: %s", SDL_GetError()); return false; }
-  if (!SDL_ResumeAudioStreamDevice(a.stream)) { shutdown(); return false; }
+  if (!SDL_ResumeAudioStreamDevice(a.stream)) {
+    logf("audio: could not start SDL playback: %s", SDL_GetError());
+    shutdown();
+    return false;
+  }
   SDL_AudioSpec dev; int frames = 0; double periodMs = 0; if (SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &dev, &frames) && dev.freq > 0) periodMs = 1000.0 * frames / dev.freq;
   a.st.rate = a.rate; a.st.channels = a.channels; a.st.periodMs = periodMs; a.st.lowLatency = periodMs > 0 && periodMs < 8;
   logf("audio: SDL stream %d Hz, %d channels, device buffer %d frames (%.1f ms)", a.rate, a.channels, frames, periodMs);

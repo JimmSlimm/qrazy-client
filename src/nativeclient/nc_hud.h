@@ -84,6 +84,7 @@ class Hud {
   bool hitClickable(double px, double py, Click* out);
   // The four elements the page sends as templates (angle 5, slick 6, input commands 12, paused 13): each frame the client refreshes them from its own state: the pitch, whether the surface is slick, the pressed movement keys (the sim's key bits 0-5), whether the game is paused.
   void setPausedHint(const std::string& hint);   // the second line of the paused element 13 (the page's template carries none)
+  bool hasInputCmdsTemplate() const;
   void setLive(double pitchDeg, bool slickOn, uint32_t keyMask, bool paused, int liquid);   // liquid: the eye point's contents bits, 0 = out of it (the tint element 19 is the client's to set in a native match)
   bool minimapBox(int width, int height, float out[4]) const;   // framebuffer pixels, after prepare()
   // The view and point arrays must stay valid through prepare().

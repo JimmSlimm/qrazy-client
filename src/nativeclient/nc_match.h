@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -149,11 +150,19 @@ class PeerFxView {
 
 // The followed player's run clock, as of the last HUD message (qc_ses_compose reads it).
 struct FollowClock {
-  bool running = false, paused = false;
+  bool running = false, paused = false, present = false;
   double t = 0, at = 0;   // the followed run time, valid at `at` (the qc_ses_advance clock)
+
+  int timerMs(double now) const {
+    if (!present) return -1;
+    const double seconds = t + (running && !paused ? std::max(0.0, now - at) : 0);
+    if (!std::isfinite(seconds)) return -1;
+    return static_cast<int>(std::clamp(seconds * 1000.0, 0.0, double((std::numeric_limits<int>::max)())));
+  }
 
   void set(const J* j, double received) {
     if (!j || j->t != J::Obj) { *this = {}; return; }
+    present = true;
     const J* r = j->get("running");
     const J* p = j->get("paused");
     running = r && r->t == J::Bool && r->b;

@@ -26,7 +26,7 @@ bool ParseNativeMatch(const std::string& json,AssetPath assetPath,const std::fil
   auto d=value->GetDictionary();const std::string op=d->GetString("op");
   if(op=="stop"){out.stop=true;return true;}
   if(op=="soundfact"){out.simop=true;out.soundfact=true;return true;}
-  if(op=="respawn"||op=="mode"||op=="giveitem"||op=="stat"||op=="removepowerups"||op=="pose"||op=="openText"||op=="closeText"||op=="runack"||op=="ghost"||op=="watchsound"||op=="follow"||op=="capture"||op=="custommodel"||op=="custompickup"){out.simop=true;return true;}   /* ops for the running sim, forwarded as they are: /kill or the respawn button, a mode / physics change */
+  if(op=="respawn"||op=="mode"||op=="giveitem"||op=="stat"||op=="removepowerups"||op=="pose"||op=="openText"||op=="closeText"||op=="runack"||op=="ghost"||op=="watchsound"||op=="follow"||op=="capture"||op=="custommodel"||op=="custompickup"||op=="spray"){out.simop=true;return true;}   /* ops for the running sim, forwarded as they are: /kill or the respawn button, a mode / physics change */
   if(op=="cmd"){   /* a practice command for the core: 16 numbers and a text */
     auto in=d->GetType("in")==VTYPE_LIST?d->GetList("in"):nullptr;bool ok=d->HasKey("cmd")&&in&&in->GetSize()==16&&d->GetType("text")==VTYPE_STRING;
     for(size_t i=0;ok&&i<16;++i)ok=in->GetType(i)==VTYPE_INT||in->GetType(i)==VTYPE_DOUBLE;

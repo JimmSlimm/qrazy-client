@@ -1,9 +1,11 @@
 #include "nc_hub.h"
+#include "nc_json.h"
 #include "nc_platform.h"
 #include "nc_vk.h"
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
 #include <utility>
 
@@ -248,6 +250,7 @@ void Hub::service(const std::function<void(int, const std::string&)>& follow) {
     inputCount_ = socket_.poll(incoming_);
     inputOffset_ = 0;
   }
+  static const bool traceFollowHud = std::getenv("QRAZY_TRACE_FOLLOW_HUD") != nullptr;
   while (inputOffset_ < inputCount_) {
     const auto& r = incoming_[inputOffset_];
     if (r.data.size() > size_t(std::numeric_limits<int>::max())) { ++inputOffset_; continue; }
@@ -257,6 +260,15 @@ void Hub::service(const std::function<void(int, const std::string&)>& follow) {
       drain();
       bits = coreNet().in(r.binary, bytes, int(r.data.size()), now());
       if (bits == -2) break;
+    }
+    if (traceFollowHud && !r.binary) {
+      J msg;
+      if (parseJson(r.data, msg)) {
+        const std::string type = msg.str("type");
+        if (type == "keys") logf("follow HUD hub: keys mask=%.0f coreFlags=%d", msg.num("k", -1), bits);
+        if (type == "run") logf("follow HUD hub: run state=%s t=%.3f coreFlags=%d",
+                                msg.str("r").c_str(), msg.num("t", -1), bits);
+      }
     }
     if (bits > 0) {
       if (bits & QC_NET_PUMP) drain();

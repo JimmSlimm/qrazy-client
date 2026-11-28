@@ -94,16 +94,19 @@ class View {
   void Show(SDL_Window* page, CefRefPtr<CefFrame> frame, bool visible) {
     shown_ = visible;
     tc_set_visible(visible);
-    if (visible) {
-      SDL_ShowWindow(surface_);
-      SDL_HideWindow(page);
-    } else {
+    if (!visible) {
       SDL_SetWindowRelativeMouseMode(surface_, false);
       SDL_StopTextInput(surface_);
       captured_ = text_ = false;
-      SDL_ShowWindow(page);
-      SDL_HideWindow(surface_);
     }
+    SDL_Window* incoming = visible ? surface_ : page;
+    SDL_Window* outgoing = visible ? page : surface_;
+    const bool transfer_focus = SDL_GetKeyboardFocus() == outgoing;
+    SDL_ShowWindow(incoming);
+    if (SDL_GetWindowFlags(incoming) & SDL_WINDOW_MINIMIZED) SDL_RestoreWindow(incoming);
+    // Wayland activation can use the focused surface's input serial.
+    if (transfer_focus) SDL_RaiseWindow(incoming);
+    SDL_HideWindow(outgoing);
     Script(frame, visible ? "window.__qtcOn=true" : "window.__qtcOn=false");
   }
 
@@ -196,6 +199,8 @@ class View {
     tc_set_js_out([](const char* js) { instance_->Queue(js); });
     command_ = request.cmdline;
     next_pose_ = 0;
+    if (!SDL_WasInit(SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO))
+      nc::logf("audio: SDL audio init failed: %s", SDL_GetError());
     const std::string args = command_ + (vsync ? " --pm fifo" : " --pm immediate --cap " + std::to_string(cap));
     tc_start(surface_, args.c_str());
     Show(page, frame, true);
@@ -267,13 +272,8 @@ class View {
       if (text_ != typing && (typing ? SDL_StartTextInput(surface_) : SDL_StopTextInput(surface_))) text_ = typing;
       if (appTakePoseRequest() || SDL_GetTicks() >= next_pose_) {
         next_pose_ = SDL_GetTicks() + 100;
-        double p[14];
-        char js[480];
-        if (appGetPose(p)) {
-          std::snprintf(js, sizeof(js), "window.qrazyNativePose&&window.qrazyNativePose({x:%.3f,y:%.3f,z:%.3f,vx:%.3f,vy:%.3f,vz:%.3f,yaw:%.6f,pitch:%.6f,ex:%.3f,ey:%.3f,ez:%.3f,ground:%s,crouched:%s,weapon:%d})",
-              p[5], p[6], p[7], p[8], p[9], p[10], p[3], p[4], p[0], p[1], p[2],
-              p[11] ? "true" : "false", p[12] ? "true" : "false", static_cast<int>(p[13]));
-          Script(frame, js);
+        if (appPoseScript(pose_js_)) {
+          Script(frame, pose_js_);
         }
       }
     }
@@ -281,5 +281,6 @@ class View {
   }
  private:
   inline static View* hub_view_ = nullptr;
+  std::string pose_js_;   // reused between pose pushes
 };
 }  // namespace QrazyLinuxNative

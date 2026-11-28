@@ -117,6 +117,7 @@ bool Hud::hitClickable(double px, double py, Click* out) {
   return false;
 }
 void Hud::setPausedHint(const std::string& t) { m->pausedHint = t; }
+bool Hud::hasInputCmdsTemplate() const { return m->liveTpl.count(12) != 0; }
 void Hud::setLive(double pitchDeg, bool slickOn, uint32_t keyMask, bool paused, int liquid) { Impl& h = *m; h.liveLiquid = liquid; h.livePitch = pitchDeg; h.liveSlick = slickOn; h.liveKeys = keyMask & 63u; h.livePaused = paused; }
 float Hud::uiScale() const { return m->uiScale; }
 bool Hud::minimapBox(int width, int height, float out[4]) const {

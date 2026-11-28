@@ -20,6 +20,7 @@ void appSetTabCallback(void (*f)(bool down));                      // embedded: 
 void appSetBoard(const std::string& json);                          // embedded: the page's information board message (any thread): {"held":bool,"snap":{...}}
 bool appTakePoseRequest();   // embedded: true once after the page asked for the pose (op "pose"); the host then pushes qrazyNativePose at once
 bool appGetPose(double out[14]);   // as of the last frame, false before the first: eye x, y, z, view yaw, pitch (radians, the sim's axes), feet x, y, z, velocity x, y, z, on ground (0/1), crouched (0/1), held weapon
+bool appPoseScript(std::string& js);   // the window.qrazyNativePose(...) call for that frame, with its movers; false before the first
 void appClearOps();      // drop ops of an earlier match; call before starting one
 bool appTakeStarted();   // true once after the match loaded its map
 bool appHudFeed();

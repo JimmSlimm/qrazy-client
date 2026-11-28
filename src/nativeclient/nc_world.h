@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 struct QcMinimapOut;
 
@@ -65,6 +66,12 @@ class World {
   // projectiles (weapon 5 rocket, 4 grenade, 8 plasma, 9 BFG) and the rail beam. Call fxUpdate once per frame with the frame's time step and camera.
   void fxMark(int style, const double pos[3], const double normal[3], double radius, bool runway);
   void fxSparks(const double pos[3], const double normal[3]);
+  // The page's sprays, drawn as it computed them (its op "spray"): a textured square laid on a surface, or the cut triangle list in the square's own -0.5..0.5 coordinates.
+  // mover > 0: pos / normal / right / up are in that BSP model's local frame and the spray rides its pose. One spray per id; a repeated id replaces it, the oldest goes when all slots are taken.
+  struct SprayIn { int id = 0, mover = 0; double pos[3] = {}, normal[3] = {}, right[3] = {}, up[3] = {}, size = 64; std::vector<float> verts; /* x y per vertex; empty = the whole square */ std::vector<uint8_t> rgba; int w = 0, h = 0; };
+  static constexpr int SPRAY_SLOTS = 64, SPRAY_VERTICES = 4608;
+  bool spray(const SprayIn& in);
+  void removeSpray(int id);   // 0 = all
   void fxBlast(int weapon, const double pos[3], double radius, const double* normal = nullptr, bool ghost = false);   // normal: the surface (the plasma splash faces it; null = the camera)
   void fxProjectile(int id, int weapon, const double pos[3], const double vel[3], bool spawn);
   void fxProjectileEnd(int id);

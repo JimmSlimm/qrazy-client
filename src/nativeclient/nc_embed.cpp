@@ -99,6 +99,7 @@ void tc_set_menu_request(void (*f)()) { appSetMenuRequest(f); }
 void tc_set_tab(void (*f)(bool)) { appSetTabCallback(f); }
 void tc_board(const char* json) { appSetBoard(json ? json : ""); }
 bool tc_get_pose(double* out14) { return appGetPose(out14); }
+bool tc_pose_script(std::string& js) { return appPoseScript(js); }
 bool tc_take_started() { return appTakeStarted(); }
 bool tc_audio_feed() { return appAudioFeed(); }
 bool tc_hud_feed() { return appHudFeed(); }
