@@ -15,12 +15,13 @@
 #include <vulkan/vulkan.h>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <string>
 #include <vector>
 
 #define NC_VK_FUNCS(X) \
   X(vkCreateInstance) X(vkEnumerateInstanceExtensionProperties) X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) \
-  X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceFeatures) X(vkGetPhysicalDeviceSurfaceSupportKHR) \
+  X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceFeatures) X(vkGetPhysicalDeviceSurfaceSupportKHR) X(vkGetPhysicalDeviceImageFormatProperties) \
   X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) X(vkGetPhysicalDeviceSurfaceFormatsKHR) X(vkGetPhysicalDeviceSurfacePresentModesKHR) X(vkDestroySurfaceKHR) \
   X(vkCreateDevice) X(vkGetDeviceQueue) X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) X(vkGetSwapchainImagesKHR) X(vkAcquireNextImageKHR) X(vkQueuePresentKHR) \
   X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkAllocateMemory) X(vkFreeMemory) X(vkBindImageMemory) X(vkCreateImageView) X(vkDestroyImageView) \
@@ -61,7 +62,7 @@ bool loadLoader();
 bool createContext(Context& c, void* nativeWindow, void* nativeInstance);
 
 Buf makeBuf(const Context& c, size_t size, VkBufferUsageFlags usage);   // host visible + coherent, persistently mapped
-Image makeImage(const Context& c, int w, int h, VkFormat fmt, VkImageUsageFlags usage, uint32_t mips, VkImageAspectFlags aspect);
+Image makeImage(const Context& c, int w, int h, VkFormat fmt, VkImageUsageFlags usage, uint32_t mips, VkImageAspectFlags aspect, VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT);
 void imageBarrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImageLayout to, VkAccessFlags sa, VkAccessFlags da, VkPipelineStageFlags ss, VkPipelineStageFlags ds,
                   uint32_t baseMip = 0, uint32_t mips = 1, VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT);
 template <class F> void oneShot(const Context& c, F fn) {
@@ -78,12 +79,29 @@ enum class PresentMode { Immediate, Mailbox, Fifo };
 struct Swapchain {
   VkSwapchainKHR sc = VK_NULL_HANDLE; VkFormat format = VK_FORMAT_B8G8R8A8_UNORM; int w = 0, h = 0; PresentMode requested = PresentMode::Immediate; PresentMode actual = PresentMode::Fifo;
   std::vector<VkImage> images; std::vector<VkImageView> views; std::vector<VkFramebuffer> fbs; std::vector<VkSemaphore> done; Image depth;
+  uint32_t generation = 0;   // counts (re)builds: framebuffers made on `views` elsewhere are stale when it changes
 };
 // (Re)creates the swapchain for the surface at w x h. The old chain is retired. renderPass may be VK_NULL_HANDLE (framebuffers are then built later by the caller from `views`).
 void buildSwapchain(const Context& c, Swapchain& s, int w, int h, PresentMode pm, VkRenderPass renderPass);
 // Shutdown, in this order after the device is idle: the swapchain's own objects, then the surface, the device (which frees everything made on it) and the instance. Without it the window stays owned by the old swapchain and the next start on the same window fails.
 void destroySwapchain(const Context& c, Swapchain& s);
 void destroyContext(Context& c);
+// clearColour false: the pass keeps what the scene pass left in the image (PRESENT_SRC) and draws over it. Both variants are compatible.
 VkRenderPass makeScreenRenderPass(const Context& c, VkFormat colour, bool clearColour);
+
+// ---- anti-aliasing (the shared "antialias" setting)
+// 4 samples where the device renders both the scene's colour and depth formats with them, else 2, else 1 (no multisampling).
+VkSampleCountFlagBits pickSceneSamples(const Context& c);
+// The multisampled scene pass: attachment 0 colour and 1 depth at `samples`, 2 the single-sample image they resolve into (left in PRESENT_SRC, as the screen pass leaves it).
+VkRenderPass makeSceneRenderPass(const Context& c, VkFormat colour, VkSampleCountFlagBits samples);
+// The multisampled images and one framebuffer per resolve target. update() does nothing while the key, the size and the sample count stay the same; otherwise it waits for the GPU and rebuilds.
+// samples 1 frees everything.
+struct SceneTargets {
+  Image colour, depth; std::vector<VkFramebuffer> fbs; VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT; int w = 0, h = 0; uint64_t key = 0;
+  void update(const Context& c, VkRenderPass scenePass, VkSampleCountFlagBits samples, int w, int h, const VkImageView* resolve, size_t count, uint64_t key);
+  void destroy(const Context& c);
+};
+// Draws `overlay` over the resolved image in `target` (a framebuffer of the screen pass); pass = makeScreenRenderPass(..., false).
+void recordOverlayPass(VkCommandBuffer cb, VkRenderPass pass, VkFramebuffer target, int w, int h, const std::function<void(VkCommandBuffer)>& overlay);
 
 }  // namespace nc

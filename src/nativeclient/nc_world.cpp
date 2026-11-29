@@ -17,6 +17,7 @@
 #include <future>
 #include <map>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
 using namespace rc::fp;
@@ -136,7 +137,9 @@ struct World::Impl {
   VkDescriptorSetLayout set0Layout = VK_NULL_HANDLE, set1Layout = VK_NULL_HANDLE; VkDescriptorPool pool = VK_NULL_HANDLE; VkSampler samp = VK_NULL_HANDLE, sampClamp = VK_NULL_HANDLE, sampFlat = VK_NULL_HANDLE;   // sampFlat: repeat, linear, level 0 only (a record material with wrapS 10497: the trigger overlay labels)
   VkDescriptorSet set0[MAX_PASS_SLOTS], set1 = VK_NULL_HANDLE;
   Image white, grey; std::vector<Image> lmPages; std::map<std::pair<std::string, bool>, Image> texCache; std::vector<SurfaceTarget> targets;
-  std::map<std::pair<uint32_t, uint32_t>, VkPipeline> pipes;
+  struct CachedPipe { VkPipeline pipe; ObjectState state; };
+  std::map<std::tuple<uint32_t, uint32_t, uint32_t>, CachedPipe> pipes;   // program, state key, sample count
+  VkRenderPass rpScene = VK_NULL_HANDLE; VkSampleCountFlagBits sceneSamples = VK_SAMPLE_COUNT_1_BIT, passSamples = VK_SAMPLE_COUNT_1_BIT;   // the screen pass's anti-aliasing; passSamples: of the pass being recorded
   uint32_t frameStamp = 0; int nSurfaces = 0; bool loggedObjects = false;
   struct Obj; std::unique_ptr<Obj> obj;
   int wantedPicmip = 0;
@@ -294,7 +297,7 @@ void World::Impl::fillMaterial(uint32_t id, const double* stageFrames, const Pla
 }
 
 VkPipeline World::Impl::pipelineFor(uint32_t progId, const ObjectState& s) {
-  const auto key = std::make_pair(progId, s.pipelineKey); auto it = pipes.find(key); if (it != pipes.end()) return it->second;
+  const auto key = std::make_tuple(progId, (uint32_t)s.pipelineKey, (uint32_t)passSamples); auto it = pipes.find(key); if (it != pipes.end()) return it->second.pipe;
   const Prog& P = progs[progId];
   if (getenv("QRAZY_NC_DUMPGLSL")) logf("pipeline: program %u flags 0x%x blendMode %u blend %s src %u dst %u eq %u | alpha src %u dst %u | depth test %d write %d func %u | cull %u mask 0x%x", progId, (unsigned)s.flags, s.blendMode, (s.flags & rc::os::OS_BLEND_ENABLED) ? "on" : "off", s.blendSrc, s.blendDst, s.blendEq, s.blendSrcAlpha, s.blendDstAlpha, (s.flags & rc::os::OS_DEPTH_TEST) != 0, (s.flags & rc::os::OS_DEPTH_WRITE) != 0, s.depthFunc, s.cull, s.colorMask);
   VkPipelineShaderStageCreateInfo st2[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
@@ -310,15 +313,25 @@ VkPipeline World::Impl::pipelineFor(uint32_t progId, const ObjectState& s) {
   static const bool cw = getenv("QRAZY_NC_CW") != nullptr;
   rs.frontFace = (s.frontFace == 0) == cw ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;   // NATIVE-CLIENT.md 8.7: the vertex wrapper flips y, so the packet's winding is clockwise on screen
   rs.depthBiasEnable = (s.flags & rc::os::OS_POLYGON_OFFSET) != 0;
-  VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO}; ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+  VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO}; ms.rasterizationSamples = passSamples;
   VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO}; ds.depthTestEnable = (s.flags & rc::os::OS_DEPTH_TEST) != 0; ds.depthWriteEnable = (s.flags & rc::os::OS_DEPTH_WRITE) != 0; ds.depthCompareOp = (VkCompareOp)s.depthFunc;
   VkPipelineColorBlendAttachmentState ba = {}; ba.blendEnable = (s.flags & rc::os::OS_BLEND_ENABLED) != 0; ba.srcColorBlendFactor = (VkBlendFactor)s.blendSrc; ba.dstColorBlendFactor = (VkBlendFactor)s.blendDst; ba.colorBlendOp = (VkBlendOp)s.blendEq;
   ba.srcAlphaBlendFactor = (VkBlendFactor)s.blendSrcAlpha; ba.dstAlphaBlendFactor = (VkBlendFactor)s.blendDstAlpha; ba.alphaBlendOp = (VkBlendOp)s.blendEqAlpha; ba.colorWriteMask = s.colorMask;
   VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO}; cb.attachmentCount = 1; cb.pAttachments = &ba;
   VkDynamicState dyn[4] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_BLEND_CONSTANTS}; VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO}; dy.dynamicStateCount = 4; dy.pDynamicStates = dyn;
   VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO}; gi.stageCount = 2; gi.pStages = st2; gi.pVertexInputState = &vi; gi.pInputAssemblyState = &ia; gi.pViewportState = &vp; gi.pRasterizationState = &rs;
-  gi.pMultisampleState = &ms; gi.pDepthStencilState = &ds; gi.pColorBlendState = &cb; gi.pDynamicState = &dy; gi.layout = P.layout; gi.renderPass = rpScreen;
-  VkPipeline pipe; NC_CK(vkCreateGraphicsPipelines(c.dev, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe)); ++st.pipelines; return pipes[key] = pipe;
+  gi.pMultisampleState = &ms; gi.pDepthStencilState = &ds; gi.pColorBlendState = &cb; gi.pDynamicState = &dy; gi.layout = P.layout; gi.renderPass = passSamples == VK_SAMPLE_COUNT_1_BIT ? rpScreen : rpScene;
+  VkPipeline pipe; NC_CK(vkCreateGraphicsPipelines(c.dev, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe)); ++st.pipelines; pipes[key] = {pipe, s}; return pipe;
+}
+
+void World::setSceneSamples(VkRenderPass scenePass, VkSampleCountFlagBits samples) {
+  Impl& w = *m;
+  if (samples == w.sceneSamples) return;
+  std::vector<std::pair<uint32_t, ObjectState>> used;
+  for (const auto& p : w.pipes) if (std::get<2>(p.first) == (uint32_t)w.sceneSamples) used.push_back({std::get<0>(p.first), p.second.state});
+  w.rpScene = scenePass; w.sceneSamples = w.passSamples = samples;
+  for (const auto& u : used) w.pipelineFor(u.first, u.second);   // now, not one at a time as they come into view
+  w.passSamples = VK_SAMPLE_COUNT_1_BIT;
 }
 
 // The core's lists are overwritten by the next pass: keep a copy of this pass's.
@@ -346,7 +359,7 @@ const double* World::mapBounds() const { return m->mapBounds; }
 double World::farPlane() const { return std::max(rc_camera_clips()[1], m->mapFar); }
 
 void World::warmPipelines() {
-  Impl& w = *m;
+  Impl& w = *m; w.passSamples = VK_SAMPLE_COUNT_1_BIT;   // the minimap's
   Camera cam{};
   cam.view[0] = cam.view[5] = cam.view[10] = cam.view[15] = 1;
   cam.proj[0] = cam.proj[5] = cam.proj[10] = 1e-9;
@@ -646,7 +659,7 @@ static void recordWorldless(World::Impl& w, VkCommandBuffer cb, VkFramebuffer ma
   GunPass& gun = w.gun; gun.on = false; prepareGun(w, cam, GUN_SLOT, (uint32_t)L.ent.size(), time, gun);
   const auto t1 = std::chrono::steady_clock::now();
   VkClearValue cv[2]; cv[0].color = {{w.clearColor[0], w.clearColor[1], w.clearColor[2], 1.f}}; cv[1].depthStencil = {1.0f, 0};
-  VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO}; rb.renderPass = w.rpScreen; rb.framebuffer = mainFb; rb.renderArea = {{0, 0}, {(uint32_t)sw, (uint32_t)sh}}; rb.clearValueCount = 2; rb.pClearValues = cv;
+  VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO}; w.passSamples = w.sceneSamples; rb.renderPass = w.passSamples == VK_SAMPLE_COUNT_1_BIT ? w.rpScreen : w.rpScene; rb.framebuffer = mainFb; rb.renderArea = {{0, 0}, {(uint32_t)sw, (uint32_t)sh}}; rb.clearValueCount = 2; rb.pClearValues = cv;
   vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
   VkViewport vp = {0, 0, (float)sw, (float)sh, 0, 1}; VkRect2D sc = {{0, 0}, {(uint32_t)sw, (uint32_t)sh}}; vkCmdSetViewport(cb, 0, 1, &vp); vkCmdSetScissor(cb, 0, 1, &sc);
   const float bc0[4] = {0, 0, 0, 0}; vkCmdSetBlendConstants(cb, bc0); vkCmdSetDepthBias(cb, 0.f, 0.f, 0.f);
@@ -1023,7 +1036,7 @@ void World::record(VkCommandBuffer cb, VkFramebuffer mainFb, int sw, int sh, con
   for (int i = 0; i < nPass && i < GUN_SLOT; ++i) {
     const PlanPass& P = pp[i]; const bool toScreen = P.surface < 0; const int size = toScreen ? 0 : w.targets[P.surface].size; const int rw = toScreen ? sw : size, rh = toScreen ? sh : size;
     VkClearValue cv[2]; cv[0].color = {{0.f, 0.f, 0.f, 1.f}}; cv[1].depthStencil = {1.0f, 0};
-    VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO}; rb.renderPass = toScreen ? w.rpScreen : w.rpTarget; rb.framebuffer = toScreen ? mainFb : w.targets[P.surface].fb;
+    VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO}; w.passSamples = toScreen ? w.sceneSamples : VK_SAMPLE_COUNT_1_BIT; rb.renderPass = !toScreen ? w.rpTarget : w.passSamples == VK_SAMPLE_COUNT_1_BIT ? w.rpScreen : w.rpScene; rb.framebuffer = toScreen ? mainFb : w.targets[P.surface].fb;
     rb.renderArea = {{0, 0}, {(uint32_t)rw, (uint32_t)rh}}; rb.clearValueCount = 2; rb.pClearValues = cv; vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
     VkViewport vp = {0, 0, (float)rw, (float)rh, 0, 1}; VkRect2D sc = {{0, 0}, {(uint32_t)rw, (uint32_t)rh}}; vkCmdSetViewport(cb, 0, 1, &vp); vkCmdSetScissor(cb, 0, 1, &sc);
     const float bc0[4] = {0, 0, 0, 0}; vkCmdSetBlendConstants(cb, bc0); vkCmdSetDepthBias(cb, 0.f, 0.f, 0.f);
@@ -1053,7 +1066,7 @@ bool World::recordMinimap(VkCommandBuffer cb, int wPixels, int hPixels, const fl
   alignas(8) Camera cam{};
   auto* camera = reinterpret_cast<uint8_t*>(&cam);
   if (rc_minimap_live_camera(&view, playerY, minY, camera) != sizeof(cam)) return false;
-  Impl& w = *m;
+  Impl& w = *m; w.passSamples = VK_SAMPLE_COUNT_1_BIT;   // drawn with the HUD, in a single-sample pass
   rc_frame_begin();
   const int result = w.worldless ? rc_scene_frame(camera, MINIMAP_LAYER, -1)
                                  : rc_frame_objects(camera, time, poses, nPoses, 0, MINIMAP_LAYER, -1);

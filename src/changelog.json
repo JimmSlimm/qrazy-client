@@ -1,6 +1,15 @@
 {
   "releases": [
     {
+      "version": "0.6.8",
+      "date": "2026-11-29",
+      "added": [],
+      "changed": [],
+      "fixed": [
+        "Native matches: The Anti-aliasing setting now works, smoothing geometry edges on supported graphics cards and applying without a restart."
+      ]
+    },
+    {
       "version": "0.6.7",
       "date": "2026-11-29",
       "added": [

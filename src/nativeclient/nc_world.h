@@ -23,6 +23,7 @@ struct WorldStats {
 // r_renderScale / r_gamma / r_contrast (nc_post.inl): resize() only when the wanted size differs (the GPU is idle then), record() after the scene is in `fb`.
 struct PostPass {
   Image color, depth; VkFramebuffer fb = VK_NULL_HANDLE; int w = 0, h = 0; VkPipeline pipe = VK_NULL_HANDLE; VkPipelineLayout layout = VK_NULL_HANDLE; VkDescriptorSet set = VK_NULL_HANDLE; VkSampler sampler = VK_NULL_HANDLE;
+  uint32_t generation = 0;   // counts resizes: `color.view` is a new image after each
   void resize(const Context& c, VkRenderPass screenPass, int w, int h);
   void record(VkCommandBuffer cb, VkRenderPass screenPass, VkFramebuffer target, int sw, int sh, double gamma, double contrast,
               const std::function<void(VkCommandBuffer)>& overlay = nullptr);
@@ -63,6 +64,9 @@ class World {
   // cg_ghostPath: the ghost's route as two lines (ghost-path.js). Build once per track (rows = stride 14: t x y z ... teleport counter in 13); draw every frame (no allocation). k = the sample the ghost is at; resW / resH in layout pixels.
   void buildGhostPath(const double* rows, int n);
   void drawGhostPath(bool on, int k, double width, double opacity, const double linearRgb[3], double resW, double resH);
+  // Anti-aliasing: how the pass to the screen is drawn from the next record() on. samples > 1: record() gets a framebuffer of scenePass and no overlay; samples 1: the screen pass given to load().
+  // Mirror / portal targets and the minimap stay single sample. A change builds the pipelines already in use for the new count.
+  void setSceneSamples(VkRenderPass scenePass, VkSampleCountFlagBits samples);
   void setMirrors(bool on);   // r_mirrors: off = no mirror / portal passes (the surfaces draw their ordinary material)
   // Weapon effects (the sim reports them as events): impact marks (style 0 bullet, 1 rail burn, 2 rail glow, 3 scorch, 4 plasma, 5 plasma burn; radius <= 0 = the style's own), bullet sparks, an explosion's expanding sphere,
   // projectiles (weapon 5 rocket, 4 grenade, 8 plasma, 9 BFG) and the rail beam. Call fxUpdate once per frame with the frame's time step and camera.

@@ -422,6 +422,11 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   nc::Swapchain sc; nc::buildSwapchain(c, sc, g_w, g_h, pm, rp);
   struct GpuGuard { nc::Context& c; nc::Swapchain& sc; bool done = false; ~GpuGuard() { if (done) return; try { if (c.dev) vkDeviceWaitIdle(c.dev); nc::destroySwapchain(c, sc); nc::destroyContext(c); } catch (...) {} } } gpuGuard{c, sc};   // a fatal error unwinds through here: the window must still be released for the next start
   StopMatch stopMatch{sharedMatch || legacyAfterShared};
+  // ---- anti-aliasing (the "antialias" setting): the scene is drawn multisampled and resolved into the image it would otherwise be drawn into; the HUD follows in a single-sample pass
+  const VkSampleCountFlagBits aaSamples = nc::pickSceneSamples(c);
+  VkRenderPass aaScenePass = VK_NULL_HANDLE, aaOverlayPass = VK_NULL_HANDLE;
+  if (aaSamples != VK_SAMPLE_COUNT_1_BIT) { aaScenePass = nc::makeSceneRenderPass(c, VK_FORMAT_B8G8R8A8_UNORM, aaSamples); aaOverlayPass = nc::makeScreenRenderPass(c, VK_FORMAT_B8G8R8A8_UNORM, false); }
+  nc::SceneTargets aa; int aaLogged = -1;
   nc::logf("swapchain %dx%d, %zu images, present mode requested %d got %d", sc.w, sc.h, sc.images.size(), (int)sc.requested, (int)sc.actual);
 
   // ---- the map (optional: without --root the loop just clears)
@@ -504,6 +509,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   const double mmSide = std::max(bounds[3] - bounds[0], bounds[5] - bounds[2]) * 1.08 + 100;
   const double mmMinY = bounds[1];
   if (haveWorld && haveHud) world.warmPipelines();
+  if (haveWorld && g_set->antialias != 0) world.setSceneSamples(aaScenePass, aaSamples);   // during the load, not in the first frame
   nc::FollowClock ghostClock; QcComposeOut compose{}; QcMinimapOut mmView{}; bool mmReset = true; static float mmGhost[QC_MINIMAP_TRACK_POINTS * 2];   // the world composition: the core decides, the client draws
   std::map<int, int> ownGun; struct CustomItem { int handle; double pos[3]; }; std::vector<CustomItem> customItems;   // /custommodel (ownGun: the built-in handle a custom one replaced), /custompickup
   int64_t followClockBoundary = 0, ghostClockReceived = 0;
@@ -1415,7 +1421,15 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       rw = std::clamp((int)lround(sc.w * s), 1, cap); rh = std::clamp((int)lround(sc.h * s), 1, cap);
       if (rw != post.w || rh != post.h) post.resize(c, rp, rw, rh);
     }
-    const VkFramebuffer sceneFb = usePost ? post.fb : sc.fbs[idx];
+    const bool wantAa = g_set->antialias != 0;
+    const VkSampleCountFlagBits samples = haveWorld && wantAa ? aaSamples : VK_SAMPLE_COUNT_1_BIT;
+    const bool useAa = samples != VK_SAMPLE_COUNT_1_BIT;
+    if (haveWorld) {   // rebuilt only when the setting, the size or the image resolved into changes
+      aa.update(c, aaScenePass, samples, rw, rh, usePost ? &post.color.view : sc.views.data(), usePost ? 1 : sc.views.size(), usePost ? (uint64_t(1) << 32) | post.generation : sc.generation);
+      world.setSceneSamples(aaScenePass, samples);
+      if (aaLogged != (wantAa ? 1 : 0)) { aaLogged = wantAa ? 1 : 0; nc::logf("anti-aliasing: %s, %d sample(s)%s", wantAa ? "on" : "off", (int)samples, wantAa && !useAa ? " (this GPU has no multisampling)" : ""); }
+    }
+    const VkFramebuffer sceneFb = useAa ? aa.fbs[usePost ? 0 : idx] : usePost ? post.fb : sc.fbs[idx];
     std::function<void(VkCommandBuffer)> overlay;
     const auto drawHud = [&](VkCommandBuffer b) {
       float box[4];
@@ -1591,10 +1605,11 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           world.setGunGlow(glow, ta);
           world.spinViewRotors(cameraDelta, held == 2 && firing, held == 1 && attack);
         }
-        world.record(cb, sceneFb, rw, rh, cam, t, poseBytes.data(), nPoses, usePost ? nullptr : overlay);
+        world.record(cb, sceneFb, rw, rh, cam, t, poseBytes.data(), nPoses, usePost || useAa ? nullptr : overlay);
       }
       else world.record(cb, sceneFb, rw, rh, cam, t);
       if (usePost) post.record(cb, rp, sc.fbs[idx], sc.w, sc.h, g_set->gamma, g_set->contrast, overlay);
+      else if (useAa && overlay) nc::recordOverlayPass(cb, aaOverlayPass, sc.fbs[idx], sc.w, sc.h, overlay);
     } else {
       VkClearValue cv[2]; const float k = optRunway ? 0.12f : 0.15f + 0.1f * (float)((frames / 30) & 1); cv[0].color = optRunway ? VkClearColorValue{{0.12f, 0.14f, 0.18f, 1}} : VkClearColorValue{{k, 0.05f, 0.1f, 1}};   // no world: a steady dark colour for the runway (not drawn yet), the diagnostic flash otherwise cv[1].depthStencil = {1.0f, 0};
       VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO}; rb.renderPass = rp; rb.framebuffer = sc.fbs[idx]; rb.renderArea = {{0, 0}, {(uint32_t)sc.w, (uint32_t)sc.h}}; rb.clearValueCount = 2; rb.pClearValues = cv;
