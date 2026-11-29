@@ -417,10 +417,11 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   g_set = qc_ses_settings_values();   // after the first install: reading the values first would make the core count the defaults as already applied
   const auto syncCapture = [&] { g_input.setCapture(optSim && !optHidden && !g_input.mouseFree() && (!host || hostVisible->load())); };   // the one rule for grabbing the mouse: playing, shown, and no text box / clickable element wants it free
   if (!nc::loadLoader()) nc::fatal("the Vulkan loader was not found");
-  nc::Context c; if (!nc::createContext(c, hwnd, plat.instance)) nc::fatal("no GPU can present to this window");
+  nc::Context c; nc::Swapchain sc;
+  struct GpuGuard { nc::Context& c; nc::Swapchain& sc; bool done = false; ~GpuGuard() { if (!done) try { nc::destroyMatchGraphics(c, sc); } catch (...) {} } } gpuGuard{c, sc};   // also clean up a partially initialized context or swapchain
+  if (!nc::createContext(c, hwnd, plat.instance)) nc::fatal("no GPU can present to this window");
   VkRenderPass rp = nc::makeScreenRenderPass(c, VK_FORMAT_B8G8R8A8_UNORM, true);
-  nc::Swapchain sc; nc::buildSwapchain(c, sc, g_w, g_h, pm, rp);
-  struct GpuGuard { nc::Context& c; nc::Swapchain& sc; bool done = false; ~GpuGuard() { if (done) return; try { if (c.dev) vkDeviceWaitIdle(c.dev); nc::destroySwapchain(c, sc); nc::destroyContext(c); } catch (...) {} } } gpuGuard{c, sc};   // a fatal error unwinds through here: the window must still be released for the next start
+  nc::buildSwapchain(c, sc, g_w, g_h, pm, rp);
   StopMatch stopMatch{sharedMatch || legacyAfterShared};
   // ---- anti-aliasing (the "antialias" setting): the scene is drawn multisampled and resolved into the image it would otherwise be drawn into; the HUD follows in a single-sample pass
   const VkSampleCountFlagBits aaSamples = nc::pickSceneSamples(c);
@@ -706,9 +707,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   nc::LatencyLog latency;
   int64_t pumpEnd = 0;
   const auto pump = [&] {
-    const bool before = g_input.focused();
     g_input.pollFocus();
-    if (!before && g_input.focused()) syncCapture();
+    if (g_input.focused()) syncCapture();
     platPump(host);
     if (latency.active()) pumpEnd = nc::qpcNow();
   };
@@ -1701,7 +1701,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
                pct(benchMinimapGpu, .99), benchMinimapGpu.size(), (unsigned long long)benchMinimapAllocs);
   }
   vkDeviceWaitIdle(c.dev); if (shotPending) writePngBgra(optShot, shotBuf.ptr, shotW, shotH);
-  nc::destroySwapchain(c, sc); nc::destroyContext(c); gpuGuard.done = true;   // release the window: the next match may start on the same one
+  nc::destroyMatchGraphics(c, sc); gpuGuard.done = true;   // release all match resources before the next match
   platShutdown(plat);
   nc::logf("exit after %ld frames", frames);
   return 0;

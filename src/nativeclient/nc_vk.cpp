@@ -4,6 +4,9 @@
 #include <cstring>
 #include <algorithm>
 #include <stdexcept>
+#include <map>
+#include <set>
+#include <mutex>
 #if !defined(NC_WINDOWS)
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>   // Linux: SDL owns the window and creates the surface (Wayland); no platform surface code here
@@ -153,7 +156,12 @@ Image makeImage(const Context& c, int w, int h, VkFormat fmt, VkImageUsageFlags 
   ci.samples = samples; ci.tiling = VK_IMAGE_TILING_OPTIMAL; ci.usage = usage; ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; NC_CK(vkCreateImage(c.dev, &ci, nullptr, &im.img));
   VkMemoryRequirements mr; vkGetImageMemoryRequirements(c.dev, im.img, &mr);
   VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; ai.allocationSize = mr.size; ai.memoryTypeIndex = memType(c, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-  NC_CK(vkAllocateMemory(c.dev, &ai, nullptr, &im.mem)); NC_CK(vkBindImageMemory(c.dev, im.img, im.mem, 0));
+  const VkResult allocated = vkAllocateMemory(c.dev, &ai, nullptr, &im.mem);
+  if (allocated != VK_SUCCESS) {
+    vkDestroyImage(c.dev, im.img, nullptr);
+    fatal("Vulkan image allocation failed (%d): %dx%d, format %d, samples %u, mip levels %u, %.1f MiB requested", (int)allocated, w, h, (int)fmt, (unsigned)samples, mips, (double)mr.size / (1024.0 * 1024.0));
+  }
+  NC_CK(vkBindImageMemory(c.dev, im.img, im.mem, 0));
   VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO}; vi.image = im.img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = fmt; vi.subresourceRange = {aspect, 0, mips, 0, 1};
   NC_CK(vkCreateImageView(c.dev, &vi, nullptr, &im.view));
   return im;
@@ -244,10 +252,19 @@ void destroySwapchain(const Context& c, Swapchain& s) {
   if (s.depth.view) vkDestroyImageView(c.dev, s.depth.view, nullptr); if (s.depth.img) vkDestroyImage(c.dev, s.depth.img, nullptr); if (s.depth.mem) vkFreeMemory(c.dev, s.depth.mem, nullptr);
   if (s.sc) vkDestroySwapchainKHR(c.dev, s.sc, nullptr); s = Swapchain();
 }
+void destroyMatchGraphics(Context& c, Swapchain& s) {
+  if (c.dev) {
+    vkDeviceWaitIdle(c.dev);
+    destroyTrackedResources(c.dev);
+    s.fbs.clear(); s.views.clear(); s.done.clear(); s.depth = Image();
+    destroySwapchain(c, s);
+  }
+  destroyContext(c);
+}
 void destroyContext(Context& c) {
   if (c.dev) vkDeviceWaitIdle(c.dev);
   if (c.surf) vkDestroySurfaceKHR(c.inst, c.surf, nullptr); c.surf = VK_NULL_HANDLE;
-  if (c.dev) vkDestroyDevice(c.dev, nullptr); c.dev = VK_NULL_HANDLE;
+  if (c.dev) { destroyTrackedResources(c.dev); vkDestroyDevice(c.dev, nullptr); } c.dev = VK_NULL_HANDLE;
   if (c.inst) vkDestroyInstance(c.inst, nullptr); c.inst = VK_NULL_HANDLE;
 }
 
@@ -310,3 +327,70 @@ void buildSwapchain(const Context& c, Swapchain& s, int w, int h, PresentMode pm
 }
 
 }  // namespace nc
+
+namespace nc {
+namespace {
+struct Tracked {
+  std::set<VkFramebuffer> Framebuffer;
+  std::set<VkImageView> ImageView;
+  std::set<VkImage> Image;
+  std::set<VkBuffer> Buffer;
+  std::set<VkSampler> Sampler;
+  std::set<VkShaderModule> ShaderModule;
+  std::set<VkDescriptorSetLayout> DescriptorSetLayout;
+  std::set<VkPipelineLayout> PipelineLayout;
+  std::set<VkDescriptorPool> DescriptorPool;
+  std::set<VkRenderPass> RenderPass;
+  std::set<VkCommandPool> CommandPool;
+  std::set<VkFence> Fence;
+  std::set<VkSemaphore> Semaphore;
+  std::set<VkQueryPool> QueryPool;
+  std::set<VkDeviceMemory> Memory;
+  std::set<VkPipeline> Pipeline;
+};
+std::mutex trackedMutex;
+std::map<VkDevice, Tracked> tracked;
+}
+VkResult trackedCreateFramebuffer(VkDevice d, const VkFramebufferCreateInfo* i, const VkAllocationCallbacks* a, VkFramebuffer* o) { VkResult r = (vkCreateFramebuffer)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].Framebuffer.insert(*o); } return r; }
+VkResult trackedCreateImageView(VkDevice d, const VkImageViewCreateInfo* i, const VkAllocationCallbacks* a, VkImageView* o) { VkResult r = (vkCreateImageView)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].ImageView.insert(*o); } return r; }
+VkResult trackedCreateImage(VkDevice d, const VkImageCreateInfo* i, const VkAllocationCallbacks* a, VkImage* o) { VkResult r = (vkCreateImage)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].Image.insert(*o); } return r; }
+VkResult trackedCreateBuffer(VkDevice d, const VkBufferCreateInfo* i, const VkAllocationCallbacks* a, VkBuffer* o) { VkResult r = (vkCreateBuffer)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].Buffer.insert(*o); } return r; }
+VkResult trackedCreateSampler(VkDevice d, const VkSamplerCreateInfo* i, const VkAllocationCallbacks* a, VkSampler* o) { VkResult r = (vkCreateSampler)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].Sampler.insert(*o); } return r; }
+VkResult trackedCreateShaderModule(VkDevice d, const VkShaderModuleCreateInfo* i, const VkAllocationCallbacks* a, VkShaderModule* o) { VkResult r = (vkCreateShaderModule)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].ShaderModule.insert(*o); } return r; }
+VkResult trackedCreateDescriptorSetLayout(VkDevice d, const VkDescriptorSetLayoutCreateInfo* i, const VkAllocationCallbacks* a, VkDescriptorSetLayout* o) { VkResult r = (vkCreateDescriptorSetLayout)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].DescriptorSetLayout.insert(*o); } return r; }
+VkResult trackedCreatePipelineLayout(VkDevice d, const VkPipelineLayoutCreateInfo* i, const VkAllocationCallbacks* a, VkPipelineLayout* o) { VkResult r = (vkCreatePipelineLayout)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].PipelineLayout.insert(*o); } return r; }
+VkResult trackedCreateDescriptorPool(VkDevice d, const VkDescriptorPoolCreateInfo* i, const VkAllocationCallbacks* a, VkDescriptorPool* o) { VkResult r = (vkCreateDescriptorPool)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].DescriptorPool.insert(*o); } return r; }
+VkResult trackedCreateRenderPass(VkDevice d, const VkRenderPassCreateInfo* i, const VkAllocationCallbacks* a, VkRenderPass* o) { VkResult r = (vkCreateRenderPass)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].RenderPass.insert(*o); } return r; }
+VkResult trackedCreateCommandPool(VkDevice d, const VkCommandPoolCreateInfo* i, const VkAllocationCallbacks* a, VkCommandPool* o) { VkResult r = (vkCreateCommandPool)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].CommandPool.insert(*o); } return r; }
+VkResult trackedCreateFence(VkDevice d, const VkFenceCreateInfo* i, const VkAllocationCallbacks* a, VkFence* o) { VkResult r = (vkCreateFence)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].Fence.insert(*o); } return r; }
+VkResult trackedCreateSemaphore(VkDevice d, const VkSemaphoreCreateInfo* i, const VkAllocationCallbacks* a, VkSemaphore* o) { VkResult r = (vkCreateSemaphore)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].Semaphore.insert(*o); } return r; }
+VkResult trackedCreateQueryPool(VkDevice d, const VkQueryPoolCreateInfo* i, const VkAllocationCallbacks* a, VkQueryPool* o) { VkResult r = (vkCreateQueryPool)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].QueryPool.insert(*o); } return r; }
+void trackedDestroyFramebuffer(VkDevice d, VkFramebuffer h, const VkAllocationCallbacks* a) { if (!h) return; { std::lock_guard<std::mutex> lock(trackedMutex); auto it = tracked.find(d); if (it != tracked.end()) it->second.Framebuffer.erase(h); } (vkDestroyFramebuffer)(d, h, a); }
+void trackedDestroyImageView(VkDevice d, VkImageView h, const VkAllocationCallbacks* a) { if (!h) return; { std::lock_guard<std::mutex> lock(trackedMutex); auto it = tracked.find(d); if (it != tracked.end()) it->second.ImageView.erase(h); } (vkDestroyImageView)(d, h, a); }
+void trackedDestroyImage(VkDevice d, VkImage h, const VkAllocationCallbacks* a) { if (!h) return; { std::lock_guard<std::mutex> lock(trackedMutex); auto it = tracked.find(d); if (it != tracked.end()) it->second.Image.erase(h); } (vkDestroyImage)(d, h, a); }
+void trackedDestroyBuffer(VkDevice d, VkBuffer h, const VkAllocationCallbacks* a) { if (!h) return; { std::lock_guard<std::mutex> lock(trackedMutex); auto it = tracked.find(d); if (it != tracked.end()) it->second.Buffer.erase(h); } (vkDestroyBuffer)(d, h, a); }
+void trackedDestroySemaphore(VkDevice d, VkSemaphore h, const VkAllocationCallbacks* a) { if (!h) return; { std::lock_guard<std::mutex> lock(trackedMutex); auto it = tracked.find(d); if (it != tracked.end()) it->second.Semaphore.erase(h); } (vkDestroySemaphore)(d, h, a); }
+VkResult trackedAllocateMemory(VkDevice d, const VkMemoryAllocateInfo* i, const VkAllocationCallbacks* a, VkDeviceMemory* o) { VkResult r = (vkAllocateMemory)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].Memory.insert(*o); } return r; }
+void trackedFreeMemory(VkDevice d, VkDeviceMemory h, const VkAllocationCallbacks* a) { if (!h) return; { std::lock_guard<std::mutex> lock(trackedMutex); auto it = tracked.find(d); if (it != tracked.end()) it->second.Memory.erase(h); } (vkFreeMemory)(d, h, a); }
+VkResult trackedCreateGraphicsPipelines(VkDevice d, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo* i, const VkAllocationCallbacks* a, VkPipeline* o) { for (uint32_t j = 0; j < n; ++j) o[j] = VK_NULL_HANDLE; VkResult r = (vkCreateGraphicsPipelines)(d, cache, n, i, a, o); { std::lock_guard<std::mutex> lock(trackedMutex); for (uint32_t j = 0; j < n; ++j) if (o[j]) tracked[d].Pipeline.insert(o[j]); } return r; }
+void destroyTrackedResources(VkDevice d) {
+  Tracked t; { std::lock_guard<std::mutex> lock(trackedMutex); auto it = tracked.find(d); if (it == tracked.end()) return; t = std::move(it->second); tracked.erase(it); }
+  logf("Vulkan cleanup: %zu images, %zu buffers, %zu memory allocations, %zu framebuffers", t.Image.size(), t.Buffer.size(), t.Memory.size(), t.Framebuffer.size());
+  for (auto h : t.CommandPool) (vkDestroyCommandPool)(d, h, nullptr);
+  for (auto h : t.Framebuffer) (vkDestroyFramebuffer)(d, h, nullptr);
+  for (auto h : t.Pipeline) (vkDestroyPipeline)(d, h, nullptr);
+  for (auto h : t.DescriptorPool) (vkDestroyDescriptorPool)(d, h, nullptr);
+  for (auto h : t.PipelineLayout) (vkDestroyPipelineLayout)(d, h, nullptr);
+  for (auto h : t.DescriptorSetLayout) (vkDestroyDescriptorSetLayout)(d, h, nullptr);
+  for (auto h : t.Sampler) (vkDestroySampler)(d, h, nullptr);
+  for (auto h : t.ShaderModule) (vkDestroyShaderModule)(d, h, nullptr);
+  for (auto h : t.RenderPass) (vkDestroyRenderPass)(d, h, nullptr);
+  for (auto h : t.ImageView) (vkDestroyImageView)(d, h, nullptr);
+  for (auto h : t.Image) (vkDestroyImage)(d, h, nullptr);
+  for (auto h : t.Buffer) (vkDestroyBuffer)(d, h, nullptr);
+  for (auto h : t.Memory) (vkFreeMemory)(d, h, nullptr);
+  for (auto h : t.Fence) (vkDestroyFence)(d, h, nullptr);
+  for (auto h : t.Semaphore) (vkDestroySemaphore)(d, h, nullptr);
+  for (auto h : t.QueryPool) (vkDestroyQueryPool)(d, h, nullptr);
+}
+} // namespace nc

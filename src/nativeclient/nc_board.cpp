@@ -9,7 +9,7 @@ static std::string joinName(const J& r) {
   std::string n;
   const J* num = r.get("playerNumber"); if (num && num->t == J::Num && num->n >= 0) { char b[24]; snprintf(b, sizeof b, "#%d ", (int)num->n); n = b; }
   const std::string tag = r.str("clanTag");
-  if (!tag.empty()) n += tag + " " + r.str("coloredBaseName", r.str("name").c_str()); else n += r.str("coloredName", r.str("name").c_str());
+  if (!tag.empty()) n += tag + " ^7" + r.str("coloredBaseName", r.str("name").c_str()); else n += r.str("coloredName", r.str("name").c_str());
   return n;
 }
 static ScoreRow rowOf(const J& r) {

@@ -67,7 +67,7 @@ static void SendNativeShortcut(CefRefPtr<CefBrowserHost> host,bool tab,bool down
   const bool shift=(GetAsyncKeyState(VK_SHIFT)&0x8000)!=0,ctrl=(GetAsyncKeyState(VK_CONTROL)&0x8000)!=0,alt=(GetAsyncKeyState(VK_MENU)&0x8000)!=0;
   char js[900];std::snprintf(js,sizeof js,"(function(){const e=new KeyboardEvent('%s',{code:'%s',key:'Unidentified',keyCode:%u,which:%u,shiftKey:%s,ctrlKey:%s,altKey:%s,bubbles:true,cancelable:true,composed:true});const c=document.querySelector('#qconsole.open .qcon-input'),w=document.getElementById('chat-input-wrap'),t=%s?document:(c||(w&&!w.hidden?document.getElementById('chat-input'):null)||document.activeElement||document);if(t!==document&&t.focus&&document.activeElement!==t)t.focus();t.dispatchEvent(e);})()",down?"keydown":"keyup",code,static_cast<unsigned>(vk),static_cast<unsigned>(vk),shift?"true":"false",ctrl?"true":"false",alt?"true":"false",tab?"true":"false");host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(js,"qrazy-native-key",0);
 }
-void tc_board(const char* json);void tc_settings(const char* json);void tc_hud(const char* json);static std::atomic<int> native_tab_edge{0};static void NativeTab(bool down){native_tab_edge=down?1:2;}   /* Tab in the native view: the main loop passes it to the page, which reports the information board */
+void tc_board(const char* json);void tc_settings(const char* json);void tc_hud(const char* json);
 #include "nc_hub.h"
 bool tc_hub_ready();
 void tc_hub_service();
@@ -84,6 +84,7 @@ void tc_sim_op(const char* json);   /* an op of the page for the running sim: re
 bool tc_typing();   /* a chat / console box is open */
 void tc_set_js_out(void (*f)(const char*));void tc_text_unit(unsigned unit);void tc_text_commit(const char* utf8);void tc_text_preedit(const char* utf8,unsigned a,unsigned b,unsigned c,unsigned d);bool tc_text_composing();bool tc_caret_rect(float* out4);
 static std::mutex native_js_mutex;static std::vector<std::string> native_js;static void NativeJsOut(const char* js){std::lock_guard<std::mutex> lock(native_js_mutex);if(native_js.size()<256)native_js.push_back(js);}   /* page messages of the core's text field (textState / textSubmit / textEscapeReleased), queued from the render thread, run in the hidden page by the main loop */
+static void NativeTab(bool down){NativeJsOut(down?"\x01tab-down":"\x01tab-up");}   /* Preserve ordering with text-field state changes sent to the page. */
 #include <imm.h>
 #pragma comment(lib,"imm32.lib")
 static std::string WideToUtf8(const wchar_t* w,int n){if(n<=0)return std::string();const int len=WideCharToMultiByte(CP_UTF8,0,w,n,nullptr,0,nullptr,nullptr);std::string out(static_cast<size_t>(len),'\0');if(len>0)WideCharToMultiByte(CP_UTF8,0,w,n,&out[0],len,nullptr,nullptr);return out;}
@@ -1214,7 +1215,7 @@ int Run(HINSTANCE instance,void* sandbox) {
            {const std::string full=text+"\n\nReload the game now (RELOAD)? Choose No to stay in the menu.";const int wn=MultiByteToWideChar(CP_UTF8,0,full.c_str(),-1,nullptr,0);std::wstring wide(static_cast<size_t>(std::max(wn,1)),L'\0');MultiByteToWideChar(CP_UTF8,0,full.c_str(),-1,&wide[0],wn);
             if(MessageBoxW(hwnd,wide.c_str(),L"Qrazy",MB_YESNO|MB_ICONERROR|MB_SETFOREGROUND)==IDYES){tc_log("native view failed: RELOAD chosen");client->Host([](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->ReloadIgnoreCache();});}}}}
         {std::vector<std::pair<int,int>> clicks;{std::lock_guard<std::mutex> click_lock(native_click_mutex);clicks.swap(native_clicks);}if(!clicks.empty()&&tc_on)client->Host([clicks=std::move(clicks)](CefRefPtr<CefBrowserHost> host){for(const auto& c:clicks){if(c.first==1000){SendNativeShortcut(host,false,true);SendNativeShortcut(host,false,false);}else host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(NativeClickScript(c.first,c.second),"qrazy-native-click",0);}});}
-        {std::vector<std::string> scripts;{std::lock_guard<std::mutex> js_lock(native_js_mutex);scripts.swap(native_js);}if(!scripts.empty()&&tc_started)client->Host([scripts=std::move(scripts)](CefRefPtr<CefBrowserHost> host){for(const auto& js:scripts)host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(js,"qrazy-native-text",0);});}
+        {std::vector<std::string> scripts;{std::lock_guard<std::mutex> js_lock(native_js_mutex);scripts.swap(native_js);}if(!scripts.empty()&&tc_started)client->Host([scripts=std::move(scripts)](CefRefPtr<CefBrowserHost> host){for(const auto& js:scripts){if(js=="\x01tab-down"||js=="\x01tab-up"){const bool down=js=="\x01tab-down";if(down)host->SetFocus(true);SendNativeShortcut(host,true,down);}else host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(js,"qrazy-native-text",0);}});}
         if(native_child&&tc_on){static bool was_typing=false;const bool typing_now=tc_typing();   /* the native view holds the keyboard focus while a box is open (WM_CHAR and the IME go to it); it is given back when the box closes */
           if(typing_now&&Focused()&&GetFocus()!=native_child)SetFocus(native_child);
           if(!typing_now&&was_typing&&GetFocus()==native_child)SetFocus(hwnd);was_typing=typing_now;
@@ -1222,8 +1223,6 @@ int Run(HINSTANCE instance,void* sandbox) {
         {std::vector<std::string> sims;{std::lock_guard<std::mutex> sim_lock(native_sim_mutex);sims.swap(native_sim);}if(!sims.empty()&&tc_started)client->Host([sims=std::move(sims)](CefRefPtr<CefBrowserHost> host){for(const auto& j:sims)host->GetBrowser()->GetMainFrame()->ExecuteJavaScript("window.qrazyNativeSim&&window.qrazyNativeSim("+j+")","qrazy-native-sim",0);});}
         {static Uint64 pose_sent=0;const Uint64 now=SDL_GetTicksNS();   /* the player's position and view angles for the page (its /viewpos), 10 Hz: window.qrazyNativePose({x,y,z (feet), vx,vy,vz, yaw,pitch (radians), ex,ey,ez (eye), ground, crouched, weapon, movers}) */
          if(tc_on&&(tc_take_pose_request()||now-pose_sent>=100000000ull)){pose_sent=now;std::string js;if(tc_pose_script(js))client->Host([s=std::move(js)](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(s,"qrazy-native-pose",0);});}}
-        if(const int tab=native_tab_edge.exchange(0)){if(tc_on)client->Host([tab](CefRefPtr<CefBrowserHost> host){   /* the page is hidden and gets no keys: give it the Tab press so it reports the board */
-           if(tab==1)host->SetFocus(true);SendNativeShortcut(host,true,tab==1);tc_log(tab==1?"host: Tab down passed to the page":"host: Tab up passed to the page");});}
         if(!tc_started)tc_hub_service();
         if(native_menu_requested.exchange(false)&&tc_on){tc_on=false;tc_view_on=false;tc_set_visible(false);client->Host([](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(NativeMenuScript(),"qrazy-tc-view",0);});}   /* Esc in the native view: the page shows its menu */
         {std::vector<std::string> requests;{std::lock_guard<std::mutex> native_lock(native_mutex);requests.swap(native_requests);}
@@ -1243,14 +1242,13 @@ int Run(HINSTANCE instance,void* sandbox) {
         const bool card=client->recovering||client->server_retry.active;
 #if defined(QRAZY_TRUE_CLIENT)||defined(QRAZY_NATIVE_CLIENT)
         {static bool was_free=false;const bool now_free=tc_cursor();if(now_free!=was_free){was_free=now_free;tc_log(now_free?"cursor: free (arrow shown)":"cursor: taken (hidden)");if(native_child)PostMessageW(native_child,WM_SETCURSOR,(WPARAM)native_child,MAKELPARAM(HTCLIENT,WM_MOUSEMOVE));}}   /* the cursor shows / hides at once, not at the next mouse move */
-        /* The one free-mouse rule on this side. While the mouse is free (a text box open, or a clickable element on screen) the native view owns the pointer in every way Windows lets a window own it, so nothing the page's window or Chromium's pointer lock does can hide it: it is the topmost child (the page's window is shown under it while a text box is open for the real keyboard), it holds the mouse capture (WM_SETCURSOR and the clicks go to the capturing window whatever lies under the pointer), the cursor clip and this thread's display counter are reset, and the arrow is set every frame. Taken: the capture is let go. */
+        /* The one free-mouse rule on this side. While the mouse is free (a text box open, or a clickable element on screen) the native view owns the pointer in every way Windows lets a window own it, so nothing the page's window or Chromium's pointer lock does can hide it: it is the topmost child (the page's window is shown under it while a text box is open for the real keyboard), it holds the mouse capture (WM_SETCURSOR and the clicks go to the capturing window whatever lies under the pointer), this thread's display counter is reset, and the arrow is set every frame. Taken: the capture is let go. */
         if(native_child&&tc_on){static bool above_logged=false;static std::string last_state;
           if(GetTopWindow(hwnd)!=native_child){SetWindowPos(native_child,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);if(!above_logged){above_logged=true;tc_log("cursor: the native view was not the topmost child (the page's window was above it): raised");}}
           const bool free=tc_cursor();
           if(free){
             /* only while the pointer is inside the client area: a held capture would take the click on the title bar X, the frame and other windows */
             {POINT in{};RECT area{};const bool inside=native_drag||(GetCursorPos(&in)&&ScreenToClient(hwnd,&in)&&GetClientRect(hwnd,&area)&&PtInRect(&area,in));if(!inside){if(GetCapture()==native_child)ReleaseCapture();}else if(Focused()&&GetCapture()!=native_child)SetCapture(native_child);}
-            RECT clip{};const int sw=GetSystemMetrics(SM_CXVIRTUALSCREEN),sh=GetSystemMetrics(SM_CYVIRTUALSCREEN);if(GetClipCursor(&clip)&&(clip.right-clip.left<sw||clip.bottom-clip.top<sh))ClipCursor(nullptr);
             int level=ShowCursor(TRUE);while(level<0)level=ShowCursor(TRUE);if(level>0)ShowCursor(FALSE);
             SetCursor(LoadCursorW(nullptr,IDC_ARROW));
           }else{if(GetCapture()==native_child&&!native_drag)ReleaseCapture();POINT pt;if(GetCursorPos(&pt)&&WindowFromPoint(pt)==native_child)SetCursor(nullptr);}

@@ -31,7 +31,7 @@
   X(vkEndCommandBuffer) X(vkResetCommandBuffer) X(vkCmdPipelineBarrier) X(vkCmdCopyBufferToImage) X(vkCmdBlitImage) X(vkCmdCopyImageToBuffer) X(vkCmdBeginRenderPass) \
   X(vkCmdEndRenderPass) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) X(vkCmdDraw) \
   X(vkCmdPushConstants) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdSetDepthBias) X(vkCmdSetBlendConstants) X(vkCmdClearAttachments) X(vkCreateFence) X(vkWaitForFences) X(vkResetFences) \
-  X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkDestroyDevice) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkDeviceWaitIdle) X(vkCreateQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults)
+  X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkDestroyFence) X(vkDestroyQueryPool) X(vkDestroyCommandPool) X(vkDestroyPipeline) X(vkDestroyPipelineLayout) X(vkDestroyDescriptorPool) X(vkDestroyDescriptorSetLayout) X(vkDestroySampler) X(vkDestroyShaderModule) X(vkDestroyRenderPass) X(vkDestroyDevice) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkDeviceWaitIdle) X(vkCreateQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults)
 #define NC_DECL(n) extern PFN_##n n;
 NC_VK_FUNCS(NC_DECL)
 #undef NC_DECL
@@ -85,6 +85,7 @@ struct Swapchain {
 void buildSwapchain(const Context& c, Swapchain& s, int w, int h, PresentMode pm, VkRenderPass renderPass);
 // Shutdown, in this order after the device is idle: the swapchain's own objects, then the surface, the device (which frees everything made on it) and the instance. Without it the window stays owned by the old swapchain and the next start on the same window fails.
 void destroySwapchain(const Context& c, Swapchain& s);
+void destroyMatchGraphics(Context& c, Swapchain& s);
 void destroyContext(Context& c);
 // clearColour false: the pass keeps what the scene pass left in the image (PRESENT_SRC) and draws over it. Both variants are compatible.
 VkRenderPass makeScreenRenderPass(const Context& c, VkFormat colour, bool clearColour);
@@ -105,3 +106,52 @@ struct SceneTargets {
 void recordOverlayPass(VkCommandBuffer cb, VkRenderPass pass, VkFramebuffer target, int w, int h, const std::function<void(VkCommandBuffer)>& overlay);
 
 }  // namespace nc
+
+// Track each device-owned object until it is explicitly destroyed.
+namespace nc {
+VkResult trackedCreateFramebuffer(VkDevice, const VkFramebufferCreateInfo*, const VkAllocationCallbacks*, VkFramebuffer*);
+VkResult trackedCreateImageView(VkDevice, const VkImageViewCreateInfo*, const VkAllocationCallbacks*, VkImageView*);
+VkResult trackedCreateImage(VkDevice, const VkImageCreateInfo*, const VkAllocationCallbacks*, VkImage*);
+VkResult trackedCreateBuffer(VkDevice, const VkBufferCreateInfo*, const VkAllocationCallbacks*, VkBuffer*);
+VkResult trackedCreateSampler(VkDevice, const VkSamplerCreateInfo*, const VkAllocationCallbacks*, VkSampler*);
+VkResult trackedCreateShaderModule(VkDevice, const VkShaderModuleCreateInfo*, const VkAllocationCallbacks*, VkShaderModule*);
+VkResult trackedCreateDescriptorSetLayout(VkDevice, const VkDescriptorSetLayoutCreateInfo*, const VkAllocationCallbacks*, VkDescriptorSetLayout*);
+VkResult trackedCreatePipelineLayout(VkDevice, const VkPipelineLayoutCreateInfo*, const VkAllocationCallbacks*, VkPipelineLayout*);
+VkResult trackedCreateDescriptorPool(VkDevice, const VkDescriptorPoolCreateInfo*, const VkAllocationCallbacks*, VkDescriptorPool*);
+VkResult trackedCreateRenderPass(VkDevice, const VkRenderPassCreateInfo*, const VkAllocationCallbacks*, VkRenderPass*);
+VkResult trackedCreateCommandPool(VkDevice, const VkCommandPoolCreateInfo*, const VkAllocationCallbacks*, VkCommandPool*);
+VkResult trackedCreateFence(VkDevice, const VkFenceCreateInfo*, const VkAllocationCallbacks*, VkFence*);
+VkResult trackedCreateSemaphore(VkDevice, const VkSemaphoreCreateInfo*, const VkAllocationCallbacks*, VkSemaphore*);
+VkResult trackedCreateQueryPool(VkDevice, const VkQueryPoolCreateInfo*, const VkAllocationCallbacks*, VkQueryPool*);
+void trackedDestroyFramebuffer(VkDevice, VkFramebuffer, const VkAllocationCallbacks*);
+void trackedDestroyImageView(VkDevice, VkImageView, const VkAllocationCallbacks*);
+void trackedDestroyImage(VkDevice, VkImage, const VkAllocationCallbacks*);
+void trackedDestroyBuffer(VkDevice, VkBuffer, const VkAllocationCallbacks*);
+void trackedDestroySemaphore(VkDevice, VkSemaphore, const VkAllocationCallbacks*);
+VkResult trackedAllocateMemory(VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory*);
+void trackedFreeMemory(VkDevice, VkDeviceMemory, const VkAllocationCallbacks*);
+VkResult trackedCreateGraphicsPipelines(VkDevice, VkPipelineCache, uint32_t, const VkGraphicsPipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline*);
+void destroyTrackedResources(VkDevice);
+}
+#define vkCreateFramebuffer(...) nc::trackedCreateFramebuffer(__VA_ARGS__)
+#define vkCreateImageView(...) nc::trackedCreateImageView(__VA_ARGS__)
+#define vkCreateImage(...) nc::trackedCreateImage(__VA_ARGS__)
+#define vkCreateBuffer(...) nc::trackedCreateBuffer(__VA_ARGS__)
+#define vkCreateSampler(...) nc::trackedCreateSampler(__VA_ARGS__)
+#define vkCreateShaderModule(...) nc::trackedCreateShaderModule(__VA_ARGS__)
+#define vkCreateDescriptorSetLayout(...) nc::trackedCreateDescriptorSetLayout(__VA_ARGS__)
+#define vkCreatePipelineLayout(...) nc::trackedCreatePipelineLayout(__VA_ARGS__)
+#define vkCreateDescriptorPool(...) nc::trackedCreateDescriptorPool(__VA_ARGS__)
+#define vkCreateRenderPass(...) nc::trackedCreateRenderPass(__VA_ARGS__)
+#define vkCreateCommandPool(...) nc::trackedCreateCommandPool(__VA_ARGS__)
+#define vkCreateFence(...) nc::trackedCreateFence(__VA_ARGS__)
+#define vkCreateSemaphore(...) nc::trackedCreateSemaphore(__VA_ARGS__)
+#define vkCreateQueryPool(...) nc::trackedCreateQueryPool(__VA_ARGS__)
+#define vkDestroyFramebuffer(...) nc::trackedDestroyFramebuffer(__VA_ARGS__)
+#define vkDestroyImageView(...) nc::trackedDestroyImageView(__VA_ARGS__)
+#define vkDestroyImage(...) nc::trackedDestroyImage(__VA_ARGS__)
+#define vkDestroyBuffer(...) nc::trackedDestroyBuffer(__VA_ARGS__)
+#define vkDestroySemaphore(...) nc::trackedDestroySemaphore(__VA_ARGS__)
+#define vkAllocateMemory(...) nc::trackedAllocateMemory(__VA_ARGS__)
+#define vkFreeMemory(...) nc::trackedFreeMemory(__VA_ARGS__)
+#define vkCreateGraphicsPipelines(...) nc::trackedCreateGraphicsPipelines(__VA_ARGS__)

@@ -1,3 +1,4 @@
+#include "nc_capture.h"
 #define _USE_MATH_DEFINES
 #include "nc_input.h"
 #include <algorithm>
@@ -227,9 +228,23 @@ void Input::attachRaw(HWND msgWnd, HWND host, std::function<bool()> gate) {
 }
 
 void Input::setCapture(bool on) {
-  if (on == captured_) return; captured_ = on;
-  if (on) { RECT r; GetClientRect(capWnd_, &r); POINT a = {r.left, r.top}, b = {r.right, r.bottom}; ClientToScreen(capWnd_, &a); ClientToScreen(capWnd_, &b); RECT c = {a.x, a.y, b.x, b.y}; ClipCursor(&c); if (!rawKeys_) while (ShowCursor(FALSE) >= 0) {} }   // embedded: the host's WM_SETCURSOR hides it (a display counter lives per thread queue: the render thread's is not the host's)
-  else { ClipCursor(nullptr); if (!rawKeys_) while (ShowCursor(TRUE) < 0) {} }
+  struct Platform {
+    HWND window; bool raw;
+    void confine() {
+      RECT r{}, clip{}; POINT a{}, b{};
+      if (window && GetClientRect(window, &r)) {
+        a = {r.left, r.top}; b = {r.right, r.bottom};
+        if (ClientToScreen(window, &a) && ClientToScreen(window, &b) && b.x > a.x && b.y > a.y) {
+          RECT bounds = {a.x, a.y, b.x, b.y};
+          if (!GetClipCursor(&clip) || !EqualRect(&clip, &bounds)) ClipCursor(&bounds);
+        }
+      }
+    }
+    void release() { ClipCursor(nullptr); }
+    void hide() { if (!raw) while (ShowCursor(FALSE) >= 0) {} }
+    void show() { if (!raw) while (ShowCursor(TRUE) < 0) {} }
+  } platform{capWnd_, rawKeys_};
+  reconcileCapture(on, (!gate_ || gate_()) && !mouseFree(), captured_, platform);
 }
 
 bool Input::handle(UINT msg, WPARAM w, LPARAM l) {
@@ -269,8 +284,11 @@ bool Input::handle(UINT msg, WPARAM w, LPARAM l) {
 void Input::attachSdl(SDL_Window* window, std::function<bool()> gate, bool mainThread) { window_ = window; gate_ = std::move(gate); mainThread_ = mainThread; }
 
 void Input::setCapture(bool on) {
-  if (on == captured_) return; captured_ = on;
-  wantCapture_ = on; if (window_ && mainThread_) SDL_SetWindowRelativeMouseMode(window_, on);
+  if (on && ((gate_ && !gate_()) || mouseFree())) on = false;
+  captured_ = on;
+  wantCapture_ = on;
+  if (window_ && mainThread_ && SDL_GetWindowRelativeMouseMode(window_) != on)
+    SDL_SetWindowRelativeMouseMode(window_, on);
 }
 
 bool Input::onSdlEvent(const SDL_Event& e) {

@@ -283,7 +283,7 @@ void Hud::Impl::drawBoard(int W, int H) {
     }
   }
   const float fy = py + need - tailH + 6 * s; text_hud_rect(5, x0, fy - 6 * s, iw, 1, col(0x40, 0x51, 0x6a));
-  std::string sp; for (size_t i = 0; i < b.spectators.size(); ++i) { if (i) sp += "   "; sp += b.spectators[i]; }
+  std::string sp; for (size_t i = 0; i < b.spectators.size(); ++i) { if (i) sp += "   ^7"; sp += b.spectators[i]; }
   text(x0, fy + 4 * s, 0, szSmall, dim, "SPECTATORS:"); text(x0 + 110 * s, fy + 2 * s, 0, szRow, white, sp.empty() ? "None" : sp);
   text(x0, fy + 34 * s, 0, szSmall, dim, b.footer);
   {   // the browser footer's right-hand clock: new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}), the user's own locale, redrawn every frame
