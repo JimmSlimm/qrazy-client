@@ -43,6 +43,8 @@ class View {
   SDL_Window* retired_ = nullptr;   // a stopped match's window, kept until the page is back
   bool native_pending_ = false;
   bool had_focus_ = false;
+  bool page_ready_ = false;
+  bool native_ready_ = false;
   int page_swaps_ = 0;
   uint32_t present_base_ = 0;
   std::string command_;
@@ -99,6 +101,8 @@ class View {
   }
 
   void Show(SDL_Window* page, CefRefPtr<CefFrame> frame, bool visible) {
+    SDL_Window* outgoing = visible ? page : surface_;
+    had_focus_ = SDL_GetKeyboardFocus() == outgoing;
     shown_ = visible;
     tc_set_visible(visible);
     if (!visible) {
@@ -106,12 +110,12 @@ class View {
       SDL_StopTextInput(surface_);
       captured_ = text_ = false;
     }
-    had_focus_ = SDL_GetKeyboardFocus() != nullptr;
     SDL_Window* incoming = visible ? surface_ : page;
     SDL_ShowWindow(incoming);
     if (SDL_GetWindowFlags(incoming) & SDL_WINDOW_MINIMIZED) SDL_RestoreWindow(incoming);
     native_pending_ = visible;
-    if (visible) present_base_ = appPresentCount();
+    native_ready_ = page_ready_ = false;
+    if (visible) { page_swaps_ = 0; present_base_ = appPresentCount(); }
     else page_swaps_ = 2;
     Script(frame, visible ? "window.__qtcOn=true" : "window.__qtcOn=false");
   }
@@ -124,11 +128,24 @@ class View {
   bool NeedsPage() const { return page_swaps_ > 0; }
   void PagePresented(SDL_Window* page) {
     if (!page_swaps_ || --page_swaps_) return;
-    if (retired_) { SDL_DestroyWindow(retired_); retired_ = nullptr; }
     if (shown_) return;
-    // Wayland activation can use the focused surface's input serial.
+    page_ready_ = true;
+    // Ask while the outgoing surface still owns the input serial; activation
+    // is asynchronous, so do not unmap it until focus reaches the page.
     if (had_focus_) SDL_RaiseWindow(page);
-    if (surface_) SDL_HideWindow(surface_);
+    FinishHandoff(page);
+  }
+
+  void FinishHandoff(SDL_Window* page) {
+    SDL_Window* incoming = shown_ ? surface_ : page;
+    if (!(shown_ ? native_ready_ : page_ready_) || !incoming) return;
+    if (had_focus_ && SDL_GetKeyboardFocus() != incoming) return;
+    if (shown_) { SDL_HideWindow(page); native_ready_ = false; }
+    else {
+      if (surface_) SDL_HideWindow(surface_);
+      if (retired_) { SDL_DestroyWindow(retired_); retired_ = nullptr; }
+      page_ready_ = false;
+    }
   }
 
   void InstallHub() {
@@ -151,7 +168,7 @@ class View {
     tc_stop();
     if (retired_) SDL_DestroyWindow(retired_);
     retired_ = nullptr;
-    if (page_swaps_) retired_ = surface_;
+    if (page_swaps_ || page_ready_) retired_ = surface_;
     else SDL_DestroyWindow(surface_);
     native_pending_ = false;
     surface_ = nullptr;
@@ -264,6 +281,7 @@ class View {
   }
 
   void Pump(SDL_Window* page, CefRefPtr<CefFrame> frame) {
+    FinishHandoff(page);
     if (!surface_) {
       nc::appHub().service();
       Drain(frame);
@@ -291,8 +309,9 @@ class View {
     }
     if (native_pending_ && appPresentCount() != present_base_) {
       native_pending_ = false;
+      native_ready_ = true;
       if (had_focus_) SDL_RaiseWindow(surface_);
-      SDL_HideWindow(page);
+      FinishHandoff(page);
     }
     if (shown_) {
       const bool capture = appCaptureWanted() && SDL_GetKeyboardFocus() == surface_;

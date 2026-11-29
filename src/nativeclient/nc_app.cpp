@@ -519,6 +519,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   bool slickBelow = false;
   std::map<int, int> gunHandle;
   std::map<std::string, RcPickupVisual> pickupVisuals;
+  std::vector<nc::RaceFlag> raceFlags;
+  std::vector<int> raceFlagHandles;
   std::array<bool, 11> customFire{};
   double gunKick = 0;
   std::vector<uint8_t> simBsp; std::string simFixes, simName;   // what the sim was loaded from: a respawn loads it again (the core has no reset call)
@@ -1089,7 +1091,16 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           double in[16] = {}; if (const nc::J* a = j.get("in")) if (a->t == nc::J::Arr) for (size_t i = 0; i < 16 && i < a->a.size(); ++i) in[i] = a->a[i].n;
           const int cmd = (int)j.num("cmd", -1);
           if (sharedMatch && cmd == 16) { nc::matchOp(QC_MATCH_FREEZE, in[0] != 0); continue; }
-          const double serial = sim.out()[33]; const nc::Sim::CommandReply r = sim.command(cmd, in, j.str("text"));
+          std::string cmdText = j.str("text");
+          if (cmd == 5 && followN > 0) {   // save the same watched pose the native camera displays
+            if (!haveFollow) { nc::logf("savepos: watched pose unavailable"); continue; }
+            in[0] = 1;
+            for (int k = 0; k < 3; ++k) { in[1 + k] = followPose.pos[k]; in[4 + k] = followPose.vel[k]; }
+            in[7] = followPose.yaw; in[8] = followPose.pitch;
+            QcPeerInfo info{};
+            cmdText = qc_peer_info(followPose.slot, &info) && info.number == followN ? info.name : "player";
+          }
+          const double serial = sim.out()[33]; const nc::Sim::CommandReply r = sim.command(cmd, in, cmdText);
           if (r.bits & 1) {   // the sim changed; its cues and events are drained with this frame's, as after a tick
             cur = sim.player(); poseDirty = true; pushRun = -1;
             if (sim.out()[33] != serial && r.state) {   // the player was placed (!loadpos, !goto): the view angles are the placed ones
@@ -1316,6 +1327,16 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     }
     const double composeTime = nc::inputSeconds(nc::qpcNow() - t0);
     if (haveWorld) {
+      if (optSim) {
+        const int count = nc::raceFlags(nullptr, 0);
+        if (count >= 0 && count <= 1024) {
+          raceFlags.resize((size_t)count);
+          if (!count || nc::raceFlags(raceFlags.data(), count) == count) {
+            while (raceFlagHandles.size() < raceFlags.size()) { const int h = world.addRaceFlag(); if (h < 0) break; raceFlagHandles.push_back(h); }
+            for (size_t i = 0; i < raceFlags.size() && i < raceFlagHandles.size(); ++i) { const auto& f = raceFlags[i]; world.setRaceFlag(raceFlagHandles[i], f.origin, f.kind, f.taken != 0, f.expected != 0); }
+          }
+        }
+      }
       for (size_t i = 0; i < pickups.size(); ++i)
         spins[i].visible = sim.itemVisible(pickups[i].index);
       qc_ses_items(composeTime, itemsAt < 0 ? 0 : std::min(0.1, composeTime - itemsAt), spins.data(), (int)spins.size()); itemsAt = composeTime;

@@ -25,6 +25,8 @@ struct World::Impl::Obj {
   struct PathLine { int node = -1, model = -1; float *res = nullptr, *width = nullptr, *px = nullptr, *edge = nullptr, *diffuse = nullptr, *opacity = nullptr; } path[2];   // the ghost path: passed, ahead
   std::vector<int> pathBefore; int pathCount = 0;
   std::vector<int> trig; bool trigShown = false;   // the !showtriggers overlay: its node handles; shown or hidden
+  int raceModels[5] = {-1, -1, -1, -1, -1};
+  std::map<int, int> raceWaypoints;
 };
 
 // The game's own rig (backend-util.js addSkyLights): a hemisphere light (sky c5eeff, ground 334252, intensity 2) and a white sun (intensity 2.2) at (-500, 1800, 1200); colours are linear x intensity. No ambient light.
@@ -73,6 +75,10 @@ static void objInit(World::Impl& w) {
     matId[PICKUP_GLOW_MATERIAL] = 10 + PICKUP_GLOW_MATERIAL;
     fa[factIndex["blending"]] = 2; fa[factIndex["polygonOffset"]] = 0;
     if (rc_scene_material_set(PICKUP_GLOW_MATERIAL) != 0) fatal("pickup glow material failed");
+    for (int id : {10, 11}) { matFlags[id] = 1; matId[id] = 10 + id; }
+    fa[factIndex["blending"]] = 1; fa[factIndex["side"]] = 2;
+    fa[factIndex["depthWrite"]] = 1; if (rc_scene_material_set(10) != 0) fatal("race flag material failed");
+    fa[factIndex["depthTest"]] = 0; fa[factIndex["depthWrite"]] = 0; if (rc_scene_material_set(11) != 0) fatal("race waypoint material failed");
   }
   const double ident[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}; objPackLights(ident); o->nDir = rc_lights_info(1); o->nHemi = rc_lights_info(2);
   if (rc_lights_info(0) == 0) logf("note: the placeholder light rig does not fit the core's light packing; lit objects would be left out");

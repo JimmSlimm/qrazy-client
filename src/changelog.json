@@ -1,6 +1,18 @@
 {
   "releases": [
     {
+      "version": "0.6.7",
+      "date": "2026-11-29",
+      "added": [
+        "Native matches: Race flags and the next waypoint are now shown when supported by the game core."
+      ],
+      "changed": [],
+      "fixed": [
+        "Native spectator POV: Saving a position now saves the watched player's pose.",
+        "Linux: Improved window focus when switching between the game page and a native match."
+      ]
+    },
+    {
       "version": "0.6.6",
       "date": "2026-11-29",
       "added": [],

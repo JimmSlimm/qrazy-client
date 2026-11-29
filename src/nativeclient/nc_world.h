@@ -51,6 +51,8 @@ class World {
   int addAvatarAccessory(const float rgb[3], int uniqueId);   // rc_model_avatar_surface in this linear colour
   int addPlate(const uint8_t* rgba, int w, int h);   // a unit quad facing +z with this straight-alpha image
   void setNodePose(int handle, const double pos[3], const double quat[4], const double scale[3], bool visible);
+  int addRaceFlag();
+  void setRaceFlag(int handle, const double pos[3], int kind, bool taken, bool expected);
   void setOpacity(int handle, double opacity);   // of the handle's model
   int addViewWeaponGlb(const std::vector<uint8_t>& glb, double scale);   // /custommodel: fitted by rc_fit_standard(scale)
   int addObjectGlb(const std::vector<uint8_t>& glb, double size, uint32_t glow);   // /custompickup

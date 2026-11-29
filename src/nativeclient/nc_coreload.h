@@ -17,6 +17,8 @@ struct CoreNet {
   explicit operator bool() const { return in && out && state && fact && effect; }
 };
 const CoreNet& coreNet();
+struct RaceFlag { double origin[3]; int32_t kind, taken, expected, reserved; };
+int raceFlags(RaceFlag* out, int capacity);
 
 struct CoreCandidate { std::string path, name, sha; long long build = 0; };
 

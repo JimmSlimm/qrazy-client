@@ -822,6 +822,31 @@ void World::setNodePose(int handle, const double pos[3], const double quat[4], c
   for (int k = 0; k < 3; ++k) { p[node * 3 + k] = pos[k]; s[node * 3 + k] = scale[k]; } for (int k = 0; k < 4; ++k) q[node * 4 + k] = quat[k]; if (visible) flags[node] |= 2u; else flags[node] &= ~2u;
 }
 void World::setOpacity(int handle, double opacity) { Impl& w = *m; if (!w.obj || handle < 0 || handle >= (int)w.obj->insts.size()) return; auto& model = w.obj->models[(size_t)w.obj->insts[handle].model]; if (model.opacityPtrs.empty()) { if (model.opacityPtr) *model.opacityPtr = (float)opacity; } else for (float* o : model.opacityPtrs) *o = (float)opacity; }
+int World::addRaceFlag() {
+  Impl& w = *m; if (!w.obj) return -1; auto& o = *w.obj;
+  if (o.raceModels[0] < 0) {
+    std::vector<float> pos; std::vector<uint32_t> idx;
+    const auto tri = [&](float ax, float ay, float az, float bx, float by, float bz, float cx, float cy, float cz) {
+      const uint32_t n = (uint32_t)(pos.size() / 3); pos.insert(pos.end(), {ax, ay, az, bx, by, bz, cx, cy, cz}); idx.insert(idx.end(), {n, n + 1, n + 2});
+    };
+    for (int i = 0; i < 8; ++i) { const double a = i * M_PI / 4, b = (i + 1) * M_PI / 4; const float x = (float)(3 * cos(a)), z = (float)(3 * sin(a)), X = (float)(3 * cos(b)), Z = (float)(3 * sin(b)); tri(x,-15,z,X,-15,Z,X,128,Z); tri(x,-15,z,X,128,Z,x,128,z); }
+    for (int i = 0; i < 4; ++i) { const double a = i * M_PI / 2, b = (i + 1) * M_PI / 2; tri((float)(14*cos(a)),94,(float)(14*sin(a)),(float)(14*cos(b)),94,(float)(14*sin(b)),0,122,0); }
+    const uint32_t colors[] = {0x33ff33, 0x3399ff, 0xff3333, 0x888888};
+    for (int i = 0; i < 4; ++i) { double rgb[3]; for (int k = 0; k < 3; ++k) rgb[k] = srgbToLinear(((colors[i] >> (16 - 8*k)) & 255) / 255.0); o.raceModels[i] = objBasicModel(w, pos, {}, idx, nullptr, 0, 0, rgb, .85, true); }
+    pos.clear(); idx.clear();
+    for (int i = 0; i < 4; ++i) { const double a = i*M_PI/2, b = (i+1)*M_PI/2; const float x=(float)(18*cos(a)), z=(float)(18*sin(a)), X=(float)(18*cos(b)), Z=(float)(18*sin(b)); tri(x,150,z,X,150,Z,0,168,0); tri(X,150,Z,x,150,z,0,132,0); }
+    const double yellow[3] = {1, srgbToLinear(238.0/255.0), 0}; o.raceModels[4] = objBasicModel(w, pos, {}, idx, nullptr, 0, 0, yellow, .85, true);
+  }
+  const int h = objAddNode(w, o.raceModels[0], 180, 10); if (h < 0) return h;
+  const int marker = objAddNode(w, o.raceModels[4], 180, 11); if (marker >= 0) { o.raceWaypoints[h] = marker; ((int32_t*)rc_scene_array(A_RENDER_ORDER))[o.insts[marker].node] = 999; }
+  return h;
+}
+void World::setRaceFlag(int handle, const double pos[3], int kind, bool taken, bool expected) {
+  Impl& w = *m; if (!w.obj || handle < 0 || handle >= (int)w.obj->insts.size()) return; auto& o = *w.obj;
+  const int model = o.raceModels[taken ? 3 : std::clamp(kind, 0, 2)]; o.insts[handle].model = model; o.modelOfObjectId[handle] = model;
+  const double quat[4] = {0, 0, 0, 1}, scale[3] = {1, 1, 1}; setNodePose(handle, pos, quat, scale, true);
+  auto it = o.raceWaypoints.find(handle); if (it != o.raceWaypoints.end()) setNodePose(it->second, pos, quat, scale, expected);
+}
 static bool objParseGlb(const std::vector<uint8_t>& glb) { if (glb.empty()) return false; rc_frame_begin(); const uint8_t* cp = putCore(glb); if (rc_model_parse_glb(cp, (int)glb.size()) < 0) { logf("custom model: %s", rc_model_error()); return false; } return true; }
 int World::addViewWeaponGlb(const std::vector<uint8_t>& glb, double scale) {
   Impl& w = *m; if (!w.obj) return -1; const double* f = rc_fit_standard(scale); if (!f) return -1; const double xf[5] = {f[4], f[0], f[1], f[2], f[3]}; if (!objParseGlb(glb)) return -1;

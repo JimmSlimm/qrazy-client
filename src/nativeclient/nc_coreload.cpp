@@ -28,6 +28,8 @@ const CoreNet& coreNet() { return g_net; }
 static decltype(&qc_ses_match) g_match = nullptr;
 static decltype(&qc_ses_hud) g_hud = nullptr;
 static decltype(&qc_ses_hud_keys) g_hudKeys = nullptr;
+static int (*g_raceFlags)(RaceFlag*, int) = nullptr;
+int raceFlags(RaceFlag* out, int capacity) { return g_raceFlags ? g_raceFlags(out, capacity) : 0; }
 static long long g_build = 0;
 static constexpr size_t kMaxCoreBytes = 64 * 1024 * 1024;
 #if defined(NC_WINDOWS)
@@ -97,6 +99,7 @@ bool loadCore(const std::vector<std::string>& dirs, const std::string& devPath, 
     g_match = reinterpret_cast<decltype(g_match)>(symbol("qc_ses_match"));
     g_hud = reinterpret_cast<decltype(g_hud)>(symbol("qc_ses_hud"));
     g_hudKeys = reinterpret_cast<decltype(g_hudKeys)>(symbol("qc_ses_hud_keys"));
+    g_raceFlags = reinterpret_cast<decltype(g_raceFlags)>(symbol("qc_ses_race_flags"));
     CoreNet net;
     net.in = reinterpret_cast<decltype(net.in)>(symbol("qc_ses_net_in"));
     net.out = reinterpret_cast<decltype(net.out)>(symbol("qc_ses_net_out"));
