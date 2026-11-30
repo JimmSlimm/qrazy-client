@@ -125,6 +125,13 @@ class View {
     if (((SDL_GetWindowFlags(incoming) & SDL_WINDOW_FULLSCREEN) != 0) != fullscreen &&
         !SDL_SetWindowFullscreen(incoming, fullscreen))
       nc::logf("window: could not synchronize fullscreen: %s", SDL_GetError());
+    // Otherwise the compositor picks the monitor of a newly shown window, often
+    // the one with the mouse. For fullscreen, SDL turns this into an output request.
+    if (const SDL_DisplayID display = fullscreen ? SDL_GetDisplayForWindow(outgoing) : 0) {
+      const int centered = SDL_WINDOWPOS_CENTERED_DISPLAY(display);
+      if (!SDL_SetWindowPosition(incoming, centered, centered))
+        nc::logf("window: could not keep the monitor: %s", SDL_GetError());
+    }
     // SDL minimizes the other fullscreen window when one enters fullscreen, and
     // SDL_ShowWindow replays that state on a window hidden while minimized.
     // Wayland cannot unminimize a mapped window: clear it while hidden.

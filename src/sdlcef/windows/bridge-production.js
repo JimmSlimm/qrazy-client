@@ -196,7 +196,7 @@
     setHeld(value) {
       if (value !== true) { hideInformation(); return; }
       const target = document.activeElement;
-      if (window.__qtcOn !== true && (!document.hasFocus() || target?.isContentEditable || /^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(target?.tagName || ''))) return;   // the hidden native-view page keeps the Play button focused and no real focus: the host's Tab press is the player's
+      if (window.__qtcOn !== true && (!document.hasFocus() || target?.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target?.tagName || ''))) return;   // the hidden native-view page keeps the Play button focused and no real focus: the host's Tab press is the player's
       informationHeld = true; renderInformation();
     },
     clear() { hideInformation(); informationSnapshot = null; }
@@ -212,6 +212,8 @@
   function encodeBytes(bytes) {
     if (bytes instanceof ArrayBuffer) bytes = new Uint8Array(bytes);
     if (!(bytes instanceof Uint8Array) || bytes.length < 1 || bytes.length > 1048576) throw new RangeError('Asset chunks must contain 1–1048576 bytes');
+    // Native codec where Chromium has it: this runs on the game's main thread, once per MB of every pack.
+    if (bytes.toBase64) return bytes.toBase64();
     let text = '';
     for (let i=0;i<bytes.length;i+=8192) text += String.fromCharCode(...bytes.subarray(i,i+8192));
     return btoa(text);
@@ -222,6 +224,7 @@
     openRead: (kind,key) => assetCall('openRead',[kind,key]),
     async readChunk(token) {
       const value=await assetCall('readChunk',[token]);
+      if(Uint8Array.fromBase64)return {bytes:Uint8Array.fromBase64(value.base64),done:value.done};
       const text=atob(value.base64), bytes=new Uint8Array(text.length);
       // Avoid string iteration and a callback for every byte of cached assets.
       for(let i=0;i<text.length;i++)bytes[i]=text.charCodeAt(i);

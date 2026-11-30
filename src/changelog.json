@@ -1,6 +1,22 @@
 {
   "releases": [
     {
+      "version": "0.6.11",
+      "date": "2026-12-01",
+      "added": [],
+      "changed": [
+        "Native matches: A WR or funny sound is now prepared in the background the first time it plays."
+      ],
+      "fixed": [
+        "Native Tab scoreboard: It now opens even when a button you clicked still has focus.",
+        "Native matches: WR and finish sound previews in the menu are audible again.",
+        "Windows native matches: Attempted fix for silent matches when Mute in background is enabled.",
+        "Native matches: Switching mode with !s or !w now places you straight at your !setspawn point.",
+        "Native spectator POV: The Restart bind now returns you to free-fly at spawn and turns off aids such as !showtriggers.",
+        "Linux: Attempted fix for a fullscreen game moving to another monitor on map change."
+      ]
+    },
+    {
       "version": "0.6.10",
       "date": "2026-11-30",
       "added": [

@@ -534,7 +534,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   double gunKick = 0;
   std::vector<uint8_t> simBsp; std::string simFixes, simName;   // what the sim was loaded from: a respawn loads it again (the core has no reset call)
   int audioMapArchive = -1;
-  nc::Sim sim; nc::PlayerView cur; std::vector<uint8_t> poseBytes; int nPoses = 0; bool poseDirty = true; bool moversNew = false; bool poseNowWanted = false; std::string heldEvents;   /* restart / page command: run events (JSON objects) waiting for the next state push */
+  nc::Sim sim; nc::PlayerView cur; std::vector<uint8_t> poseBytes; int nPoses = 0; bool poseDirty = true; bool moversNew = false; bool poseNowWanted = false; bool spawnAfterMode = false;   /* a mode reload spawned at the map spawn; the page's spawn slot follows it */ std::string heldEvents;   /* restart / page command: run events (JSON objects) waiting for the next state push */
   double simPushAt = -1e9; int pushTainted = -1, pushRun = -1;
   const auto loadSim = [&]() {
     if (!sharedMatch) sim.setMode(optWeaponS, optHook);
@@ -688,7 +688,16 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     }
   };
   const auto soundMute = [&](bool active) {
-    if (haveAudio) audio.setMuted(g_set->muteBackground != 0 && !g_input.focused());
+    if (haveAudio) {
+      bool background = !g_input.focused();
+#if defined(NC_WINDOWS)
+      // Audio only: any window of this process in the foreground counts, looser than the input gate (which is also closed behind the menu, where previews must be heard).
+      if (background) { DWORD pid = 0; GetWindowThreadProcessId(GetForegroundWindow(), &pid); background = pid != GetCurrentProcessId(); }
+#else
+      if (background && host) background = (SDL_GetWindowFlags(host) & SDL_WINDOW_INPUT_FOCUS) == 0;   // the input gate is also closed behind the menu
+#endif
+      audio.setMuted(g_set->muteBackground != 0 && background);
+    }
     if (!sessionAudio) return;
     QcCue mute{};
     const bool chat = (nc::tf::state() & (TF_STATE_CHAT | TF_STATE_TEAM)) != 0;
@@ -1124,6 +1133,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
               g_input.yaw = r.state[29]; g_input.pitch = r.state[30]; g_input.resetForPlacement(nc::inputSeconds(nc::qpcNow())); cameraReset = true; }
           }
           nc::logf("cmd %d -> bits %d", cmd, r.bits); if (g_pageJs) g_pageJs(commandScript(cmd, r).c_str());
+          if (cmd == 10 && spawnAfterMode) { spawnAfterMode = false; if (r.state && ((int)r.state[0] & 128)) restartSim("custom spawn after mode reload"); }   // PR_SPAWNSLOT with PRF_SPAWN
         }
         else if (op == "giveitem") { const std::string nm = j.str("name"); if (!sim.giveItem(nm, j.num("count", 0), j.num("capSeconds", 0))) nc::logf("giveitem %s: refused", nm.c_str()); }
         else if (op == "stat") sim.setStat((int)j.num("id", 0), j.num("v", 0));   // not sent by the page yet: health 0, armor 1, flight fuel 2
@@ -1203,6 +1213,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           slickCheckAt = 0;
           buildTriggers();
           afterRespawn("mode reload", r0);
+          spawnAfterMode = true;
         }
       }
       pageActions.clear();
@@ -1212,6 +1223,11 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         if (name.empty() || (g_pagePaused && name != "softPause" && name != "menu" && !(sharedMatch && name == "restart"))) continue;
         if (name == "restart") {
           if (followN <= 0) restartSim("respawn (key)");
+          else if (g_simOut) {   // spectator POV: the page owns the follow, so it leaves for free fly (jump) and then does its own restart (spawn, practice aids off)
+            pageActions += pageActions.empty() ? "{\"inputActions\":[" : ",";
+            const std::string code = g_input.domCode(action.code);
+            pageActions += "{\"action\":\"jump\",\"code\":\"" + code + "\"},{\"action\":\"restart\",\"code\":\"" + code + "\"}";
+          }
         } else if (name == "menu") {
           g_input.menuRequested = true;
           g_input.quitRequested = true;
