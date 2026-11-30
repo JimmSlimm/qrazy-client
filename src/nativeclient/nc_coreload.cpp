@@ -11,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <thread>
+#include <type_traits>
 
 #if defined(NC_WINDOWS)
 #include <windows.h>
@@ -45,6 +46,41 @@ int matchOp(QcMatchOp op, double a, double b, double c, std::string_view text) {
 }
 int matchHud(QcHudFrame& out) { return coreHasMatchHud() ? g_hud(&out) : -1; }
 int matchHudKeys(int followed) { return g_hudKeys ? g_hudKeys(followed) : -1; }
+
+// Windows loads a module once per file, so the second instance is a copy under another name; Linux gives it a link namespace of its own.
+static void* openClipModule() {
+#if defined(NC_WINDOWS)
+  HMODULE core = g_module ? (HMODULE)g_module : GetModuleHandleW(L"qrazy_core.dll"); if (!core) return nullptr;
+  wchar_t source[32768]; const DWORD n = GetModuleFileNameW(core, source, 32768); if (!n || n >= 32768) return nullptr;
+  std::error_code ec; const fs::path dir = fs::temp_directory_path(ec); if (ec) return nullptr;
+  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))   // copies of earlier runs (one still in use stays)
+    if (it->path().filename().wstring().rfind(L"qrazy-clips-", 0) == 0) { std::error_code e2; fs::remove(it->path(), e2); }
+  const fs::path copy = dir / (L"qrazy-clips-" + std::to_wstring(GetCurrentProcessId()) + L".dll");
+  ec.clear(); if (!fs::copy_file(source, copy, fs::copy_options::overwrite_existing, ec)) return nullptr;
+  return LoadLibraryExW(copy.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+#else
+  Dl_info info; void* symbol = g_module ? dlsym(g_module, "rc_clips_load") : nullptr; if (!symbol || !dladdr(symbol, &info) || !info.dli_fname) return nullptr;
+  return dlmopen(LM_ID_NEWLM, info.dli_fname, RTLD_NOW | RTLD_LOCAL);
+#endif
+}
+const ClipCore* clipCore() {
+  static ClipCore core; static const bool ready = [] {
+    void* m = openClipModule();
+    const auto bind = [m](auto& out, const char* name) {
+#if defined(NC_WINDOWS)
+      out = m ? reinterpret_cast<std::remove_reference_t<decltype(out)>>(GetProcAddress((HMODULE)m, name)) : nullptr;
+#else
+      out = m ? reinterpret_cast<std::remove_reference_t<decltype(out)>>(dlsym(m, name)) : nullptr;
+#endif
+      return out != nullptr;
+    };
+    const bool ok = bind(core.reset, "rc_reset") && bind(core.alloc, "rc_alloc") && bind(core.load, "rc_clips_load") && bind(core.restart, "rc_clips_reset") && bind(core.fired, "rc_clips_fired") &&
+                    bind(core.emptied, "rc_clips_emptied") && bind(core.update, "rc_clips_update") && bind(core.out, "rc_clips_out");
+    if (!ok) logf("weapon animations unavailable: no second core instance");
+    return ok;
+  }();
+  return ready ? &core : nullptr;
+}
 
 // qrazy_core-<digits>-<64 lowercase hex>.<dll|so>
 static bool parseName(const std::string& n, CoreCandidate& c) {

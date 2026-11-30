@@ -3,6 +3,7 @@
 // Downloaded candidates are staged only after verification against the HTTPS manifest.
 #pragma once
 #include "qrazy_core_api.h"
+#include "render_core.h"
 #include <string>
 #include <string_view>
 #include <vector>
@@ -29,6 +30,12 @@ std::vector<CoreCandidate> listCores(const std::vector<std::string>& dirs);
 // On success `used` names what is loaded. On failure `why` says what to tell the player.
 bool loadCore(const std::vector<std::string>& dirs, const std::string& devPath, int interfaceVersion, std::string& used, std::string& why);
 void* coreModule();   // the loaded library (windows: HMODULE), for the delay-load hook
+// A second instance of the loaded core, used only as the view weapon's clip player (rc_clips_*: one player per instance). Null when it cannot be opened. First use loads it.
+struct ClipCore {
+  decltype(&rc_reset) reset; decltype(&rc_alloc) alloc; decltype(&rc_clips_load) load; decltype(&rc_clips_reset) restart;
+  decltype(&rc_clips_fired) fired; decltype(&rc_clips_emptied) emptied; decltype(&rc_clips_update) update; decltype(&rc_clips_out) out;
+};
+const ClipCore* clipCore();
 bool coreHasMatchHud();
 int matchOp(QcMatchOp op, double a = 0, double b = 0, double c = 0, std::string_view text = {});
 int matchHud(QcHudFrame& out);

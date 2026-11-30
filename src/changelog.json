@@ -1,6 +1,19 @@
 {
   "releases": [
     {
+      "version": "0.6.10",
+      "date": "2026-11-30",
+      "added": [
+        "Native matches: Custom and contributed weapon models now play their animations, including firing and empty-weapon animations where the model has them.",
+        "Native spectator POV: The held weapon now shows the watched player's powerup glow."
+      ],
+      "changed": [],
+      "fixed": [
+        "Native matches: Improved the materials and texture colours of 3D models, including glowing weapon parts.",
+        "Linux: Fixed a case where a window could stay minimized when switching between the game page and a native match."
+      ]
+    },
+    {
       "version": "0.6.9",
       "date": "2026-11-29",
       "added": [],

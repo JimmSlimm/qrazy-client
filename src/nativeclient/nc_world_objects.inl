@@ -2,8 +2,8 @@
 // (kind 1 entries), together with the pipeline state it derives from each node's material class. This file owns what the core does not: vertex/index buffers, textures, descriptor sets.
 // Models come from the core's GLB reader (rc_model_parse_glb); programs are the core's LIT variants in the Vulkan dialect.
 
-struct GeoPart { uint32_t first = 0, count = 0; Image tex; bool hasTex = false, flat = false, clamp = false; /* flat: sampled with repeat wrapping, level 0 only (Material.wrapS 10497) */ double color[3] = {1, 1, 1}; double rough = 1, metal = 0, opacity = 1; };
-struct ObjModel { bool transparent = false, hasEmission = false; float* opacityPtr = nullptr; std::vector<float*> opacityPtrs; float* diffusePtr = nullptr; int prog = -1; Buf vb, ib; std::vector<GeoPart> parts; std::vector<VkDescriptorSet> sets; std::vector<size_t> matOffs; double size = 1; };   // matOffs: each part's material block (768 bytes: 512 material + 256 stage)
+struct GeoPart { uint32_t first = 0, count = 0; Image tex; bool hasTex = false, flat = false, clamp = false; /* flat: sampled with repeat wrapping, level 0 only (Material.wrapS 10497) */ double color[3] = {1, 1, 1}; double rough = 1, metal = 0, opacity = 1; int prog = -1; uint32_t vb = 0; /* a record material of another shading than the model's first: its own program and vertex layout (vb: 0 the model's, k > 0 altVb[k - 1]); prog -1 = the model's */ };
+struct ObjModel { bool transparent = false, hasEmission = false; float* opacityPtr = nullptr; std::vector<float*> opacityPtrs; float* diffusePtr = nullptr; int prog = -1; Buf vb, ib; std::vector<Buf> altVb; std::vector<GeoPart> parts; std::vector<VkDescriptorSet> sets; std::vector<size_t> matOffs; double size = 1; };   // matOffs: each part's material block (768 bytes: 512 material + 256 stage)
 enum { NODE_MESH = 16, NODE_SPRITE = 32, NODE_CLAIMED = 256, NODE_LINES = 4096 };   // NODE_LINES: the mesh is line segments (scene_store.hpp F_LINES -> the state's topology)
 constexpr int PICKUP_GLOW_MATERIAL = 9;
 enum { A_POS = 0, A_QUAT = 1, A_SCALE = 2, A_SPHERE = 5, A_PARENT = 16, A_RENDER_ORDER = 17, A_MATERIAL = 18, A_OBJECT_ID = 19, A_FLAGS = 20, A_LAYERS = 21, A_CLAIM_MASK = 23, A_MAT_FLAGS = 32, A_MAT_ID = 33 };
@@ -23,6 +23,10 @@ struct World::Impl::Obj {
   std::map<int, std::vector<std::pair<VkDescriptorSet, size_t>>> freeSlots;   // program -> (descriptor set, material block) of released models, used again by the next model of that program
   struct Shadow { int node = -1; float* u[6] = {}; } shadows[World::SHADOWS];   // the players' ground shadows; u points into the slot's material block
   struct PathLine { int node = -1, model = -1; float *res = nullptr, *width = nullptr, *px = nullptr, *edge = nullptr, *diffuse = nullptr, *opacity = nullptr; } path[2];   // the ghost path: passed, ahead
+  // a file view weapon's animation clips (weapon-clips.js): the double stream rc_clips_load takes and, per binding, the (scene node, path) the host numbered
+  struct Clips { std::vector<double> stream; std::vector<std::pair<int, int>> bindings; bool hasFire = false; };
+  std::map<int, Clips> clips;   // gun handle -> its clips
+  int clipHandle = -1; const Clips* clipLoaded = nullptr;   // the held weapon, and its clips while the player core holds them
   std::vector<int> pathBefore; int pathCount = 0;
   std::vector<int> trig; bool trigShown = false;   // the !showtriggers overlay: its node handles; shown or hidden
   int raceModels[5] = {-1, -1, -1, -1, -1};
@@ -107,23 +111,25 @@ static int objLitProgram(World::Impl& w, uint32_t facts) { return objProgram(w, 
 // fit = true: centred on the bounds and scaled so the largest side is `size` (pickups); false: the record's own coordinates, as the core placed them (the runway, the view weapon rig).
 // xf (may be null): turn about y, scale, then translation x y z (the fit of a contributed weapon file: rc_fit_weapon), applied to the baked vertices and normals
 // part (with rotorName): 0 the whole record, 1 everything but the named rotor node and what hangs below it, 2 only that rotor, its vertices relative to the rotor node's origin (pivotOut); a rotor is a child node the host spins.
-static int objModelFromRecord(World::Impl& w, const std::string& id, const std::string& glbRel, double size, bool fit, bool gun = false, const double* xf = nullptr, int part = 0, const char* rotorName = nullptr, double* pivotOut = nullptr, const char* meshName = nullptr, const double* tint = nullptr, int meshIndex = -1, const uint8_t* recIn = nullptr, std::string_view iconMaterial = {}, int attachmentFlags = -1, bool replaceTint = false, bool forceBasic = false) {
+static int objModelFromRecord(World::Impl& w, const std::string& id, const std::string& glbRel, double size, bool fit, bool gun = false, const double* xf = nullptr, int part = 0, const char* rotorName = nullptr, double* pivotOut = nullptr, const char* meshName = nullptr, const double* tint = nullptr, int meshIndex = -1, const uint8_t* recIn = nullptr, std::string_view iconMaterial = {}, int attachmentFlags = -1, bool replaceTint = false, bool forceBasic = false, int nodeOnly = -1) {
   World::Impl::Obj& o = *w.obj;
   const uint8_t* rec = recIn ? recIn : rc_model_ptr(); const uint32_t nNodes = rd32(rec + 12), nMeshes = rd32(rec + 16), nMaterials = rd32(rec + 20), nImages = rd32(rec + 24), blobBytes = rd32(rec + 28), total = rd32(rec + 32);
   const uint8_t* blob = rec + total - blobBytes; const uint8_t* mshs = rec + 40 + 280 * nNodes; const uint8_t* mats = mshs + 48 * nMeshes; const uint32_t matStride = rd32(rec + 4) >= 2 ? 104 : 88;   /* Header.version 2 adds metalness and roughness to the 88-byte material (rc_layout(27)) */
   if (rd32(rec + 4) >= 2 && rc_layout(27) != 104) logf("note: the core's Material is %d bytes, this client reads 104", rc_layout(27));
   const uint8_t* imgs = mats + matStride * nMaterials;
-  std::vector<float> pos, nrm, uv, col; std::vector<uint32_t> idx; ObjModel m; m.size = size; bool anyColors = false, basic = false, transparent = false, line = false;   // col: vertex colours (a mesh whose normal slot holds colours, hasNormal == 2)
+  std::vector<float> pos, nrm, uv, col; std::vector<uint32_t> idx; ObjModel m; m.size = size; bool anyColors = false, transparent = false, line = false;   // col: vertex colours (a mesh whose normal slot holds colours, hasNormal == 2)
   m.hasEmission = (rd32(rec + 8) & 1u) != 0;
-  struct Raw { uint32_t first, count; double color[3]; double rough = 1, metal = 0, opacity = 1; std::vector<uint8_t> rgba; int iw, ih; bool raw = false, flat = false, icon = false; }; bool standard = false, anyMap = false, haveIcon = false; std::vector<Raw> raws;
+  struct Raw { uint32_t first, count; double color[3]; double rough = 1, metal = 0, opacity = 1; std::vector<uint8_t> rgba; int iw, ih; bool raw = false, flat = false, icon = false, basic = false, standard = false; }; bool anyMap = false, haveIcon = false; std::vector<Raw> raws;
   int rotorNode = -1; double pivot[3] = {0, 0, 0};
   if (rotorName) for (uint32_t n = 0; n < nNodes; ++n) { const uint8_t* nd = rec + 40 + 280 * n; const uint32_t no = rd32(nd), nl = rd32(nd + 4); if (nl == strlen(rotorName) && !memcmp(blob + no, rotorName, nl)) { rotorNode = (int)n; break; } }
   if (rotorNode >= 0) { double Wn[16]; memcpy(Wn, rec + 40 + 280 * rotorNode + 152, 128); for (int c = 0; c < 3; ++c) pivot[c] = Wn[12 + c]; if (pivotOut) for (int c = 0; c < 3; ++c) pivotOut[c] = pivot[c]; }
   auto underRotor = [&](uint32_t node) { for (int guard = 0; guard < 32; ++guard) { if ((int)node == rotorNode) return true; const int32_t parent = (int32_t)rd32(rec + 40 + 280 * node + 8); if (parent < 0) return false; node = (uint32_t)parent; } return false; };
   for (uint32_t k = 0; k < nMeshes; ++k) {
     const uint8_t* mk = mshs + 48 * k; if (meshIndex >= 0 && (uint32_t)meshIndex != k) continue; if (meshName) { const uint32_t nl = rd32(mk + 4); if (nl != strlen(meshName) || memcmp(blob + rd32(mk), meshName, nl)) continue; }
+    if (nodeOnly >= 0 && (int)rd32(mk + 8) != nodeOnly) continue;
     if (part && rotorNode >= 0) { const bool r = underRotor(rd32(mk + 8)); if ((part == 1 && r) || (part == 2 && !r)) continue; } const uint32_t vc = rd32(mk + 16), ic = rd32(mk + 20), po = rd32(mk + 24), no = rd32(mk + 28), uo = rd32(mk + 32), io = rd32(mk + 36), hn = rd32(mk + 40), hu = rd32(mk + 44);
     double W[16]; memcpy(W, rec + 40 + 280 * rd32(mk + 8) + 152, 128);   // the node's world matrix, column-major
+    if (nodeOnly >= 0) for (int c = 0; c < 16; ++c) W[c] = c % 5 == 0 ? 1.0 : 0.0;   // a posable node: its vertices stay in its own frame
     const uint32_t firstIdx = (uint32_t)idx.size(); const size_t base = pos.size() / 3; const float* P = (const float*)(blob + po); const float* N = (const float*)(blob + no); const float* U = (const float*)(blob + uo);
     for (uint32_t v = 0; v < vc; ++v) {
       for (int r = 0; r < 3; ++r) pos.push_back((float)(W[r] * P[v * 3] + W[4 + r] * P[v * 3 + 1] + W[8 + r] * P[v * 3 + 2] + W[12 + r]));
@@ -136,8 +142,10 @@ static int objModelFromRecord(World::Impl& w, const std::string& id, const std::
     Raw r; r.first = firstIdx; r.count = (uint32_t)idx.size() - firstIdx; memcpy(r.color, mat + 48, 24); r.iw = r.ih = 0;
     r.icon = !iconMaterial.empty() && iconMaterial == std::string_view((const char*)blob + rd32(mat), rd32(mat + 4));
     if (matStride >= 104) { memcpy(&r.metal, mat + 88, 8); memcpy(&r.rough, mat + 96, 8); }   // version 2: the lit PBR facts
-    memcpy(&r.opacity, mat + 72, 8); if (rd32(mat + 8) & 8) transparent = true; if (rd32(mat + 40) == 2) basic = true; if (rd32(mat + 40) == 4) line = true;   /* shading 4: line segments (vertex pairs) */ r.flat = rd32(mat + 16) == 10497;
-    if (rd32(mat + 40) == 3) standard = true; if (img >= 0) anyMap = true;   // Material.reserved = shading: 3 = lit PBR (the FACT_STANDARD material)
+    memcpy(&r.opacity, mat + 72, 8); if (rd32(mat + 8) & 8) transparent = true; const uint32_t shading = rd32(mat + 40); if (shading == 4) line = true;
+    // the page's material per record material: 2 unlit; a file's own material (0) is unlit except on a view weapon, where only an emitting one is (model-loader.js materialKind)
+    r.basic = forceBasic || shading == 2 || (shading == 0 && (!gun || (rd32(mat + 8) & 2)));   /* shading 4: line segments (vertex pairs) */ r.flat = rd32(mat + 16) == 10497;
+    r.standard = shading == 3; if (img >= 0) anyMap = true;   // Material.reserved = shading: 3 = lit PBR (the FACT_STANDARD material)
     if (img >= 0 && (uint32_t)img < nImages) { const uint8_t* im = imgs + 16 * img; const std::string mime((const char*)blob + rd32(im), rd32(im + 4)); int rw = 0, rh = 0;
       if (sscanf(mime.c_str(), "raw/rgba8;%dx%d", &rw, &rh) == 2) { if (rw > 0 && rh > 0 && (size_t)rw * rh * 4 <= rd32(im + 12)) { r.rgba.assign(blob + rd32(im + 8), blob + rd32(im + 8) + (size_t)rw * rh * 4); r.iw = rw; r.ih = rh; r.raw = true; } else logf("image %d of %s: bad raw size", img, glbRel.c_str()); }   // raw RGBA8 rows, the first row at v = 0 (sRGB colour, as the page reads them: core-models.js)
       else if (!decodeEncodedImage(blob + rd32(im + 8), rd32(im + 12), r.rgba, r.iw, r.ih)) logf("image %d of %s did not decode", img, glbRel.c_str()); }
@@ -162,32 +170,41 @@ static int objModelFromRecord(World::Impl& w, const std::string& id, const std::
   }
   // the facts the page would give this material (variant-facts.js): a colour map only when the record has one (a map program with nothing bound darkens everything), standard for PBR, opaque for the core's own models
   if (attachmentFlags >= 0) transparent = (attachmentFlags & QC_PS_TRANSPARENT) != 0;
-  if (forceBasic) { basic = true; line = false; }
-  uint32_t facts = 0; if (attachmentFlags >= 0 && anyColors) facts |= o.C["FACT_COLORS"]; if (anyMap || fit) facts |= o.C["FACT_MAP"]; if (standard) facts |= o.C["FACT_STANDARD"]; if (!fit && (attachmentFlags < 0 || !transparent)) facts |= o.C["FACT_OPAQUE"];
-  if (basic) { facts = (anyColors ? o.C["FACT_COLORS"] : 0u) | (anyMap ? o.C["FACT_MAP"] : 0u) | (transparent ? 0u : o.C["FACT_OPAQUE"]); }   // an unlit material (SHADE_BASIC): the basic program
+  if (forceBasic) line = false;
   m.transparent = transparent;
-  if (gun && !line) facts |= o.C["FACT_GLOW"];   // the powerup glow bands on every view weapon material (weapon-powerup-glow.js)
-  // rc_viewgun_lights packs one directional light and no hemisphere lights.
-  m.prog = line ? objProgram(w, "FAMILY_LINE", anyColors ? o.C["FACT_COLORS"] : 0u, 0, 0, gun ? 0 : w.fogMode) : basic ? objProgram(w, "FAMILY_BASIC", facts, 0, 0, gun ? 0 : w.fogMode) : gun ? objProgram(w, "FAMILY_LIT", facts, 1, 0, 0) : objLitProgram(w, facts);
-  // (the view weapon uses its own light counts and no fog)
-  const Prog& P = w.progs[m.prog];
-  if (gun) {
-    for (const UniformSlot& u : P.slots) {
+  // The facts the page would give each material (variant-facts.js): a colour map only when the record has one (a map program with nothing bound darkens everything), standard for PBR, opaque for the core's own models.
+  // One program per material shading (a gun's glow parts are unlit, the rest of it lit). A view weapon uses its own light counts and no fog: rc_viewgun_lights packs one directional light and no hemisphere lights.
+  const auto programFor = [&](const Raw& r) {
+    if (line) return objProgram(w, "FAMILY_LINE", anyColors ? o.C["FACT_COLORS"] : 0u, 0, 0, gun ? 0 : w.fogMode);
+    uint32_t facts = 0; if (attachmentFlags >= 0 && anyColors) facts |= o.C["FACT_COLORS"]; if (anyMap || fit) facts |= o.C["FACT_MAP"]; if (r.standard) facts |= o.C["FACT_STANDARD"]; if (!fit && (attachmentFlags < 0 || !transparent)) facts |= o.C["FACT_OPAQUE"];
+    if (r.basic) facts = (anyColors ? o.C["FACT_COLORS"] : 0u) | (anyMap ? o.C["FACT_MAP"] : 0u) | (transparent ? 0u : o.C["FACT_OPAQUE"]);   // an unlit material: the basic program
+    if (gun) facts |= o.C["FACT_GLOW"];   // the powerup glow bands on every view weapon material (weapon-powerup-glow.js)
+    return r.basic ? objProgram(w, "FAMILY_BASIC", facts, 0, 0, gun ? 0 : w.fogMode) : gun ? objProgram(w, "FAMILY_LIT", facts, 1, 0, 0) : objLitProgram(w, facts);
+  };
+  std::vector<int> progOf, variants;   // per part; the distinct ones, the first is the model's
+  for (const Raw& r : raws) { const int p = programFor(r); progOf.push_back(p); if (std::find(variants.begin(), variants.end(), p) == variants.end()) variants.push_back(p); }
+  m.prog = variants[0];
+  for (const int program : variants) {
+    const Prog& P = w.progs[program];
+    if (gun) for (const UniformSlot& u : P.slots) {
       if (u.block != BLK_PASS) continue;
       if (u.source == US_GLOW_POWERUPS && u.offset <= PASS_SLOT - 3 * sizeof(float)) o.gunGlowOffset = u.offset;
       if (u.source == US_GLOW_TIME && u.offset <= PASS_SLOT - sizeof(float)) o.gunGlowTimeOffset = u.offset;
     }
+    const size_t floats = P.stride / 4; std::vector<float> vb(nv * floats);
+    for (size_t v = 0; v < nv; ++v) { size_t at = v * floats; for (auto& a : P.inputs) { for (int c = 0; c < a.second; ++c) { float x = 0;
+      if (a.first == "position") x = pos[v * 3 + c]; else if (a.first == "normal") x = nrm[v * 3 + c]; else if (a.first == "uv") x = uv[v * 2 + c]; else if (a.first == "color") x = c < 3 ? col[v * 3 + c] : 1.f;
+      vb[at + c] = x; } at += (size_t)a.second; } }
+    Buf b = makeBuf(w.c, vb.size() * 4, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT); memcpy(b.ptr, vb.data(), vb.size() * 4);
+    if (program == m.prog) m.vb = b; else m.altVb.push_back(b);
   }
-  const size_t floats = P.stride / 4; std::vector<float> vb(nv * floats);
-  for (size_t v = 0; v < nv; ++v) { size_t at = v * floats; for (auto& a : P.inputs) { for (int c = 0; c < a.second; ++c) { float x = 0;
-    if (a.first == "position") x = pos[v * 3 + c]; else if (a.first == "normal") x = nrm[v * 3 + c]; else if (a.first == "uv") x = uv[v * 2 + c]; else if (a.first == "color") x = c < 3 ? col[v * 3 + c] : 1.f;
-    vb[at + c] = x; } at += (size_t)a.second; } }
-  m.vb = makeBuf(w.c, vb.size() * 4, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT); memcpy(m.vb.ptr, vb.data(), vb.size() * 4);
   m.ib = makeBuf(w.c, idx.size() * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT); memcpy(m.ib.ptr, idx.data(), idx.size() * 4);
-  for (auto& r : raws) { GeoPart g; g.first = r.first; g.count = r.count; memcpy(g.color, r.color, 24); g.rough = r.rough; g.metal = r.metal; g.opacity = r.opacity; if (tint) for (int c = 0; c < 3; ++c) g.color[c] = replaceTint ? tint[c] : g.color[c] * tint[c]; if (!r.rgba.empty()) { g.tex = makeTexture(w.c, r.rgba.data(), r.iw, r.ih, false, r.raw || r.icon); g.hasTex = true; g.flat = r.flat; g.clamp = r.icon; } m.parts.push_back(std::move(g)); }
+  for (auto& r : raws) { GeoPart g; g.first = r.first; g.count = r.count; memcpy(g.color, r.color, 24); g.rough = r.rough; g.metal = r.metal; g.opacity = r.opacity; if (tint) for (int c = 0; c < 3; ++c) g.color[c] = replaceTint ? tint[c] : g.color[c] * tint[c]; if (!r.rgba.empty()) { g.tex = makeTexture(w.c, r.rgba.data(), r.iw, r.ih, false, true);   /* a record's images are sRGB colour, raw or decoded (model-loader.js colorSpace 'srgb') */ g.hasTex = true; g.flat = r.flat; g.clamp = r.icon; }
+    const int p = progOf[m.parts.size()]; if (p != m.prog) { g.prog = p; g.vb = (uint32_t)(std::find(variants.begin(), variants.end(), p) - variants.begin()); } m.parts.push_back(std::move(g)); }
   // one descriptor set + material block per part (the values never change): the colour is the flattened colour of the glTF material, the map its texture or white
   for (const GeoPart& part : m.parts) {
-    const size_t stageBytes = 256; size_t matOff; VkDescriptorSet set; auto& spare = o.freeSlots[m.prog];
+    const int program = part.prog < 0 ? m.prog : part.prog; const Prog& P = w.progs[program];
+    const size_t stageBytes = 256; size_t matOff; VkDescriptorSet set; auto& spare = o.freeSlots[program];
     if (!spare.empty()) { set = spare.back().first; matOff = spare.back().second; spare.pop_back(); }   // a released model's set and block
     else { matOff = w.matBump; w.matBump += 512 + stageBytes; if (w.matBump > w.matBuf.size) fatal("material buffer full for object materials");
       VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; ai.descriptorPool = w.pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &P.set2; NC_CK(vkAllocateDescriptorSets(w.c.dev, &ai, &set)); }
@@ -212,9 +229,10 @@ static int objModelFromRecord(World::Impl& w, const std::string& id, const std::
 // A model that is no longer drawn (its nodes are gone and the device is idle): buffers and images are freed, its descriptor sets and material blocks go to the spare list. The slot in `models` stays (indices are handles).
 static void objReleaseModel(World::Impl& w, int model) {
   World::Impl::Obj& o = *w.obj; if (model < 0 || model >= (int)o.models.size()) return; ObjModel& m = o.models[(size_t)model]; const VkDevice dev = w.c.dev;
+  for (Buf& b : m.altVb) { vkDestroyBuffer(dev, b.buf, nullptr); vkFreeMemory(dev, b.mem, nullptr); }
   for (Buf* b : {&m.vb, &m.ib}) if (b->buf) { vkDestroyBuffer(dev, b->buf, nullptr); vkFreeMemory(dev, b->mem, nullptr); }
   for (GeoPart& g : m.parts) if (g.hasTex) { vkDestroyImageView(dev, g.tex.view, nullptr); vkDestroyImage(dev, g.tex.img, nullptr); vkFreeMemory(dev, g.tex.mem, nullptr); }
-  for (size_t i = 0; i < m.sets.size() && i < m.matOffs.size(); ++i) o.freeSlots[m.prog].push_back({m.sets[i], m.matOffs[i]});
+  for (size_t i = 0; i < m.sets.size() && i < m.matOffs.size(); ++i) o.freeSlots[i < m.parts.size() && m.parts[i].prog >= 0 ? m.parts[i].prog : m.prog].push_back({m.sets[i], m.matOffs[i]});
   for (auto it = o.modelByFile.begin(); it != o.modelByFile.end();) { if (it->second == model) it = o.modelByFile.erase(it); else ++it; }
   m = ObjModel();
 }
@@ -227,15 +245,82 @@ static int objAddPickupFile(World::Impl& w, const std::string& id, const std::st
 }
 
 // A contributed weapon file fitted to the built-in shape of `kind` (3 plasma, 4 rocket) as the page does (weapon-fit.js): turned by rc_fit_turn(), its box measured, rc_fit_weapon(kind) -> scale, position, turn.
+static int objAddGunNodes(World::Impl& w, const std::string& id, const double xf[5]);
 static int objAddFittedWeapon(World::Impl& w, const std::string& glbRel, int kind) {
-  World::Impl::Obj& o = *w.obj; std::vector<uint8_t> bytes; if (!w.fs->read(glbRel, bytes)) return -1;
+  std::vector<uint8_t> bytes; if (!w.fs->read(glbRel, bytes)) return -1;
   rc_frame_begin(); const uint8_t* cp = putCore(bytes);   // from the map's arena mark: model loads must not pile up
   if (rc_model_parse_glb(cp, (int)bytes.size()) < 0) { logf("rc_model_parse_glb(%s): %s", glbRel.c_str(), rc_model_error()); return -1; }
   const double turn = rc_fit_turn(); const double* bb = rc_model_bounds(turn); if (!bb) return -1; double* fb = rc_fit_bounds(); for (int k = 0; k < 6; ++k) fb[k] = bb[k];
   const double* f = rc_fit_weapon(kind); if (!f) return -1; const double xf[5] = {turn, f[0], f[1], f[2], f[3]};   if (getenv("QRAZY_NC_DEBUGMODEL")) logf("  fit %s kind %d: turn %.3f bounds x %.1f..%.1f y %.1f..%.1f z %.1f..%.1f -> scale %.3f pos %.1f %.1f %.1f rot %.3f", glbRel.c_str(), kind, turn, bb[0], bb[3], bb[1], bb[4], bb[2], bb[5], f[0], f[1], f[2], f[3], f[4]);   // f = scale, position xyz (then rotation y, which the page's wrapper does not apply for a file)
   // rc_fit_weapon builds the built-in shape to measure it (the plasma gun's, for one) and leaves THAT in the current model record: read the file again before building from it
   rc_frame_begin(); const uint8_t* cp2 = putCore(bytes); if (rc_model_parse_glb(cp2, (int)bytes.size()) < 0) return -1;
-  return objModelFromRecord(w, "gun-file-" + glbRel, glbRel, 1.0, false, true, xf);
+  return objAddGunNodes(w, "gun-file-" + glbRel, xf);
+}
+
+// The file view weapon of the current model record (rc_model_parse_glb) with the fit xf (turn about y, scale, position): its scene handle, shown by placeViewGun. A file with one of the five animation clips keeps
+// its nodes (rig node -> fit node -> the file's node tree, so clips can pose them); any other is one baked model.
+static int objAddGunNodes(World::Impl& w, const std::string& id, const double xf[5]) {
+  World::Impl::Obj& o = *w.obj;
+  const uint8_t* live = rc_model_ptr(); const std::vector<uint8_t> rec(live, live + rd32(live + 32));   // building programs uses the core's memory
+  const uint32_t nNodes = rd32(rec.data() + 12), blobBytes = rd32(rec.data() + 28), total = rd32(rec.data() + 32), animAt = rd32(rec.data() + 36);
+  const uint8_t* blob = rec.data() + total - blobBytes;
+  static const char* NAMES[5] = {"idle", "fire", "fire_empty", "spinup", "spindown"};
+  bool have[5] = {}; std::vector<std::pair<int, const uint8_t*>> named;   // the first clip of each name, in file order
+  const uint8_t* anims = animAt ? blob + animAt : nullptr; const uint32_t nAnims = anims ? rd32(anims) : 0, nTracks = anims ? rd32(anims + 4) : 0;
+  for (uint32_t a = 0; a < nAnims; ++a) { const uint8_t* p = anims + 8 + 24 * a; std::string name((const char*)blob + rd32(p), rd32(p + 4)); for (char& c : name) if (c >= 'A' && c <= 'Z') c += 32;
+    for (int k = 0; k < 5; ++k) if (name == NAMES[k] && !have[k]) { have[k] = true; named.push_back({k, p}); } }
+  if (named.empty() || !nc::clipCore()) {
+    const int model = objModelFromRecord(w, id, id, 1.0, false, true, xf, 0, nullptr, nullptr, nullptr, nullptr, -1, rec.data()); if (model < 0) return -1;
+    const int h = objAddNode(w, model, 90.0, 1, 2u); if (h >= 0) o.gunHandles.push_back(h); return h;
+  }
+  double* pos = (double*)rc_scene_array(A_POS); double* quat = (double*)rc_scene_array(A_QUAT); double* scale = (double*)rc_scene_array(A_SCALE);
+  int32_t* parent = (int32_t*)rc_scene_array(A_PARENT); uint32_t* flags = (uint32_t*)rc_scene_array(A_FLAGS);
+  const auto addNode = [&](int model, int under) {   // returns the handle
+    const int h = objAddNode(w, model, 1.0e7, 1, 2u); if (h < 0) return h; const int n = o.insts[(size_t)h].node;
+    for (int c = 0; c < 3; ++c) pos[n * 3 + c] = 0; flags[n] |= 2u; if (model < 0) flags[n] &= ~(uint32_t)NODE_MESH; if (under >= 0) parent[n] = under; return h;
+  };
+  const int root = addNode(-1, -1); if (root < 0) return -1;
+  const int fit = addNode(-1, o.insts[(size_t)root].node); if (fit < 0) return -1; const int fitNode = o.insts[(size_t)fit].node;
+  for (int c = 0; c < 3; ++c) { pos[fitNode * 3 + c] = xf[2 + c]; scale[fitNode * 3 + c] = xf[1]; }
+  quat[fitNode * 4 + 1] = sin(xf[0] / 2); quat[fitNode * 4 + 3] = cos(xf[0] / 2);
+  std::vector<int> nodeOf(nNodes, -1); bool any = false;
+  for (uint32_t k = 0; k < nNodes; ++k) {   // parents come first in the record
+    const uint8_t* nd = rec.data() + 40 + 280 * k; const int32_t up = (int32_t)rd32(nd + 8);
+    const int model = objModelFromRecord(w, id + "#" + std::to_string(k), id, 1.0, false, true, nullptr, 0, nullptr, nullptr, nullptr, nullptr, -1, rec.data(), {}, -1, false, false, (int)k);
+    any = any || model >= 0;
+    const int h = addNode(model, up >= 0 && up < (int32_t)k ? nodeOf[(size_t)up] : fitNode); if (h < 0) return -1; const int n = nodeOf[k] = o.insts[(size_t)h].node;
+    // the node's local matrix as position / scale / rotation (decomposeMatrix)
+    double M[16]; memcpy(M, nd + 24, 128); double s[3]; for (int c = 0; c < 3; ++c) s[c] = sqrt(M[c * 4] * M[c * 4] + M[c * 4 + 1] * M[c * 4 + 1] + M[c * 4 + 2] * M[c * 4 + 2]);
+    if (M[0] * (M[5] * M[10] - M[9] * M[6]) - M[4] * (M[1] * M[10] - M[9] * M[2]) + M[8] * (M[1] * M[6] - M[5] * M[2]) < 0) s[0] = -s[0];
+    double R[9]; for (int c = 0; c < 3; ++c) for (int r = 0; r < 3; ++r) R[r * 3 + c] = s[c] != 0 ? M[c * 4 + r] / s[c] : (r == c ? 1.0 : 0.0);
+    double q[4]; const double tr = R[0] + R[4] + R[8];
+    if (tr > 0) { const double f = 0.5 / sqrt(tr + 1); q[3] = 0.25 / f; q[0] = (R[7] - R[5]) * f; q[1] = (R[2] - R[6]) * f; q[2] = (R[3] - R[1]) * f; }
+    else if (R[0] > R[4] && R[0] > R[8]) { const double f = 2 * sqrt(1 + R[0] - R[4] - R[8]); q[3] = (R[7] - R[5]) / f; q[0] = 0.25 * f; q[1] = (R[1] + R[3]) / f; q[2] = (R[2] + R[6]) / f; }
+    else if (R[4] > R[8]) { const double f = 2 * sqrt(1 + R[4] - R[0] - R[8]); q[3] = (R[2] - R[6]) / f; q[0] = (R[1] + R[3]) / f; q[1] = 0.25 * f; q[2] = (R[5] + R[7]) / f; }
+    else { const double f = 2 * sqrt(1 + R[8] - R[0] - R[4]); q[3] = (R[3] - R[1]) / f; q[0] = (R[2] + R[6]) / f; q[1] = (R[5] + R[7]) / f; q[2] = 0.25 * f; }
+    for (int c = 0; c < 3; ++c) { pos[n * 3 + c] = M[12 + c]; scale[n * 3 + c] = s[c]; } for (int c = 0; c < 4; ++c) quat[n * 4 + c] = q[c];
+  }
+  if (!any) return -1;
+  // the stream (render-core/clips.hpp load, built as weapon-clips.js createWeaponClips does)
+  World::Impl::Obj::Clips clips; std::vector<double> binds, body; std::map<std::pair<int, int>, int> bindOf;
+  for (const auto& [kind, p] : named) {
+    const uint32_t first = rd32(p + 8), count = rd32(p + 12); double duration; memcpy(&duration, p + 16, 8);
+    body.push_back(kind); body.push_back(duration); const size_t countAt = body.size(); body.push_back(0);
+    for (uint32_t t = first; t < first + count && t < nTracks; ++t) {
+      const uint8_t* q = anims + 8 + 24 * nAnims + 32 * t; const int32_t target = (int32_t)rd32(q); const int path = (int)rd32(q + 4);
+      if (target < 0 || (uint32_t)target >= nNodes || path < 0 || path > 2) continue;
+      const int node = nodeOf[(size_t)target]; const auto [it, fresh] = bindOf.try_emplace({node, path}, (int)clips.bindings.size());
+      if (fresh) { clips.bindings.push_back({node, path}); const double* v = path == 0 ? pos + node * 3 : path == 1 ? quat + node * 4 : scale + node * 3; binds.push_back(path); for (int c = 0; c < 4; ++c) binds.push_back(c < 3 || path == 1 ? v[c] : 1.0); }
+      const uint32_t keys = rd32(q + 12), interp = rd32(q + 8), values = rd32(q + 24);
+      body.push_back(it->second); body.push_back(interp <= 2 ? interp : 0); body.push_back(keys); body.push_back(values);
+      const auto floats = [&](uint32_t at, uint32_t n) { for (uint32_t i = 0; i < n; ++i) { float f; memcpy(&f, blob + at + 4 * i, 4); body.push_back(f); } };
+      floats(rd32(q + 16), keys); floats(rd32(q + 20), values); body[countAt] += 1;
+    }
+    if (kind == 1) clips.hasFire = true;
+  }
+  clips.stream.push_back((double)clips.bindings.size()); clips.stream.insert(clips.stream.end(), binds.begin(), binds.end()); clips.stream.push_back((double)named.size()); clips.stream.insert(clips.stream.end(), body.begin(), body.end());
+  logf("view weapon %s: %zu animation clips, %zu posed node paths", id.c_str(), named.size(), clips.bindings.size());
+  o.clips[root] = std::move(clips); o.gunHandles.push_back(root); return root;
 }
 
 // one of the core's own models (rc_model_build kind: the runway, weapons ...) in the record's own coordinates

@@ -219,6 +219,8 @@ int qc_sim_noclip_on(void);
 
 // Mode and run state (version 7).
 void qc_sim_set_mode(int strafe, int hook);   // the weapon mode / hook mode of the NEXT qc_sim_load_map / qc_sim_load_runway (strafe 1 = !s weapon set, 0 = !w; hook 1 = hook-strafe: strafe + hook). Cleared by that load: call it before every load, also a reload for a mode change. Physics (vql) stays the load's own argument.
+// Weapon physics of the NEXT qc_sim_load_map / qc_sim_load_runway: 4 = legacy rounded weapons, 5 = no weapon rounding. Without this call a load uses the core's live version, so live play needs no call. Cleared by that load, like qc_sim_set_mode. The run log's version byte follows it. 0 = unknown version, nothing chosen.
+int qc_sim_set_weapon_physics(int version);
 // The commands that act on the game, with their reset rules (!nc, !give, !savepos / !loadpos, last checkpoint, !setspawn, !goto, !cgaz, practice taint, new life, map change). The page decides op and arguments
 // (native-core/practice.hpp PR_*); the host passes them through unchanged: in16 = 16 doubles, text = up to 383 bytes (fields split by 0x1f). Returns PRR_* bits (1 the sim changed: cues and events were added; 2 the saved position / spawn changed).
 // Then hand back to the page: the 31 doubles of qc_sim_command_state(), the reply lines (qc_sim_command_reply: 'T' chat / 'S' status ... separated by '\n', not zero terminated) and qc_sim_command_source() (zero terminated).
@@ -238,7 +240,7 @@ void qc_sim_drop_run(void);   // version 8. A practice aid went on mid-run (!sho
 void qc_sim_set_autohop(int on);   // the tick's autohop (cg_autohop), default 1. Recorded per tick in the log (flags bit 0x80 = off), so a run played with autohop off replays as played.
 void qc_run_set_appearance(int style, int color);   // the player's look in the ghost samples (rocket style code, colour 0xRRGGBB). Unset: style 2, colour 0x80e8d1.
 int qc_run_ticks(void);   // rows recorded in this capture (it stops at 300000 = 40 minutes: the capture is then cut)
-const uint8_t* qc_run_log(int* len);   // the capture so far as a v4 packed log (the version byte first; len = its bytes, 1 for an empty capture)
+const uint8_t* qc_run_log(int* len);   // the capture so far as a packed log (the version byte first: 4, or 5 = v5 weapon physics, same tick layout; len = its bytes, 1 for an empty capture)
 // The record of a finished run, frozen when an UNTAINTED run finishes (never for a tainted finish, a practice weapon, or fewer than 2 rows). A newer finish replaces it; a reset or qc_run_result_release clears it.
 typedef struct QcRunResult {
   int32_t serial;                  // +1 per recorded finish (a retriggerable start can finish twice in one capture)
@@ -341,6 +343,8 @@ typedef struct QcShot { double fraction; double end[3]; double normal[3]; int32_
 // base / delta = the missile as it was launched (its start position, its velocity in units per second): where to play the launch sound / which way the model points. The bounce indices (into the samples) are the samples at which a grenade bounced.
 typedef struct QcFlight { int32_t sampleCount, endType, bounceCount, hasNormal; double endTime, endOrigin[3], endNormal[3], base[3], delta[3]; } QcFlight;   // 120 bytes: counts 0, endTime 16, endOrigin 24, endNormal 48, base 72, delta 96
 typedef struct QcGrapple { double pos[3], velocity[3], born, lastTime; } QcGrapple;   // another player's hook as fired: pos = its muzzle, velocity in units per second (a straight line), born = now, lastTime = now - 0.05
+// The weapon physics of the shot's SOURCE (a recording's version byte / inputVersion) for the next qc_dry_* shot query only; without it the query is 4. 0 = unknown version, nothing chosen. (Hub messages carry their own: qc_peer_fx_* reads them.)
+int qc_dry_weapon_physics(int version);
 int qc_dry_mover_count(void);   // the loaded map's mover count (0 = no map)
 int qc_dry_set_movers(const double* movers, int count);   // movers = count * QC_DRY_MOVER_VALUES doubles (the sim's mover order); the dry queries after it trace against them. count must equal qc_dry_mover_count, else nothing changes (returns 0); count 0 = the live sim's again (returns 1).
 // Another player's machinegun (2) / shotgun (3) / railgun (7) from eye (feet y + 50, or + 36 crouched). Fills out with up to capacity shots (QC_DRY_MAX_SHOTS always suffices) and returns the count: 20 for the shotgun, 1 for machinegun / railgun, 0 for any other weapon.
@@ -676,6 +680,17 @@ int qc_ses_shadows(const QcShadowIn* in, QcShadow* out, int capacity);   // visi
 // time `now` (seconds); an invisible one is left as it is. Stateless, allocation-free.
 typedef struct QcItemSpin { double baseY, phase, yaw, y; int32_t visible, reserved; } QcItemSpin;   // 40 bytes: visible 32
 int qc_ses_items(double now, double dt, QcItemSpin* items, int n);   // 0, or -1 (missing buffer, n < 0)
+
+// Race-point landmarks, in simulation world coordinates (Y up). Query with out=NULL, capacity=0
+// for the count, then provide that many rows. Returns count, or -1 for invalid/undersized buffers.
+// Rows retain map order; expected is 1 for the current next flag. taken applies to checkpoints.
+// Appearance: unlit transparent, alpha .85, depth test/write on; start 0x33ff33, checkpoint
+// 0x3399ff, finish 0xff3333, taken 0x888888. Pole: 8-sided cylinder radius 3, height 143,
+// centered at origin Y+56.5. Pennant: 4-sided cone radius 14, height 28, centered at Y+108.
+// Expected waypoint: octahedron radius 18 at origin Y+150, 0xffee00, alpha .85, unlit,
+// depth test/write off, drawn after the world and other overlays (browser render order 999).
+typedef struct QcRaceFlag { double origin[3]; int32_t kind, taken, expected, reserved; } QcRaceFlag; // kind: 0 start, 1 checkpoint, 2 finish; 40 bytes
+int qc_ses_race_flags(QcRaceFlag* out, int capacity);
 
 // World composition, part C: what one shot event leaves, once per event, for the own shots, other players' (qc_peer_fx_events) and
 // replays. in: kind QC_SESFX_*; weapon; mode 0 PQL / 1 VQL; flags HAS_NORMAL, RUNWAY (the built-in runway: its invisible walls take

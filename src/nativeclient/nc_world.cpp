@@ -2,6 +2,7 @@
 #include "nc_world.h"
 #include "nc_shader.h"
 #include "nc_json.h"
+#include "nc_coreload.h"
 #include <string_view>
 #include "render_core.h"
 #include "qrazy_core_api.h"
@@ -386,8 +387,9 @@ void World::warmPipelines() {
     } else {
       const auto* ids = static_cast<const int32_t*>(rc_scene_array(A_OBJECT_ID));
       const int handle = ids[entries[i].index] - 100;
-      if (handle >= 0 && handle < (int)w.obj->insts.size())
-        w.pipelineFor(w.obj->models[w.obj->insts[handle].model].prog, states[i]);
+      if (handle >= 0 && handle < (int)w.obj->insts.size() && w.obj->insts[handle].model >= 0) {
+        const ObjModel& om = w.obj->models[w.obj->insts[handle].model]; w.pipelineFor((uint32_t)om.prog, states[i]);
+        for (const GeoPart& part : om.parts) if (part.prog >= 0) w.pipelineFor((uint32_t)part.prog, states[i]); }
     }
   }
 }
@@ -618,14 +620,18 @@ static void recordObject(World::Impl& w, VkCommandBuffer cb, int passSlot, uint3
   const VkDeviceSize zero = 0;
         const int32_t* oid = (const int32_t*)rc_scene_array(A_OBJECT_ID); const int h = oid[e.index] - 100;
         if (!w.obj || h < 0 || h >= (int)w.obj->modelOfObjectId.size() || w.obj->modelOfObjectId[h] < 0) { ++objSkipped; return; }
-        const ObjModel& om = w.obj->models[w.obj->modelOfObjectId[h]]; const Prog& Pr = w.progs[om.prog]; 
-        const VkPipeline pipe = w.pipelineFor((uint32_t)om.prog, s);
-        vkCmdBindVertexBuffers(cb, 0, 1, &om.vb.buf, &zero); vkCmdBindIndexBuffer(cb, om.ib.buf, 0, VK_INDEX_TYPE_UINT32);
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, Pr.layout, 0, 1, &w.set0[passSlot], 0, nullptr);
+        const ObjModel& om = w.obj->models[w.obj->modelOfObjectId[h]];
+        vkCmdBindIndexBuffer(cb, om.ib.buf, 0, VK_INDEX_TYPE_UINT32);
         if (s.flags & rc::os::OS_POLYGON_OFFSET) vkCmdSetDepthBias(cb, (float)s.polygonUnits, 0.f, (float)s.polygonFactor);
-        const uint32_t dyn = drawSlot * DRAW_STRIDE; vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, Pr.layout, 1, 1, &w.set1, 1, &dyn);
-        for (size_t q = 0; q < om.parts.size(); ++q) { vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, Pr.layout, 2, 1, &om.sets[q], 0, nullptr); vkCmdDrawIndexed(cb, om.parts[q].count, 1, om.parts[q].first, 0, 0); }
+        const uint32_t dyn = drawSlot * DRAW_STRIDE; int bound = -1;
+        for (size_t q = 0; q < om.parts.size(); ++q) {
+          const GeoPart& part = om.parts[q]; const int program = part.prog < 0 ? om.prog : part.prog; const Prog& Pr = w.progs[program];
+          if (program != bound) { bound = program;
+            vkCmdBindVertexBuffers(cb, 0, 1, part.vb ? &om.altVb[part.vb - 1].buf : &om.vb.buf, &zero);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, w.pipelineFor((uint32_t)program, s));
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, Pr.layout, 0, 1, &w.set0[passSlot], 0, nullptr);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, Pr.layout, 1, 1, &w.set1, 1, &dyn); }
+          vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, Pr.layout, 2, 1, &om.sets[q], 0, nullptr); vkCmdDrawIndexed(cb, part.count, 1, part.first, 0, 0); }
   ++w.st.objectDraws;
 }
 
@@ -863,8 +869,7 @@ void World::setRaceFlag(int handle, const double pos[3], int kind, bool taken, b
 static bool objParseGlb(const std::vector<uint8_t>& glb) { if (glb.empty()) return false; rc_frame_begin(); const uint8_t* cp = putCore(glb); if (rc_model_parse_glb(cp, (int)glb.size()) < 0) { logf("custom model: %s", rc_model_error()); return false; } return true; }
 int World::addViewWeaponGlb(const std::vector<uint8_t>& glb, double scale) {
   Impl& w = *m; if (!w.obj) return -1; const double* f = rc_fit_standard(scale); if (!f) return -1; const double xf[5] = {f[4], f[0], f[1], f[2], f[3]}; if (!objParseGlb(glb)) return -1;
-  const std::string id = "custom-gun-" + std::to_string(w.obj->models.size()); const int model = objModelFromRecord(w, id, id, 1.0, false, true, xf); if (model < 0) return -1;
-  const int h = objAddNode(w, model, 90.0, 1, 2u); w.obj->gunHandles.push_back(h); return h;
+  return objAddGunNodes(w, "custom-gun-" + std::to_string(w.obj->models.size()), xf);
 }
 static int addPickupNode(World::Impl& w, int model, double radius, uint32_t color, bool hasModel) {
   auto& o = *w.obj;
@@ -907,9 +912,29 @@ int World::addObjectGlb(const std::vector<uint8_t>& glb, double size, uint32_t g
 }
 
 int World::addViewWeaponFile(const std::string& glbRel, int fitKind) {
-  Impl& w = *m; if (!w.obj) return -1; const int model = objAddFittedWeapon(w, glbRel, fitKind); if (model < 0) return -1;
-  const int h = objAddNode(w, model, 90.0, 1, 2u); w.obj->gunHandles.push_back(h); return h;
+  Impl& w = *m; if (!w.obj) return -1; return objAddFittedWeapon(w, glbRel, fitKind);
 }
+// the poses the player core handed back, onto the bound nodes
+static void applyClipPoses(const World::Impl::Obj::Clips& clips, const double* v, int n) {
+  double* arrays[3] = {(double*)rc_scene_array(A_POS), (double*)rc_scene_array(A_QUAT), (double*)rc_scene_array(A_SCALE)};
+  for (int i = 0; i < n; ++i, v += 5) { const int b = (int)v[0]; if (b < 0 || b >= (int)clips.bindings.size()) continue; const int node = clips.bindings[(size_t)b].first, path = clips.bindings[(size_t)b].second;
+    const int size = path == 1 ? 4 : 3; for (int c = 0; c < size; ++c) arrays[path][node * size + c] = v[1 + c]; }
+}
+// the held weapon changed: its clips go into the player core (an instance of its own, so nothing else's rc_reset touches them) and start from idle
+static void selectClips(World::Impl::Obj& o, int handle) {
+  if (handle == o.clipHandle) return;
+  o.clipHandle = handle; o.clipLoaded = nullptr; const auto f = o.clips.find(handle); const nc::ClipCore* core = nc::clipCore(); if (f == o.clips.end() || !core) return;
+  const std::vector<double>& s = f->second.stream; core->reset(); double* in = (double*)core->alloc((int)(s.size() * 8)); if (!in) return;
+  memcpy(in, s.data(), s.size() * 8); if (!(core->load(in, (int)s.size()) & 1)) { logf("view weapon clips refused by the core"); return; }
+  o.clipLoaded = &f->second; const int n = core->restart(); applyClipPoses(f->second, core->out(), n);
+}
+bool World::viewGunAnimatesFire(int handle) const { if (!m->obj) return false; const auto f = m->obj->clips.find(handle); return f != m->obj->clips.end() && f->second.hasFire; }
+void World::viewGunUpdate(int handle, double dt, bool attacking) {
+  if (!m->obj) return; Impl::Obj& o = *m->obj; selectClips(o, handle); if (!o.clipLoaded) return;
+  const nc::ClipCore* core = nc::clipCore(); const int n = core->update(dt, attacking ? 1 : 0); applyClipPoses(*o.clipLoaded, core->out(), n);
+}
+void World::viewGunFired(int handle) { if (m->obj && m->obj->clipHandle == handle && m->obj->clipLoaded) nc::clipCore()->fired(); }
+void World::viewGunEmptied(int handle) { if (m->obj && m->obj->clipHandle == handle && m->obj->clipLoaded) nc::clipCore()->emptied(); }
 int World::addViewWeapon(int kind) {
   Impl& w = *m; if (!w.obj) return -1;
   const char* rotorName = kind == 1 ? "machinegun-rotor" : kind == 5 ? "gauntlet-rotor" : nullptr;   // the barrel / rotor spins (rc_mg_spin / rc_gauntlet_spin)

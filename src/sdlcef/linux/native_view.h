@@ -125,8 +125,16 @@ class View {
     if (((SDL_GetWindowFlags(incoming) & SDL_WINDOW_FULLSCREEN) != 0) != fullscreen &&
         !SDL_SetWindowFullscreen(incoming, fullscreen))
       nc::logf("window: could not synchronize fullscreen: %s", SDL_GetError());
+    // SDL minimizes the other fullscreen window when one enters fullscreen, and
+    // SDL_ShowWindow replays that state on a window hidden while minimized.
+    // Wayland cannot unminimize a mapped window: clear it while hidden.
+    const SDL_WindowFlags stale = SDL_GetWindowFlags(incoming);
+    if (stale & SDL_WINDOW_MINIMIZED) {
+      if (!(stale & SDL_WINDOW_HIDDEN)) SDL_HideWindow(incoming);
+      SDL_RestoreWindow(incoming);
+      if (stale & SDL_WINDOW_MAXIMIZED) SDL_MaximizeWindow(incoming);
+    }
     SDL_ShowWindow(incoming);
-    if (SDL_GetWindowFlags(incoming) & SDL_WINDOW_MINIMIZED) SDL_RestoreWindow(incoming);
     // SDL_ShowWindow already requests Wayland activation. Avoid issuing a
     // second asynchronous request that could arrive after the next handoff.
     handoff_raise_at_ = SDL_GetTicks();

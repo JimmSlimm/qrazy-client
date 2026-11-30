@@ -521,6 +521,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   std::string watchedKeysSender;
   uint32_t watchedKeys = 0;
   unsigned watchedKeysGeneration = 0;
+  uint32_t watchedGlow = 0;
+  int watchedGlowFollow = 0;
   const bool coreProvidesHudKeys = nc::matchHudKeys(0) >= 0;
   double slickCheckAt = 0;
   bool slickBelow = false;
@@ -528,7 +530,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   std::map<std::string, RcPickupVisual> pickupVisuals;
   std::vector<nc::RaceFlag> raceFlags;
   std::vector<int> raceFlagHandles;
-  std::array<bool, 11> customFire{};
+  bool emptyClicked = false;   /* one fire_empty per trigger pull */
   double gunKick = 0;
   std::vector<uint8_t> simBsp; std::string simFixes, simName;   // what the sim was loaded from: a respawn loads it again (the core has no reset call)
   int audioMapArchive = -1;
@@ -730,6 +732,14 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         if (!watchedSound && !(bits & QC_NET_FOLLOW_STATE) && !traceFollowHud) return;
         nc::J message;
         if (!nc::parseJson(text, message)) return;
+        if ((bits & QC_NET_FOLLOW_STATE) && message.str("type") == "inv" &&
+            nc::isFollowedSender(followN, message.str("id"))) {
+          const double mask = message.num("g", -1);
+          if (mask >= 0 && mask <= 7 && std::floor(mask) == mask) {
+            watchedGlow = static_cast<uint32_t>(mask);
+            watchedGlowFollow = followN;
+          }
+        }
         if ((bits & QC_NET_FOLLOW_STATE) && followN > 0 && message.str("type") == "run" && nc::isFollowedSender(followN, message.str("id"))) {
           const std::string state = message.str("r"); const double t = message.num("t", 0);
           const double previous = trailRunTime + (trailRun == "running" && !trailRunPaused ? std::max(0.0, now - trailRunAt) : 0);
@@ -756,6 +766,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       haveNet = hub.connected();
       if (netGeneration != hub.generation()) {
         netGeneration = hub.generation();
+        watchedGlow = 0; watchedGlowFollow = 0;
         followClockBoundary = nc::qpcNow();
         ghostClock = {};
         if (traceFollowHud) nc::logf("follow HUD clock cleared: hub generation %u", netGeneration);
@@ -1130,6 +1141,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
             else if (followN == 0) sim.setNoclip(false);
           }
           if (followN != n) {
+            watchedGlow = 0; watchedGlowFollow = 0;
             qc_sim_trail_clear(); trailRun.clear();
             // HUD deltas and sim ops drain separately. Keep a clock received after this follow op.
             followClockBoundary = std::max(followClockBoundary, message.receivedAt);
@@ -1140,8 +1152,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           if (g_input.followingPov.exchange(pov) != pov) syncCapture();
           peerOptions(n); }
         else if (op == "custommodel") { const int w = (int)j.num("weapon", 0); const nc::J* cl = j.get("clear");
-          if (cl && cl->t == nc::J::Bool && cl->b) { if (w >= 1 && w <= 10) customFire[w] = false; auto f = ownGun.find(w); if (f != ownGun.end()) { if (f->second < 0) gunHandle.erase(w); else gunHandle[w] = f->second; ownGun.erase(f); } }
-          else if (haveWorld && w >= 1 && w <= 10) { const int h = world.addViewWeaponGlb(nc::unbase64(j.str("glb")), j.num("scale", 1)); if (h >= 0) { if (!ownGun.count(w)) ownGun[w] = gunHandle.count(w) ? gunHandle[w] : -1; gunHandle[w] = h; const nc::J* fire = j.get("customFire"); customFire[w] = fire && fire->t == nc::J::Bool && fire->b; } nc::logf("custommodel weapon %d: %s", w, h >= 0 ? "loaded" : "refused"); } }
+          if (cl && cl->t == nc::J::Bool && cl->b) { auto f = ownGun.find(w); if (f != ownGun.end()) { if (f->second < 0) gunHandle.erase(w); else gunHandle[w] = f->second; ownGun.erase(f); } }
+          else if (haveWorld && w >= 1 && w <= 10) { const int h = world.addViewWeaponGlb(nc::unbase64(j.str("glb")), j.num("scale", 1)); if (h >= 0) { if (!ownGun.count(w)) ownGun[w] = gunHandle.count(w) ? gunHandle[w] : -1; gunHandle[w] = h; } nc::logf("custommodel weapon %d: %s", w, h >= 0 ? "loaded" : "refused"); } }
         else if (op == "custompickup") { const nc::J* cl = j.get("clear");
           if (cl && cl->t == nc::J::Bool && cl->b) { const double away[3] = {0, -1e5, 0}; for (const CustomItem& c2 : customItems) world.setObject(c2.handle, away, 0, false); customItems.clear(); spins.resize(pickups.size()); }
           else if (haveWorld && customItems.size() < CUSTOM_ITEMS) { double size = j.num("size", 0); const auto visual = pickupVisuals.find(j.str("classname")); if (!(size > 0)) size = visual == pickupVisuals.end() ? 26 : visual->second.size;
@@ -1278,7 +1290,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       evs.clear();
       sim.drainEvents(evs);
       for (const nc::Sim::Event& e : evs) {
-        if (e.type == QC_EV_SHOT) gunKick = 1;
+        if (e.type == QC_EV_SHOT) { gunKick = 1; const auto g = gunHandle.find(e.weapon); if (followN < 0 && g != gunHandle.end()) world.viewGunFired(g->second); }
         if (haveNet && followN < 0) {
           if (e.type == QC_EV_FIRE) {
             hub.effect(QC_NET_FIRE, e.surface, e.weapon, optPql ? 1 : 2,
@@ -1384,7 +1396,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       in.reset = cameraReset;
       in.kick = gunKick;
       in.vql = !optPql;
-      in.customFire = held > 0 && held < int(customFire.size()) && customFire[held];
+      { const auto g = gunHandle.find(held); in.customFire = g != gunHandle.end() && world.viewGunAnimatesFire(g->second); }   // a model that animates its own shots gets no kick
       if (following) {
         in.mode = 1;
         memcpy(in.overridePos, followPose.pos, sizeof in.overridePos);
@@ -1600,7 +1612,10 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           const bool attack = following ? firing : followN < 0 && (heldMask & (1u << 7));
           const auto it = gunHandle.find(held);
           world.placeViewGun(it == gunHandle.end() ? -1 : it->second, camera.gun);
-          uint32_t glow = 0;   // own powerups only (HudNumbers.puIndex: 0 quad, 1 haste, 3 battle suit)
+          if (camera.gun[0] != 0) world.viewGunUpdate(it == gunHandle.end() ? -1 : it->second, cameraDelta, attack);
+          if (!attack || followN >= 0) emptyClicked = false;
+          else if (!emptyClicked && it != gunHandle.end() && gunState.ammo == 0) { emptyClicked = true; world.viewGunEmptied(it->second); }
+          uint32_t glow = following && watchedGlowFollow == followN ? watchedGlow : 0;
           if (followN < 0) for (uint32_t i = 0; i < gunState.puCount && i < 8; ++i) glow |= gunState.puIndex[i] == 0 ? 1u : gunState.puIndex[i] == 3 ? 2u : gunState.puIndex[i] == 1 ? 4u : 0u;
           world.setGunGlow(glow, ta);
           world.spinViewRotors(cameraDelta, held == 2 && firing, held == 1 && attack);
