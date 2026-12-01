@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define QC_INTERFACE_VERSION 13   // 13: qc_view_items; 12:qc_sim_trail_push / qc_sim_trail_clear for followed players; 11: the hub wire codec and peer table; 10: qc_dry_cues; 9: dry shot queries; 8: trigger overlay
+#define QC_INTERFACE_VERSION 14   // 14: qc_view_movers, command 17 (!goto); 13: qc_view_items; 12:qc_sim_trail_push / qc_sim_trail_clear for followed players; 11: the hub wire codec and peer table; 10: qc_dry_cues; 9: dry shot queries; 8: trigger overlay
 
 #ifdef __cplusplus
 extern "C" {
@@ -119,9 +119,16 @@ enum { QC_SET_INPUT=1, QC_SET_BINDS=2, QC_SET_SIM=4, QC_SET_SOUND=8, QC_SET_CAME
   X(AUDIO,muteBackground,"muteBackground") X(AUDIO,funnySounds,"funnySounds") X(AUDIO,raceAnnouncements,"raceAnnouncements") \
   X(HUD,speedometer,"speedometer") X(HUD,cgazFull,"") X(HUD,conHeight,"conHeight") X(HUD,conOpacity,"conOpacity") X(HUD,conScale,"conScale") \
   X(HUD,minimap,"minimap") X(HUD,showFps,"showFps") X(HUD,jumpSpeed,"jumpSpeed") X(HUD,drawInputCmds,"drawInputCmds") X(HUD,confirmLeave,"confirmLeave")
+// Per-weapon view gun offsets (cg_<w>_gunx / _guny / _gunz; settings keys <w>GunX / Y / Z). W(X, short name, weapon id): id is the
+// QcCameraInput.weapon value. A weapon without its own value uses gunX/Y/Z: the field then holds QC_GUN_UNSET (its settings key is absent).
+#define QC_GUN_UNSET 1e9
+#define QC_GUN_WEAPONS(W,X) W(X,gt,1) W(X,mg,2) W(X,sg,3) W(X,gl,4) W(X,rl,5) W(X,lg,6) W(X,rg,7) W(X,pg,8) W(X,bfg,9) W(X,hook,10)
+#define QC_GUN_AXES(X,w,id) X(CAMERA,w##GunX,#w "GunX") X(CAMERA,w##GunY,#w "GunY") X(CAMERA,w##GunZ,#w "GunZ")
+#define QC_GUN_FIELDS(X) QC_GUN_WEAPONS(QC_GUN_AXES,X)
 #define QC_SETTINGS_MEMBER(group,name,key) double name;
 typedef struct QcSettings {
   QC_SETTINGS_FIELDS(QC_SETTINGS_MEMBER)
+  QC_GUN_FIELDS(QC_SETTINGS_MEMBER)
   char voice[32], finishSound[32], wrSound[32];  // zero-terminated ids
 } QcSettings;
 #undef QC_SETTINGS_MEMBER
@@ -142,6 +149,7 @@ typedef struct QcCameraInput {
   double gunX, gunY, gunZ, weaponTimeMs, kick, lastFire;
   double mode, crouched, bobCycle, landedCrouched, landedWater, reset, drawGun;
   double weaponState, vql, customFire;
+  double weapon;  // the weapon shown (WP_ id): picks its cg_<w>_gun offsets over gunX/Y/Z
 } QcCameraInput;
 typedef struct QcCamera {
   double eye[3], yaw, pitch, quaternion[4], fovX, fovY, bob, kick;
@@ -264,6 +272,11 @@ void qc_run_result_release(int serial);   // drops the record when its serial ma
 // Movers as the render core's pose records (64 bytes each, indexed by BSP model index; identity for a model no mover owns).
 int qc_sim_pose_count(void);
 int qc_sim_poses(uint8_t* out, int capacityBytes);   // fills out and returns the pose count, or -1 when capacityBytes is too small
+// The movers as a FOLLOWED player has them (version 14), for drawing in place of qc_sim_poses; call it every frame. rows = count * 5 doubles, the "m" entries of their "world" message as sent
+// ([mover index, state, fraction, hold, health]; movers not listed are at rest; count 0 = all doors at rest); age = seconds since that message arrived. Doors / buttons / plats are advanced by age without firing
+// targets; rotators / bobbers / trains follow the live sim. The live sim is not changed. Writes the same 64-byte pose records as qc_sim_poses into poses (capacity in BYTES) and returns the pose count;
+// -1 (nothing changed) for no map, bad arguments or a short buffer. It also sets the dry queries' movers to this state: call qc_dry_set_movers(NULL, 0) when you stop following.
+int qc_view_movers(const double* rows, int count, double age, void* poses, int capacity);
 
 int qc_sim_item_count(void);
 int qc_sim_item(int index, QcItem* out);   // item spot `index` (the id the sim's item-visibility events carry); 0 = no such spot

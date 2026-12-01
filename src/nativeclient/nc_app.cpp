@@ -21,6 +21,7 @@
 #include "nc_hub.h"
 #include "nc_match.h"
 #include "nc_match_hud.h"
+#include "nc_watched.h"
 #include "nc_coreload.h"
 #include "render_core.h"
 #include "frame_packet.hpp"
@@ -393,7 +394,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   platSize(hwnd, g_w, g_h);
   platAttachInput(plat, host, hostVisible);
   g_input.cacheCodes();
-  g_input.typing = false; g_input.cursor = false; g_input.paused = false; g_input.followingPov = false; g_input.releaseAllKeys(); g_input.menuRequested = false; g_input.quitRequested = false; { std::lock_guard<std::mutex> pg(g_poseMu); g_poseValid = false; g_poseMovers.clear(); }   // process-wide input state does not carry over from the previous match
+  g_input.typing = false; g_input.cursor = false; g_input.paused = false; g_input.followingPov = false; g_input.tabEdge = 0; g_input.releaseAllKeys(); g_input.menuRequested = false; g_input.quitRequested = false; { std::lock_guard<std::mutex> pg(g_poseMu); g_poseValid = false; g_poseMovers.clear(); }   // process-wide input state does not carry over from the previous match
   {   // before the sim loads (the spawn takes the start weapon): the page's latest settings message, else the defaults plus the command line's options (captures)
     std::string j; { std::lock_guard<std::mutex> g(g_pageMu); j = g_settingsJson; }
     if (!j.empty()) { g_settingsDirty = true; if (!coreSettings(j) && !g_settingsOk) coreSettings(std::string()); }   // dirty: the first frame applies the host part to this match's objects
@@ -498,7 +499,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   // ---- the simulation
   struct Pickup { int handle, index; double pos[3]; bool visible; }; std::vector<Pickup> pickups;
   std::map<std::string, std::vector<int>> pickupHandles;
-  static_assert(sizeof(QcCameraInput) == 264 && offsetof(QcCameraInput, mode) == 184);
+  static_assert(sizeof(QcCameraInput) == 272 && offsetof(QcCameraInput, weapon) == 264 &&offsetof(QcCameraInput, mode) == 184);
   static_assert(sizeof(QcCamera) == 168 && offsetof(QcCamera, gun) == 104 &&
                 offsetof(QcCamera, zoomed) == 160 && offsetof(QcCamera, inputFlags) == 164);
   QcCamera camera{};
@@ -524,6 +525,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   unsigned watchedKeysGeneration = 0;
   uint32_t watchedGlow = 0;
   int watchedGlowFollow = 0;
+  nc::WatchedInv watchedInv;   // spectator POV: the followed player's health, weapons, ammo and powerups
+  bool tabHeld = false;        // Tab is physically down: the only time the information board is drawn in a match
   const bool coreProvidesHudKeys = nc::matchHudKeys(0) >= 0;
   double slickCheckAt = 0;
   bool slickBelow = false;
@@ -556,6 +559,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   };
   // spectator POV: the floor items are the followed player's (their mode's spots, their taken list), not the local sim's
   int viewItems = -1; bool viewItemsDirty = false;   // -1 own items, else vql | strafe << 1 | hook << 2
+  std::vector<double> watchedMovers; int watchedMoversFollow = 0; double watchedMoversAt = 0; bool viewingMovers = false; std::vector<uint8_t> viewPoseBytes;   // the followed player's door rows of their last "world" message, when it arrived
   std::vector<int32_t> watchedTaken; int watchedTakenFollow = 0;   // the entities of the last "world" message and whose it was
   const auto syncPickups = [&] {
     if (!haveWorld) return;
@@ -807,6 +811,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         if (!nc::parseJson(text, message)) return;
         if ((bits & QC_NET_FOLLOW_STATE) && message.str("type") == "inv" &&
             nc::isFollowedSender(followN, message.str("id"))) {
+          watchedInv.read(message, followN, nc::inputSeconds(nc::qpcNow()));
           const double mask = message.num("g", -1);
           if (mask >= 0 && mask <= 7 && std::floor(mask) == mask) {
             watchedGlow = static_cast<uint32_t>(mask);
@@ -820,6 +825,15 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           trailRun = state; trailRunTime = t; trailRunAt = now; const nc::J* paused = message.get("p"); trailRunPaused = paused && paused->t == nc::J::Bool && paused->b;
         }
         if ((bits & QC_NET_FOLLOW_STATE) && followN > 0 && message.str("type") == "world" && nc::isFollowedSender(followN, message.str("id"))) {
+          if (const nc::J* mv = message.get("m"); mv && mv->t == nc::J::Arr && mv->a.size() <= 512) {
+            watchedMovers.clear();
+            for (const nc::J& e : mv->a) {
+              if (e.t != nc::J::Arr || e.a.size() < 5) continue;
+              bool ok = true; for (int k = 0; k < 5; ++k) ok = ok && e.a[k].t == nc::J::Num;
+              if (ok) for (int k = 0; k < 5; ++k) watchedMovers.push_back(e.a[k].n);
+            }
+            watchedMoversFollow = followN; watchedMoversAt = nc::inputSeconds(nc::qpcNow());
+          }
           if (const nc::J* it = message.get("it"); it && it->t == nc::J::Arr && it->a.size() <= 2048) {
             watchedTaken.clear();
             for (const nc::J& e : it->a)
@@ -847,7 +861,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       haveNet = hub.connected();
       if (netGeneration != hub.generation()) {
         netGeneration = hub.generation();
-        watchedGlow = 0; watchedGlowFollow = 0;
+        watchedGlow = 0; watchedGlowFollow = 0; watchedMoversFollow = 0;
         watchedTakenFollow = 0; viewItemsDirty = true;
         followClockBoundary = nc::qpcNow();
         ghostClock = {};
@@ -936,7 +950,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   int64_t resizeStarted = 0;
   while (!g_quit && (!maxFrames || frames < maxFrames) && !(hostStop && hostStop->load())) {
     if (latency.active()) latency.begin(ticksRun);
-    if (host && g_input.tabEdge) { const bool down = g_input.tabEdge == 1; g_input.tabEdge = 0; nc::logf("Tab %s (page paused %d)", down ? "down" : "up", (int)g_pagePaused); if (!down) board.held = false; if (g_tabCb) g_tabCb(down); }   // embedded: the page owns the information data, ask it
+    if (host && g_input.tabEdge) { const bool down = g_input.tabEdge == 1; g_input.tabEdge = 0; tabHeld = down; nc::logf("Tab %s (page paused %d)", down ? "down" : "up", (int)g_pagePaused); if (!down) board.held = false; if (g_tabCb) g_tabCb(down); }   // embedded: the page owns the information data, ask it
     if (g_boardDirty.exchange(false)) { std::string j; { std::lock_guard<std::mutex> g(g_boardMu); j = g_boardJson; } nc::parseScoreboard(j, board); nc::logf("board message: held %d, %zu cards, %zu groups", (int)board.held, board.cards.size(), board.groups.size()); }
     if (g_settingsDirty.exchange(false)) {   // the player's settings from the page (qrazyNativeSettings): look, view, audio, binds
       std::string j; { std::lock_guard<std::mutex> g(g_pageMu); j = g_settingsJson; } nc::J r;
@@ -1224,7 +1238,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
             else if (followN == 0) sim.setNoclip(false);
           }
           if (followN != n) {
-            watchedGlow = 0; watchedGlowFollow = 0;
+            watchedGlow = 0; watchedGlowFollow = 0; watchedInv = {}; watchedMoversFollow = 0;
             watchedTakenFollow = 0; viewItemsDirty = true;
             qc_sim_trail_clear(); trailRun.clear();
             // HUD deltas and sim ops drain separately. Keep a clock received after this follow op.
@@ -1467,7 +1481,15 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       const auto placeItem = [&](int handle, const double pos[3], const QcItemSpin& it) { const double p[3] = {pos[0], it.y, pos[2]}; world.setObject(handle, p, it.yaw, it.visible != 0, it.baseY - it.y); };
       for (size_t i = 0; i < pickups.size(); ++i) placeItem(pickups[i].handle, pickups[i].pos, spins[i]);
       for (size_t i = 0; i < customItems.size() && pickups.size() + i < spins.size(); ++i) placeItem(customItems[i].handle, customItems[i].pos, spins[pickups.size() + i]);
+      const bool viewMovers = optSim && followN > 0 && haveFollow && watchedMoversFollow == followN;
+      if (!viewMovers && viewingMovers) { qc_dry_set_movers(nullptr, 0); viewingMovers = false; poseDirty = true; }
       if (optSim && poseDirty) { nPoses = sim.poses(poseBytes); poseDirty = false; moversNew = true; }
+      if (viewMovers) {   // the followed player's doors, advanced from their last world message; the live sim's movers are not theirs
+        const int cap = std::max(qc_sim_pose_count(), 1) * 64; if ((int)viewPoseBytes.size() != cap) viewPoseBytes.assign((size_t)cap, 0);
+        const double age = std::max(0.0, nc::inputSeconds(nc::qpcNow()) - watchedMoversAt);
+        const int got = qc_view_movers(watchedMovers.data(), (int)(watchedMovers.size() / 5), age, viewPoseBytes.data(), cap);
+        if (got >= 0) { poseBytes.assign(viewPoseBytes.begin(), viewPoseBytes.begin() + (size_t)got * 64); nPoses = got; moversNew = true; viewingMovers = true; }
+      }
     }
     const bool following = followN > 0 && haveFollow;
     if (haveHud) hud.setPlayerHudView(followN < 0, following);
@@ -1502,6 +1524,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       in.reset = cameraReset;
       in.kick = gunKick;
       in.vql = !optPql;
+      in.weapon = held > 0 ? held : 0;   // the weapon shown: picks its cg_<w>_gun offsets
       { const auto g = gunHandle.find(held); in.customFire = g != gunHandle.end() && world.viewGunAnimatesFire(g->second); }   // a model that animates its own shots gets no kick
       if (following) {
         in.mode = 1;
@@ -1633,7 +1656,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
             }
           }
         }
-        if (haveHud) hud.setBoard(&board);
+        if (haveHud) hud.setBoard(host && !tabHeld ? nullptr : &board);
         if (haveWorld) {   // the other players and the leaderboard ghost: the core's node records for this frame's camera
           QcPeerCamera pc; for (int k = 0; k < 3; ++k) { pc.eye[k] = cam.pos[k]; pc.forward[k] = -cam.view[k * 4 + 2]; }
           memcpy(pc.quat, camera.quaternion, sizeof pc.quat);
@@ -1676,7 +1699,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
             hn.timerMs = following ? ghostClock.timerMs(nc::inputSeconds(nc::qpcNow())) : -1;
             if (following) {
               hn.speed = (int)hypot(followPose.vel[0], followPose.vel[2]);
-              hn.weaponInHand = followPose.weapon;
+              watchedInv.apply(hn, followN, followPose.weapon, uint32_t(int64_t(sim.out()[8]) >> 14), nc::inputSeconds(nc::qpcNow()));
             }
           }
           hud.prepare(cb, sc.w, sc.h, hn);

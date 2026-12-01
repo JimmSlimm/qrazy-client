@@ -32,6 +32,7 @@ void Hub::reset() {
   retryFacts_.clear();
   retryEffects_.clear();
   loaded_ = {};
+  phys_ = {};
   coreNet().fact(QC_NET_RESET, 0, 0, 0, nullptr, 0);
   qc_peer_reset();
 }
@@ -146,6 +147,7 @@ void Hub::state(const QcWireState& state) {
 
 void Hub::fact(int kind, int a, int b, double value, std::string_view text) {
   if (!connected() || text.size() > 1024) return;
+  if (kind == QC_NET_PHYS) phys_ = {HubRequest::Fact, sid_, kind, a, b, value, std::string(text)};
   if (kind == QC_NET_WATCH_VIEW) {
     coreNet().fact(kind, loadedSent_ && !spectating_ && a, b, 0, nullptr, 0);
     return;
@@ -272,6 +274,13 @@ void Hub::service(const std::function<void(int, const std::string&)>& follow) {
     }
     if (bits > 0) {
       if (bits & QC_NET_PUMP) drain();
+      // The hub ignores everything sent before the join completes, and the core
+      // drops repeats: advertise the mode again once the welcome arrives.
+      if (!r.binary && std::string_view(r.data).rfind("{\"type\":\"welcome\"", 0) == 0) {
+        coreNet().fact(QC_NET_FORGET_MODE, 0, 0, 0, nullptr, 0);
+        const HubRequest mode = phys_;
+        if (mode.kind == QC_NET_PHYS) fact(mode.kind, mode.a, mode.b, mode.value, mode.text);
+      }
       if (!r.binary && (bits & QC_NET_PAGE) && sink_ && sid_) sink_({sid_, "message", r.data});
       if (!r.binary && follow && (bits & (QC_NET_FOLLOW_SOUND | QC_NET_FOLLOW_STATE)))
         follow(bits, r.data);

@@ -524,7 +524,7 @@ void Hud::prepare(VkCommandBuffer cb, int W, int H, const HudNumbers& n) {
         const float bh = std::min(440.f * s, (float)(text_hud_chat(0, 0, (uint32_t)(hw - 20 * s), 0, sz, 0, ct, cn, 0, 2 | 0x100) & 0xFFFF) * (float)lh + 12 * s);
         text_hud_rect(3, left, bottom - bh, hw, bh, 0xCC1C150Cu);
         text_hud_chat(left + 10 * s, bottom - 6 * s, (uint32_t)(hw - 20 * s), (uint32_t)(428 * s), sz, 0xFFFFFFFFu, ct, cn, 0, 2);
-      } else text_hud_chat(left, bottom, width, (uint32_t)(440 * s), sz, 0xFFFFFFFFu, ct, cn, 0, 0);
+      } else text_hud_chat(left, bottom, width, (uint32_t)(440 * s), sz, 0xFFFFFFFFu, ct, cn, 0, 2);   // bold (style 2), as the open chat box and the history view draw it
     }
     if (st & TF_STATE_COMPOSING) { float cr[4] = {}; text_tf_caret_rect(cr); tf::setCaret(cr[0] * h.uiScale, cr[1] * h.uiScale, cr[2] * h.uiScale, cr[3] * h.uiScale); }   // framebuffer px, for the IME's candidate window
   }

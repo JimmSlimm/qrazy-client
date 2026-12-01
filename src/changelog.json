@@ -1,6 +1,23 @@
 {
   "releases": [
     {
+      "version": "0.6.14",
+      "date": "2026-12-01",
+      "added": [
+        "Native client: per-weapon view gun offsets (e.g. cg_rl_gunx); set a weapon to - to use the general cg_gunx/y/z again."
+      ],
+      "changed": [
+        "Native matches: the Tab scoreboard only shows while Tab is held."
+      ],
+      "fixed": [
+        "Native matches: your physics and weapon mode now show on other players' Tab screen instead of Unknown.",
+        "Native spectator view: shows the followed player's weapons, ammo, health, armor and powerups instead of your own.",
+        "Native spectator view: doors opened by the player you follow now move.",
+        "Native matches: the Tab scoreboard no longer pops up after joining a new map.",
+        "Native matches: recent chat lines use the same bold text as the open chat box."
+      ]
+    },
+    {
       "version": "0.6.13",
       "date": "2026-12-01",
       "added": [],

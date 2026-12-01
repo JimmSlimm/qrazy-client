@@ -63,7 +63,7 @@ class Hub {
   bool live_ = false, helloSent_ = false, loadedSent_ = false, spectating_ = false;
   bool orderedFacts_ = false;
   std::string readyMap_;
-  HubRequest loaded_{};
+  HubRequest loaded_{}, phys_{};  // phys_: the last mode advertised on this connection
 };
 
 Hub& appHub();

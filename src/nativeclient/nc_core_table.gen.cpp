@@ -74,6 +74,7 @@ static const char* const kCoreFunctions[] = {
   "qc_run_result_release",
   "qc_sim_pose_count",
   "qc_sim_poses",
+  "qc_view_movers",
   "qc_sim_item_count",
   "qc_sim_item",
   "qc_sim_item_visible",
@@ -526,6 +527,7 @@ static int (*p_qc_run_result_ghost)(const float** p);
 static void (*p_qc_run_result_release)(int serial);
 static int (*p_qc_sim_pose_count)(void);
 static int (*p_qc_sim_poses)(uint8_t* out, int capacityBytes);
+static int (*p_qc_view_movers)(const double* rows, int count, double age, void* poses, int capacity);
 static int (*p_qc_sim_item_count)(void);
 static int (*p_qc_sim_item)(int index, QcItem* out);
 static int (*p_qc_sim_item_visible)(int index);
@@ -965,6 +967,7 @@ int qc_run_result_ghost(const float** p) { return p_qc_run_result_ghost(p); }
 void qc_run_result_release(int serial) { p_qc_run_result_release(serial); }
 int qc_sim_pose_count(void) { return p_qc_sim_pose_count(); }
 int qc_sim_poses(uint8_t* out, int capacityBytes) { return p_qc_sim_poses(out, capacityBytes); }
+int qc_view_movers(const double* rows, int count, double age, void* poses, int capacity) { return p_qc_view_movers(rows, count, age, poses, capacity); }
 int qc_sim_item_count(void) { return p_qc_sim_item_count(); }
 int qc_sim_item(int index, QcItem* out) { return p_qc_sim_item(index, out); }
 int qc_sim_item_visible(int index) { return p_qc_sim_item_visible(index); }
@@ -1411,6 +1414,7 @@ bool bindCoreTable(void* library, std::string& missing, bool bind) {
     {"qc_run_result_release", (void**)&p_qc_run_result_release},
     {"qc_sim_pose_count", (void**)&p_qc_sim_pose_count},
     {"qc_sim_poses", (void**)&p_qc_sim_poses},
+    {"qc_view_movers", (void**)&p_qc_view_movers},
     {"qc_sim_item_count", (void**)&p_qc_sim_item_count},
     {"qc_sim_item", (void**)&p_qc_sim_item},
     {"qc_sim_item_visible", (void**)&p_qc_sim_item_visible},
