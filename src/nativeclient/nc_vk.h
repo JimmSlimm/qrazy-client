@@ -10,12 +10,14 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <memory>
 #include <windows.h>
 #endif
 #include <vulkan/vulkan.h>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -132,6 +134,24 @@ VkResult trackedAllocateMemory(VkDevice, const VkMemoryAllocateInfo*, const VkAl
 void trackedFreeMemory(VkDevice, VkDeviceMemory, const VkAllocationCallbacks*);
 VkResult trackedCreateGraphicsPipelines(VkDevice, VkPipelineCache, uint32_t, const VkGraphicsPipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline*);
 void destroyTrackedResources(VkDevice);
+// What one owner created: while a ResourceScope names the set (this thread), every tracked create is noted in it, and release() destroys what of it still exists.
+struct Tracked;
+class ResourceSet {
+ public:
+  ResourceSet();
+  ~ResourceSet();
+  ResourceSet(const ResourceSet&) = delete;
+  ResourceSet& operator=(const ResourceSet&) = delete;
+  void release(VkDevice device);   // the device must be idle
+  const std::unique_ptr<Tracked> held;
+};
+class ResourceScope {
+ public:
+  explicit ResourceScope(ResourceSet* set);   // null: nothing is noted (someone else's objects made inside an owner's call)
+  ~ResourceScope();
+ private:
+  Tracked* before_;
+};
 }
 #define vkCreateFramebuffer(...) nc::trackedCreateFramebuffer(__VA_ARGS__)
 #define vkCreateImageView(...) nc::trackedCreateImageView(__VA_ARGS__)

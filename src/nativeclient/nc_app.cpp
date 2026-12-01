@@ -489,6 +489,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   } else if (!optRunway && (!optRoot.empty() || !optPk3.empty())) {
     { std::string j; { std::lock_guard<std::mutex> g(g_pageMu); j = g_settingsJson; } if (!j.empty()) coreSettings(j); }   // the message that arrived since the start: picmip and mapFx are read by the load
     world.setLoadOptions((int)g_set->picmip, g_set->mapFx != 0);
+    world.setPhysics(!optPql);
     haveWorld = world.load(c, fs, optBsp, optScripts, optFiles, rp, readText(optFixes));
     if (!haveWorld) nc::fatal("map load failed");
     if (!world.spawn(eye, yaw0)) nc::logf("no spawn entity; camera at (0,100,0)");
@@ -576,6 +577,22 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     }
     nc::logf("pickups: %zu placed", pickups.size());
   };
+  const auto buildViewWeapons = [&] {
+    for (int i = 0; ; ++i) {
+      RcViewWeaponVisual row{};
+      if (!rc_view_weapon_visual(i, &row)) break;
+      const std::string file = modelFile(row.model);
+      int handle = file.empty() ? -1 : world.addViewWeaponFile(file, row.kind);
+      const bool preferred = handle >= 0;
+      if (!preferred) handle = world.addViewWeapon(row.kind);
+      if (handle >= 0) gunHandle[row.weapon] = handle;
+      nc::logf("view weapon %d: %s (kind %d)", row.weapon,
+               preferred ? file.c_str() : handle >= 0 ? "built-in" : "unavailable", row.kind);
+    }
+  };
+  // the page's own models, kept so a rebuilt world gets them again
+  struct CustomGun { std::vector<uint8_t> glb; double scale; }; std::map<int, CustomGun> customGuns;
+  struct CustomGlb { std::vector<uint8_t> glb; double size; uint32_t glow; }; std::vector<CustomGlb> customGlbs;   // as customItems
   const bool sessionAudio = optSim && nc::soundEvent(QC_SOUND_RESET) == 0;
   if (optSim) {
     if (sharedMatch) nc::matchOp(QC_MATCH_MODE, !optPql, optWeaponS, optHook);
@@ -595,17 +612,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       if (fs.read(manifestPath, bytes)) manifestText.assign(bytes.begin(), bytes.end());
       else if (!g_assetsDir.empty()) manifestText = readText(g_assetsDir + "/" + manifestPath);
       if (!nc::parseJson(manifestText, modelManifest)) modelManifest = {};
-      for (int i = 0; ; ++i) {
-        RcViewWeaponVisual row{};
-        if (!rc_view_weapon_visual(i, &row)) break;
-        const std::string file = modelFile(row.model);
-        int handle = file.empty() ? -1 : world.addViewWeaponFile(file, row.kind);
-        const bool preferred = handle >= 0;
-        if (!preferred) handle = world.addViewWeapon(row.kind);
-        if (handle >= 0) gunHandle[row.weapon] = handle;
-        nc::logf("view weapon %d: %s (kind %d)", row.weapon,
-                 preferred ? file.c_str() : handle >= 0 ? "built-in" : "unavailable", row.kind);
-      }
+      buildViewWeapons();
       for (int i = 0; ; ++i) {
         RcPickupVisual row{};
         if (!rc_pickup_visual(i, &row)) break;
@@ -633,7 +640,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   customItems.reserve(CUSTOM_ITEMS);
   resetPickupSpins();
   // the !showtriggers overlay for the held map and physics: built hidden at every load and again after a mode op (the physics decides which entities exist); its label images are uploaded here
-  const auto buildTriggers = [&] { if (!haveWorld) return; world.buildTriggerOverlay(optSim ? simFixes : readText(optFixes), loadName, !optPql, optRunway); world.showTriggerOverlay(optShowTriggers || g_showTriggers); };
+  bool renderVql = !optPql;   // the physics version the render world shows: ours, or the first-person followed player's
+  const auto buildTriggers = [&] { if (!haveWorld) return; world.buildTriggerOverlay(optSim ? simFixes : readText(optFixes), loadName, renderVql, optRunway); world.showTriggerOverlay(optShowTriggers || g_showTriggers); };
   buildTriggers();
   if (haveHud && (haveWorld && !optRunway)) { world.onProgress = nullptr; showLoading("Loading " + loadName + ": starting", 0.98, true); hud.endLoading(); }
   nc::Audio audio; bool haveAudio = false;
@@ -655,6 +663,46 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     if (haveHud) { hud.setConsoleLook(g_set->conHeight, g_set->conOpacity, g_set->conScale); hud.setSpeedometer((uint32_t)g_set->speedometer, g_speedoMax); }
   };
   applyValues();
+  // a change of the shown physics on a map whose brush models differ: the render world again, everything else stays. The caller places the pickups, spins and trigger overlay.
+  const auto rebuildWorld = [&] {
+    const int64_t started = nc::qpcNow();
+    world.unload();
+    world.onProgress = [&](const char*, double) { if (host) hub.service(); };
+    world.setLoadOptions((int)g_set->picmip, g_set->mapFx != 0);
+    world.setPhysics(renderVql);
+    if (!world.load(c, fs, optBsp, optScripts, optFiles, rp, readText(optFixes))) nc::fatal("map load failed");
+    world.onProgress = nullptr;
+    applyValues();
+    pickups.clear(); pickupHandles.clear(); gunHandle.clear(); ownGun.clear(); raceFlagHandles.clear();
+    const bool accessories = avatars.accessories; avatars = nc::AvatarView(); avatars.accessories = accessories;
+    peerFx = nc::PeerFxView();
+    pathRevision = UINT32_MAX; mmReset = true;
+    buildViewWeapons();
+    for (const auto& [weapon, gun] : customGuns) {
+      const int h = world.addViewWeaponGlb(gun.glb, gun.scale); if (h < 0) continue;
+      ownGun[weapon] = gunHandle.count(weapon) ? gunHandle[weapon] : -1; gunHandle[weapon] = h;
+    }
+    for (size_t i = 0; i < customItems.size() && i < customGlbs.size(); ++i) customItems[i].handle = world.addObjectGlb(customGlbs[i].glb, customGlbs[i].size, customGlbs[i].glow);
+    world.warmPipelines();
+    if (g_set->antialias != 0) world.setSceneSamples(aaScenePass, aaSamples);
+    nc::logf("render world rebuilt for %s in %.1f ms", renderVql ? "VQL" : "PQL", double(nc::qpcNow() - started) * 1000.0 / (double)nc::qpcFrequency());
+  };
+  // true when the shown physics changed: the caller places the pickups and spins and builds the trigger overlay again
+  const auto syncRenderPhysics = [&] {
+    bool vql = !optPql;
+    if (followN > 0) {
+      if (!haveFollow) return false;   // between players, or no sample yet: keep what is shown
+      QcPeerInfo info{};
+      if (qc_peer_info(followPose.slot, &info) && info.number == followN && info.phys) vql = info.phys == 2;
+    }
+    if (vql == renderVql) return false;
+    renderVql = vql;
+    if (haveWorld && !optRunway) {
+      if (nc::renderPhysicsInstant()) world.setPhysics(renderVql);
+      else if (nc::renderPhysicsSupported() && world.physicsMatters()) rebuildWorld();   // an older core
+    }
+    return true;
+  };
   nc::Scoreboard board;
   struct ChatLine { int64_t at; std::string text; }; std::vector<ChatLine> chatLog; std::string chatShown; bool chatHistory = false; bool pageChat = false, chatOpen = false, consoleOpen = false, typingOn = false; std::string typingText, typingLabel, typingHint; uint32_t typingCaret = 0, typingFrom = 0, typingTo = 0;   // pageChat: the page sends the chat lines (then the native hub chat is not shown twice)   // the feed: the last 6 lines of the last 8 seconds
   bool haveNet = false;
@@ -1162,13 +1210,13 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           if (g_input.followingPov.exchange(pov) != pov) syncCapture();
           peerOptions(n); }
         else if (op == "custommodel") { const int w = (int)j.num("weapon", 0); const nc::J* cl = j.get("clear");
-          if (cl && cl->t == nc::J::Bool && cl->b) { auto f = ownGun.find(w); if (f != ownGun.end()) { if (f->second < 0) gunHandle.erase(w); else gunHandle[w] = f->second; ownGun.erase(f); } }
-          else if (haveWorld && w >= 1 && w <= 10) { const int h = world.addViewWeaponGlb(nc::unbase64(j.str("glb")), j.num("scale", 1)); if (h >= 0) { if (!ownGun.count(w)) ownGun[w] = gunHandle.count(w) ? gunHandle[w] : -1; gunHandle[w] = h; } nc::logf("custommodel weapon %d: %s", w, h >= 0 ? "loaded" : "refused"); } }
+          if (cl && cl->t == nc::J::Bool && cl->b) { customGuns.erase(w); auto f = ownGun.find(w); if (f != ownGun.end()) { if (f->second < 0) gunHandle.erase(w); else gunHandle[w] = f->second; ownGun.erase(f); } }
+          else if (haveWorld && w >= 1 && w <= 10) { CustomGun gun{nc::unbase64(j.str("glb")), j.num("scale", 1)}; const int h = world.addViewWeaponGlb(gun.glb, gun.scale); if (h >= 0) { customGuns[w] = std::move(gun); if (!ownGun.count(w)) ownGun[w] = gunHandle.count(w) ? gunHandle[w] : -1; gunHandle[w] = h; } nc::logf("custommodel weapon %d: %s", w, h >= 0 ? "loaded" : "refused"); } }
         else if (op == "custompickup") { const nc::J* cl = j.get("clear");
-          if (cl && cl->t == nc::J::Bool && cl->b) { const double away[3] = {0, -1e5, 0}; for (const CustomItem& c2 : customItems) world.setObject(c2.handle, away, 0, false); customItems.clear(); spins.resize(pickups.size()); }
+          if (cl && cl->t == nc::J::Bool && cl->b) { const double away[3] = {0, -1e5, 0}; for (const CustomItem& c2 : customItems) world.setObject(c2.handle, away, 0, false); customItems.clear(); customGlbs.clear(); spins.resize(pickups.size()); }
           else if (haveWorld && customItems.size() < CUSTOM_ITEMS) { double size = j.num("size", 0); const auto visual = pickupVisuals.find(j.str("classname")); if (!(size > 0)) size = visual == pickupVisuals.end() ? 26 : visual->second.size;
             const uint32_t glow = visual == pickupVisuals.end() ? 0xffffffu : visual->second.glow;
-            const int h = world.addObjectGlb(nc::unbase64(j.str("glb")), size, glow); if (h >= 0) customItems.push_back({h, {cur.pos[0] + 40 * sin(g_input.yaw), cur.pos[1] + 15, cur.pos[2] + 40 * cos(g_input.yaw)}}); if (h >= 0) addSpin(customItems.back().pos); nc::logf("custompickup: %s", h >= 0 ? "placed" : "refused"); } }
+            CustomGlb item{nc::unbase64(j.str("glb")), size, glow}; const int h = world.addObjectGlb(item.glb, size, glow); if (h >= 0) customGlbs.push_back(std::move(item)); if (h >= 0) customItems.push_back({h, {cur.pos[0] + 40 * sin(g_input.yaw), cur.pos[1] + 15, cur.pos[2] + 40 * cos(g_input.yaw)}}); if (h >= 0) addSpin(customItems.back().pos); nc::logf("custompickup: %s", h >= 0 ? "placed" : "refused"); } }
         else if (op == "spray") {   // the page's sprays (it decides which exist and computes their geometry): {id, mv, pos, normal, right, up, size, verts, w, h, rgba} | {id, remove} | {clear}
           const nc::J* cl = j.get("clear"); const nc::J* rm = j.get("remove"); const int id = (int)j.num("id", 0);
           if (!haveWorld) continue;
@@ -1202,6 +1250,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
             nc::logf("mode: the sim could not be loaded again: %s", sim.error().c_str());
             continue;
           }
+          syncRenderPhysics();
           if (sharedMatch && nc::matchOp(QC_MATCH_RELOAD, nc::inputSeconds(nc::qpcNow())) < 0)
             nc::fatal("sim: match reload refused");
           advertiseMode();
@@ -1287,6 +1336,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       hub.state(ws);
     }
     if (followN > 0 && qc_peer_pose(followN, &followPose)) haveFollow = true;
+    if (syncRenderPhysics()) { syncPickups(); resetPickupSpins(); buildTriggers(); }
     if (followN > 0 && haveFollow) { for (int k = 0; k < 3; ++k) { cur.pos[k] = followPose.pos[k]; cur.vel[k] = followPose.vel[k]; } cur.crouched = followPose.crouched != 0; g_input.yaw = followPose.yaw; g_input.pitch = followPose.pitch; qc_sim_trail_push(cur.pos[0], cur.pos[2]); }   // the camera, speedometer and minimap are the followed player's
     if (sharedMatch) nc::matchHud(sessionHud);
     if (haveNet && sharedMatch) {

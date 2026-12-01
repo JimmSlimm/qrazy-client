@@ -20,6 +20,10 @@ struct CoreNet {
 const CoreNet& coreNet();
 struct RaceFlag { double origin[3]; int32_t kind, taken, expected, reserved; };
 int raceFlags(RaceFlag* out, int capacity);
+bool renderPhysicsSupported();
+void setRenderPhysicsMode(bool vql);
+bool renderPhysicsInstant();   // the core builds both modes into one world and only switches what it shows
+void setRenderPhysicsVisible(bool vql);   // after the world is prepared; nothing with a core without that   // before the world is batched; nothing with a core that lacks the optional export
 
 struct CoreCandidate { std::string path, name, sha; long long build = 0; };
 

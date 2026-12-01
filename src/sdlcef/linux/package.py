@@ -41,6 +41,7 @@ if native:
  if missing:raise SystemExit('The bundled SDL3 lacks audio backends: '+b', '.join(missing).decode())
  # Stock SDL minimizes one of the client's two fullscreen windows on every menu switch.
  if b'QRAZY: keeping the other fullscreen window' not in blob:raise SystemExit('The bundled SDL3 lacks the fullscreen handoff patch')
+ if b'QRAZY: requesting fullscreen before the first commit' not in blob:raise SystemExit('The bundled SDL3 lacks the early fullscreen patch')
 shutil.copyfile(source/'update-notice.cjs',runtime/'update-notice.cjs')
 shutil.copyfile(source/'update-download.cjs',runtime/'update-download.cjs')
 for name in ('bridge.js','desktop_backend.py','SYSTEM-REQUIREMENTS.txt','CHANGES.txt'):shutil.copyfile(linux/name,runtime/name)

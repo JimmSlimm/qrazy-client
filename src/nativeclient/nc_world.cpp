@@ -120,13 +120,14 @@ struct TexturePixels {
 };
 
 struct World::Impl {
+  ResourceSet owned;   // every GPU object the world's calls created (unload)
   std::vector<PlanPass> passes;
   Grabbed lists[MAX_PASS_SLOTS], objectList;
   std::vector<const PlanPass*> portalPasses;
   GunPass gun;
 
   Context c; const FileSource* fs = nullptr; VkRenderPass rpScreen = VK_NULL_HANDLE, rpTarget = VK_NULL_HANDLE; std::shared_ptr<void> fxp;   // the weapon effects (nc_world_fx.inl)
-  WorldStats st; int picmip = 0; bool mapFx = true, volumeFog = true, fastSky = false; bool mirrors = true; bool worldless = false; bool gunShown = false; int fogMode = 0; float fogColor[3] = {0, 0, 0}, fogDensity = 0, clearColor[3] = {0, 0, 0};   // worldless: no map, objects only (the runway)
+  WorldStats st; int picmip = 0; bool mapFx = true, volumeFog = true, fastSky = false; bool mirrors = true; bool worldless = false; bool vql = true; bool gunShown = false; int fogMode = 0; float fogColor[3] = {0, 0, 0}, fogDensity = 0, clearColor[3] = {0, 0, 0};   // worldless: no map, objects only (the runway)
   std::string entities;
   // core tables copied out of the first packet
   double mapBounds[6] = {-1000, 0, -1000, 1000, 200, 1000};
@@ -325,7 +326,7 @@ VkPipeline World::Impl::pipelineFor(uint32_t progId, const ObjectState& s) {
   VkPipeline pipe; NC_CK(vkCreateGraphicsPipelines(c.dev, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe)); ++st.pipelines; pipes[key] = {pipe, s}; return pipe;
 }
 
-void World::setSceneSamples(VkRenderPass scenePass, VkSampleCountFlagBits samples) {
+void World::setSceneSamples(VkRenderPass scenePass, VkSampleCountFlagBits samples) { ResourceScope own(&m->owned);
   Impl& w = *m;
   if (samples == w.sceneSamples) return;
   std::vector<std::pair<uint32_t, ObjectState>> used;
@@ -351,6 +352,25 @@ static void passSwitches(const World::Impl& w, uint8_t* slot) {   // the PassBlo
 #include "nc_post.inl"
 
 World::World() : m(new Impl()) {}
+void World::setPhysics(bool vql) {
+  m->vql = vql;
+  if (!m->entities.empty()) setRenderPhysicsVisible(vql);   // a loaded map: shown from the next frame
+}
+bool World::physicsMatters() const {   // an entity with a non-zero notcpm / notvq3: PQL and VQL draw different worlds
+  const std::string& e = m->entities;
+  for (const char* key : {"\"notcpm\"", "\"notvq3\""})
+    for (size_t p = e.find(key); p != std::string::npos; p = e.find(key, p + 1)) {
+      const size_t value = e.find('"', p + strlen(key));
+      if (value != std::string::npos && atoi(e.c_str() + value + 1) != 0) return true;
+    }
+  return false;
+}
+void World::unload() {
+  m->cancelPicmip = true;
+  if (m->picmipJob.valid()) m->picmipJob.wait();
+  if (m->c.dev) { NC_CK(vkDeviceWaitIdle(m->c.dev)); m->owned.release(m->c.dev); }
+  m = std::make_unique<Impl>();
+}
 World::~World() {
   m->cancelPicmip = true;
   if (m->picmipJob.valid()) m->picmipJob.wait();
@@ -359,7 +379,7 @@ const WorldStats& World::stats() const { return m->st; }
 const double* World::mapBounds() const { return m->mapBounds; }
 double World::farPlane() const { return std::max(rc_camera_clips()[1], m->mapFar); }
 
-void World::warmPipelines() {
+void World::warmPipelines() { ResourceScope own(&m->owned);
   Impl& w = *m; w.passSamples = VK_SAMPLE_COUNT_1_BIT;   // the minimap's
   Camera cam{};
   cam.view[0] = cam.view[5] = cam.view[10] = cam.view[15] = 1;
@@ -452,9 +472,9 @@ static void gpuBase(World::Impl& w, const Context& ctx) {
   const uint8_t whitePx[4] = {255, 255, 255, 255}, greyPx[4] = {128, 128, 128, 255}; w.white = makeTexture(ctx, whitePx, 1, 1, false); w.grey = makeTexture(ctx, greyPx, 1, 1, false);
 }
 
-bool World::load(const Context& ctx, const FileSource& fsrc, const std::string& bspRel, const std::string& scriptsFile, const std::string& filesList, VkRenderPass screenPass, const std::string& fixesJson) {
+bool World::load(const Context& ctx, const FileSource& fsrc, const std::string& bspRel, const std::string& scriptsFile, const std::string& filesList, VkRenderPass screenPass, const std::string& fixesJson) { ResourceScope own(&m->owned);
   Impl& w = *m; const auto t0 = std::chrono::steady_clock::now(); w.c = ctx; w.fs = &fsrc; w.rpScreen = screenPass;
-  const auto prog = [&](const char* stage, double f) { if (onProgress) onProgress(stage, f); };
+  const auto prog = [&](const char* stage, double f) { if (onProgress) { ResourceScope hosts(nullptr); onProgress(stage, f); } };
   prog("geometry", 0.02);
   std::vector<uint8_t> bsp, scripts, files;
   int selectedArchive = -1;
@@ -508,6 +528,7 @@ bool World::load(const Context& ctx, const FileSource& fsrc, const std::string& 
     const char* bspName = reinterpret_cast<const char*>(putCore(mapName));
     RC(rc_map_shader_fixes(fixes, (int)fixesJson.size(), bspName, (int)mapName.size()));
     RC(rc_tessellate());
+    setRenderPhysicsMode(w.vql);   // stays set for the batching and the scene below
     const char* fl = (const char*)putCore(files); RC(rc_build_batches_auto(fl, (int)files.size(), w.mapFx ? 1 : 0, (const char*)putCore(entBytes), (int)entBytes.size())); RC(rc_merge_batches());
     RC(rc_world_set_vulkan(1));
     const int nf = rc_map_fog(cap);
@@ -516,6 +537,7 @@ bool World::load(const Context& ctx, const FileSource& fsrc, const std::string& 
     const int prep = rc_world_scene_prepare(fl, (int)files.size(), w.mapFx ? 1 : 0, nullptr, 0); if (prep != 0 && cap > 0) { logf("world scene refused (%d) with %d fog volumes, retrying with fewer", prep, nf); continue; } RC(prep);
     logf("fog volumes: %d", nf); break;
   }
+  setRenderPhysicsVisible(w.vql);   // rc_reset put PQL back
   const int stageFloats = rc_stage_prepare(); rc_mark();
   w.nSurfaces = rc_plan_surface_count();
   const int nb = rc_batch_count(), nv = rc_batch_sizes(1), ni = rc_batch_sizes(2); w.batchW = rc_batch_sizes(0); w.batchRec.assign(rc_batch_records(), rc_batch_records() + (size_t)nb * w.batchW);
@@ -635,7 +657,7 @@ static void recordObject(World::Impl& w, VkCommandBuffer cb, int passSlot, uint3
   ++w.st.objectDraws;
 }
 
-bool World::loadObjectsOnly(const Context& ctx, const FileSource& fsrc, VkRenderPass screenPass) {
+bool World::loadObjectsOnly(const Context& ctx, const FileSource& fsrc, VkRenderPass screenPass) { ResourceScope own(&m->owned);
   Impl& w = *m; w.c = ctx; w.fs = &fsrc; w.rpScreen = screenPass; w.worldless = true;
   if (rc_version() != 4) { logf("render core version %d, this client needs 4", rc_version()); return false; }
   rc_reset(); rc_mark();
@@ -678,25 +700,25 @@ static void recordWorldless(World::Impl& w, VkCommandBuffer cb, VkFramebuffer ma
   w.st.planMs = std::chrono::duration<double, std::milli>(t1 - t0).count(); w.st.recordMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
 }
 
-void World::setFog(int mode, const float linearRgb[3], float density, const float clearSrgb[3]) {
+void World::setFog(int mode, const float linearRgb[3], float density, const float clearSrgb[3]) { ResourceScope own(&m->owned);
   Impl& w = *m; w.fogMode = mode; w.fogDensity = density; for (int k = 0; k < 3; ++k) { w.fogColor[k] = linearRgb[k]; w.clearColor[k] = clearSrgb[k]; }
 }
 
-int World::addBoard(const uint8_t* rgba, int w, int h, double z, double yCentre, double halfW, double halfH, double yaw) {
+int World::addBoard(const uint8_t* rgba, int w, int h, double z, double yCentre, double halfW, double halfH, double yaw) { ResourceScope own(&m->owned);
   Impl& im = *m; if (!im.obj) return -1; return objAddBoard(im, rgba, w, h, z, yCentre, halfW, halfH, yaw);
 }
 
-void World::setMirrors(bool on) { m->mirrors = on; }
-void World::setLoadOptions(int picmip, bool mapFx) { m->wantedPicmip = m->picmip = std::clamp(picmip, 0, 10); m->mapFx = mapFx; }
+void World::setMirrors(bool on) { ResourceScope own(&m->owned); m->mirrors = on; }
+void World::setLoadOptions(int picmip, bool mapFx) { ResourceScope own(&m->owned); m->wantedPicmip = m->picmip = std::clamp(picmip, 0, 10); m->mapFx = mapFx; }
 
-void World::setPicmip(int level) {
+void World::setPicmip(int level) { ResourceScope own(&m->owned);
   level = std::clamp(level, 0, 10);
   if (level == m->wantedPicmip) return;
   m->wantedPicmip = level;
   m->cancelPicmip = true;
 }
 
-void World::refreshPicmip() {
+void World::refreshPicmip() { ResourceScope own(&m->owned);
   Impl& w = *m;
   if (w.picmipJob.valid()) {
     if (w.picmipJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
@@ -764,8 +786,8 @@ void World::refreshPicmip() {
     return std::move(textures);
   });
 }
-void World::setRender(bool sortTranslucent, bool volumeFog, bool fastSky) { Impl& w = *m; w.volumeFog = volumeFog; w.fastSky = fastSky; if (!w.worldless) rc_world_set_sorted(sortTranslucent ? 1 : 0); }
-void World::buildGhostPath(const double* rows, int n) {
+void World::setRender(bool sortTranslucent, bool volumeFog, bool fastSky) { ResourceScope own(&m->owned); Impl& w = *m; w.volumeFog = volumeFog; w.fastSky = fastSky; if (!w.worldless) rc_world_set_sorted(sortTranslucent ? 1 : 0); }
+void World::buildGhostPath(const double* rows, int n) { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj || w.obj->path[1].model < 0) return; World::Impl::Obj& o = *w.obj; o.pathCount = 0; if (n < 2) return;
   std::vector<double> s((size_t)n * 5); for (int i = 0; i < n; ++i) { const double* r = rows + (size_t)i * 14; for (int k = 0; k < 4; ++k) s[(size_t)i * 5 + k] = r[k]; s[(size_t)i * 5 + 4] = r[13] == r[13] ? r[13] : 0.0; }
   double* in = (double*)rc_alloc((int)(s.size() * 8)); if (!in) return; memcpy(in, s.data(), s.size() * 8);
@@ -783,7 +805,7 @@ void World::buildGhostPath(const double* rows, int n) {
   }
   o.pathCount = count; logf("ghost path: %d segments", count);
 }
-void World::drawGhostPath(bool on, int k, double width, double opacity, const double rgb[3], double resW, double resH) {
+void World::drawGhostPath(bool on, int k, double width, double opacity, const double rgb[3], double resW, double resH) { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj || w.obj->path[1].node < 0) return; World::Impl::Obj& o = *w.obj; uint32_t* flags = (uint32_t*)rc_scene_array(A_FLAGS);
   on = on && o.pathCount > 0; const int done = on ? o.pathBefore[(size_t)std::max(0, std::min(k, (int)o.pathBefore.size() - 1))] : 0;
   for (int l = 0; l < 2; ++l) { const World::Impl::Obj::PathLine& L = o.path[l]; const int segs = !on ? 0 : l == 0 ? done : o.pathCount - done;
@@ -791,57 +813,57 @@ void World::drawGhostPath(bool on, int k, double width, double opacity, const do
     L.res[0] = (float)resW; L.res[1] = (float)resH; *L.width = (float)width; *L.opacity = (float)opacity; for (int c = 0; c < 3; ++c) L.diffuse[c] = (float)rgb[c];
     o.models[(size_t)L.model].parts[0].count = (uint32_t)segs * 18; flags[L.node] |= 2u; }
 }
-bool World::spray(const SprayIn& in) { return m->obj && sprayImpl(*m, in); }
-void World::removeSpray(int id) { if (m->obj) sprayRemoveImpl(*m, id); }
-void World::fxMark(int style, const double pos[3], const double normal[3], double radius, bool runway) { if (m->obj) fxMarkImpl(*m, style, pos, normal, radius, runway); }
-void World::fxSparks(const double pos[3], const double normal[3]) { if (m->obj) fxSparksImpl(*m, pos, normal); }
-void World::fxBlast(int weapon, const double pos[3], double radius, const double* normal, bool ghost) { if (m->obj) fxBlastImpl(*m, weapon, pos, radius, normal, ghost); }
-void World::fxProjectile(int id, int weapon, const double pos[3], const double vel[3], bool spawn) { if (m->obj) fxProjectileImpl(*m, id, weapon, pos, vel, spawn); }
-void World::fxProjectileEnd(int id) { if (m->obj) fxProjectileEndImpl(*m, id); }
-void World::fxClearOwnProjectiles() {
+bool World::spray(const SprayIn& in) { ResourceScope own(&m->owned); return m->obj && sprayImpl(*m, in); }
+void World::removeSpray(int id) { ResourceScope own(&m->owned); if (m->obj) sprayRemoveImpl(*m, id); }
+void World::fxMark(int style, const double pos[3], const double normal[3], double radius, bool runway) { ResourceScope own(&m->owned); if (m->obj) fxMarkImpl(*m, style, pos, normal, radius, runway); }
+void World::fxSparks(const double pos[3], const double normal[3]) { ResourceScope own(&m->owned); if (m->obj) fxSparksImpl(*m, pos, normal); }
+void World::fxBlast(int weapon, const double pos[3], double radius, const double* normal, bool ghost) { ResourceScope own(&m->owned); if (m->obj) fxBlastImpl(*m, weapon, pos, radius, normal, ghost); }
+void World::fxProjectile(int id, int weapon, const double pos[3], const double vel[3], bool spawn) { ResourceScope own(&m->owned); if (m->obj) fxProjectileImpl(*m, id, weapon, pos, vel, spawn); }
+void World::fxProjectileEnd(int id) { ResourceScope own(&m->owned); if (m->obj) fxProjectileEndImpl(*m, id); }
+void World::fxClearOwnProjectiles() { ResourceScope own(&m->owned);
   if (!m->obj || !m->fxp) return;
   auto& projs = fxOf(*m).projs;
   while (!projs.empty() && projs.begin()->first < PEER_PROJECTILE_BASE)
     fxProjectileEndImpl(*m, projs.begin()->first);
 }
-void World::fxBeam(const double from[3], const double to[3]) { if (m->obj) fxBeamImpl(*m, from, to); }
-void World::fxHook(const double from[3], const double to[3], double time, bool attached, int slot) { if (m->obj) fxHookImpl(*m, from, to, time, attached, slot); }
-void World::fxHookEnd(int slot) { if (m->obj) fxHookEndImpl(*m, slot); }
-void World::fxUpdate(double dt, const CameraIn& cam) { if (m->obj) fxUpdateImpl(*m, dt, cam); }
-void World::fxSetMarkTime(double seconds) { if (m->obj) fxOf(*m).markTime = seconds; }
+void World::fxBeam(const double from[3], const double to[3]) { ResourceScope own(&m->owned); if (m->obj) fxBeamImpl(*m, from, to); }
+void World::fxHook(const double from[3], const double to[3], double time, bool attached, int slot) { ResourceScope own(&m->owned); if (m->obj) fxHookImpl(*m, from, to, time, attached, slot); }
+void World::fxHookEnd(int slot) { ResourceScope own(&m->owned); if (m->obj) fxHookEndImpl(*m, slot); }
+void World::fxUpdate(double dt, const CameraIn& cam) { ResourceScope own(&m->owned); if (m->obj) fxUpdateImpl(*m, dt, cam); }
+void World::fxSetMarkTime(double seconds) { ResourceScope own(&m->owned); if (m->obj) fxOf(*m).markTime = seconds; }
 
-void World::setShadow(int slot, const double pos[3], const double quat[4], double size, const double u[6]) {
+void World::setShadow(int slot, const double pos[3], const double quat[4], double size, const double u[6]) { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj || slot < 0 || slot >= SHADOWS) return; const Impl::Obj::Shadow& sh = w.obj->shadows[slot]; const int node = sh.node; if (node < 0) return;
   double* p = (double*)rc_scene_array(A_POS); double* q = (double*)rc_scene_array(A_QUAT); double* s = (double*)rc_scene_array(A_SCALE); uint32_t* flags = (uint32_t*)rc_scene_array(A_FLAGS);
   for (int k = 0; k < 3; ++k) p[node * 3 + k] = pos[k]; for (int k = 0; k < 4; ++k) q[node * 4 + k] = quat[k]; s[node * 3] = s[node * 3 + 1] = size; s[node * 3 + 2] = 1; for (int k = 0; k < 6; ++k) *sh.u[k] = (float)u[k]; flags[node] |= 2u;
 }
-void World::hideShadow(int slot) { Impl& w = *m; if (!w.obj || slot < 0 || slot >= SHADOWS) return; const int node = w.obj->shadows[slot].node; if (node >= 0) ((uint32_t*)rc_scene_array(A_FLAGS))[node] &= ~2u; }
+void World::hideShadow(int slot) { ResourceScope own(&m->owned); Impl& w = *m; if (!w.obj || slot < 0 || slot >= SHADOWS) return; const int node = w.obj->shadows[slot].node; if (node >= 0) ((uint32_t*)rc_scene_array(A_FLAGS))[node] &= ~2u; }
 
-int World::addAvatarBody(const float rgb[3], int uniqueId) {
+int World::addAvatarBody(const float rgb[3], int uniqueId) { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj) return -1; const double tint[3] = {rgb[0], rgb[1], rgb[2]};
   const int bm = objAddCoreModel(w, 13, false, 0, nullptr, nullptr, "ghost-body", tint, uniqueId); if (bm < 0) return -1; return objAddNode(w, bm, 160.0, w.obj->models[bm].transparent ? 6 : 1);   // front side only, like the page (QC_PS_* has no two-sided): double sided shows the eyes through the back
 }
-int World::addAvatarGun(int weapon, int uniqueId) {
+int World::addAvatarGun(int weapon, int uniqueId) { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj) return -1; const std::string name = std::to_string(weapon);
   QcPartSpec ps; if (!qc_peer_part_spec(QC_PART_GUN, weapon, &ps)) return -1;
   const int gm = objAddCoreModel(w, 14, false, 0, nullptr, nullptr, name.c_str(), nullptr, uniqueId + 1, ps.flags); if (gm < 0) return -1; return objAddNode(w, gm, 160.0, (ps.flags & QC_PS_TWO_SIDED) ? ((ps.flags & QC_PS_SINGLE_PASS) ? 7 : 2) : 6);
 }
-int World::addAvatarAccessory(const float rgb[3], int uniqueId) {
+int World::addAvatarAccessory(const float rgb[3], int uniqueId) { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj || rc_model_avatar_surface() < 0) return -1; QcPartSpec ps; if (!qc_peer_part_spec(QC_PART_ACCESSORY, uniqueId % 64, &ps)) return -1; const double tint[3] = {rgb[0], rgb[1], rgb[2]}; const std::string id = "avatar-surface-" + std::to_string(uniqueId);
   const auto f = w.obj->modelByFile.find(id); const int am = f != w.obj->modelByFile.end() ? f->second : objModelFromRecord(w, id, id, 1.0, false, false, nullptr, 0, nullptr, nullptr, nullptr, tint, -1, nullptr, {}, ps.flags, true, true);
   if (am < 0) return -1; return objAddNode(w, am, 160.0, (ps.flags & QC_PS_TWO_SIDED) ? ((ps.flags & QC_PS_SINGLE_PASS) ? 7 : 2) : 6);
 }
-int World::addPlate(const uint8_t* rgba, int tw, int th) {
+int World::addPlate(const uint8_t* rgba, int tw, int th) { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj) return -1; const std::vector<float> pos = {-.5f, .5f, 0, .5f, .5f, 0, -.5f, -.5f, 0, .5f, -.5f, 0}, uv = {0, 0, 1, 0, 0, 1, 1, 1}; const std::vector<uint32_t> idx = {0, 2, 1, 1, 2, 3}; const double white[3] = {1, 1, 1};
   const int model = objBasicModel(w, pos, uv, idx, rgba, tw, th, white, 1.0, true); return objAddNode(w, model, 400.0, 2);
 }
-void World::setNodePose(int handle, const double pos[3], const double quat[4], const double scale[3], bool visible) {
+void World::setNodePose(int handle, const double pos[3], const double quat[4], const double scale[3], bool visible) { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj || handle < 0 || handle >= (int)w.obj->insts.size()) return; const int node = w.obj->insts[handle].node;
   double* p = (double*)rc_scene_array(A_POS); double* q = (double*)rc_scene_array(A_QUAT); double* s = (double*)rc_scene_array(A_SCALE); uint32_t* flags = (uint32_t*)rc_scene_array(A_FLAGS);
   for (int k = 0; k < 3; ++k) { p[node * 3 + k] = pos[k]; s[node * 3 + k] = scale[k]; } for (int k = 0; k < 4; ++k) q[node * 4 + k] = quat[k]; if (visible) flags[node] |= 2u; else flags[node] &= ~2u;
 }
-void World::setOpacity(int handle, double opacity) { Impl& w = *m; if (!w.obj || handle < 0 || handle >= (int)w.obj->insts.size()) return; auto& model = w.obj->models[(size_t)w.obj->insts[handle].model]; if (model.opacityPtrs.empty()) { if (model.opacityPtr) *model.opacityPtr = (float)opacity; } else for (float* o : model.opacityPtrs) *o = (float)opacity; }
-int World::addRaceFlag() {
+void World::setOpacity(int handle, double opacity) { ResourceScope own(&m->owned); Impl& w = *m; if (!w.obj || handle < 0 || handle >= (int)w.obj->insts.size()) return; auto& model = w.obj->models[(size_t)w.obj->insts[handle].model]; if (model.opacityPtrs.empty()) { if (model.opacityPtr) *model.opacityPtr = (float)opacity; } else for (float* o : model.opacityPtrs) *o = (float)opacity; }
+int World::addRaceFlag() { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj) return -1; auto& o = *w.obj;
   if (o.raceModels[0] < 0) {
     std::vector<float> pos; std::vector<uint32_t> idx;
@@ -860,14 +882,14 @@ int World::addRaceFlag() {
   const int marker = objAddNode(w, o.raceModels[4], 180, 11); if (marker >= 0) { o.raceWaypoints[h] = marker; ((int32_t*)rc_scene_array(A_RENDER_ORDER))[o.insts[marker].node] = 999; }
   return h;
 }
-void World::setRaceFlag(int handle, const double pos[3], int kind, bool taken, bool expected) {
+void World::setRaceFlag(int handle, const double pos[3], int kind, bool taken, bool expected) { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj || handle < 0 || handle >= (int)w.obj->insts.size()) return; auto& o = *w.obj;
   const int model = o.raceModels[taken ? 3 : std::clamp(kind, 0, 2)]; o.insts[handle].model = model; o.modelOfObjectId[handle] = model;
   const double quat[4] = {0, 0, 0, 1}, scale[3] = {1, 1, 1}; setNodePose(handle, pos, quat, scale, true);
   auto it = o.raceWaypoints.find(handle); if (it != o.raceWaypoints.end()) setNodePose(it->second, pos, quat, scale, expected);
 }
 static bool objParseGlb(const std::vector<uint8_t>& glb) { if (glb.empty()) return false; rc_frame_begin(); const uint8_t* cp = putCore(glb); if (rc_model_parse_glb(cp, (int)glb.size()) < 0) { logf("custom model: %s", rc_model_error()); return false; } return true; }
-int World::addViewWeaponGlb(const std::vector<uint8_t>& glb, double scale) {
+int World::addViewWeaponGlb(const std::vector<uint8_t>& glb, double scale) { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj) return -1; const double* f = rc_fit_standard(scale); if (!f) return -1; const double xf[5] = {f[4], f[0], f[1], f[2], f[3]}; if (!objParseGlb(glb)) return -1;
   return objAddGunNodes(w, "custom-gun-" + std::to_string(w.obj->models.size()), xf);
 }
@@ -906,12 +928,12 @@ static int addPickupNode(World::Impl& w, int model, double radius, uint32_t colo
   return handle;
 }
 
-int World::addObjectGlb(const std::vector<uint8_t>& glb, double size, uint32_t glow) {
+int World::addObjectGlb(const std::vector<uint8_t>& glb, double size, uint32_t glow) { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj || !objParseGlb(glb)) return -1; const std::string id = "custom-object-" + std::to_string(w.obj->models.size()); const int model = objModelFromRecord(w, id, id, size, true); if (model < 0) return -1;
   return addPickupNode(w, model, size * 0.9, glow, true);
 }
 
-int World::addViewWeaponFile(const std::string& glbRel, int fitKind) {
+int World::addViewWeaponFile(const std::string& glbRel, int fitKind) { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj) return -1; return objAddFittedWeapon(w, glbRel, fitKind);
 }
 // the poses the player core handed back, onto the bound nodes
@@ -929,13 +951,13 @@ static void selectClips(World::Impl::Obj& o, int handle) {
   o.clipLoaded = &f->second; const int n = core->restart(); applyClipPoses(f->second, core->out(), n);
 }
 bool World::viewGunAnimatesFire(int handle) const { if (!m->obj) return false; const auto f = m->obj->clips.find(handle); return f != m->obj->clips.end() && f->second.hasFire; }
-void World::viewGunUpdate(int handle, double dt, bool attacking) {
+void World::viewGunUpdate(int handle, double dt, bool attacking) { ResourceScope own(&m->owned);
   if (!m->obj) return; Impl::Obj& o = *m->obj; selectClips(o, handle); if (!o.clipLoaded) return;
   const nc::ClipCore* core = nc::clipCore(); const int n = core->update(dt, attacking ? 1 : 0); applyClipPoses(*o.clipLoaded, core->out(), n);
 }
-void World::viewGunFired(int handle) { if (m->obj && m->obj->clipHandle == handle && m->obj->clipLoaded) nc::clipCore()->fired(); }
-void World::viewGunEmptied(int handle) { if (m->obj && m->obj->clipHandle == handle && m->obj->clipLoaded) nc::clipCore()->emptied(); }
-int World::addViewWeapon(int kind) {
+void World::viewGunFired(int handle) { ResourceScope own(&m->owned); if (m->obj && m->obj->clipHandle == handle && m->obj->clipLoaded) nc::clipCore()->fired(); }
+void World::viewGunEmptied(int handle) { ResourceScope own(&m->owned); if (m->obj && m->obj->clipHandle == handle && m->obj->clipLoaded) nc::clipCore()->emptied(); }
+int World::addViewWeapon(int kind) { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj) return -1;
   const char* rotorName = kind == 1 ? "machinegun-rotor" : kind == 5 ? "gauntlet-rotor" : nullptr;   // the barrel / rotor spins (rc_mg_spin / rc_gauntlet_spin)
   const int model = objAddCoreModel(w, kind, true, rotorName ? 1 : 0, rotorName); if (model < 0) return -1;
@@ -949,7 +971,7 @@ int World::addViewWeapon(int kind) {
   }
   return h;
 }
-void World::spinViewRotors(double dt, bool machinegunFiring, bool gauntletAttacking) {
+void World::spinViewRotors(double dt, bool machinegunFiring, bool gauntletAttacking) { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj) return; double* quat = (double*)rc_scene_array(A_QUAT);
   for (const auto& r : w.obj->rotors) {
     const double a = r.second == 2 ? rc_mg_spin(dt, machinegunFiring ? 1 : 0) : rc_gauntlet_spin(dt, gauntletAttacking ? 1 : 0), s = sin(a / 2), c = cos(a / 2);
@@ -961,7 +983,7 @@ static void eulerXYZToQuat(double x, double y, double z, double q[4]) {
   const double c1 = cos(x / 2), c2 = cos(y / 2), c3 = cos(z / 2), s1 = sin(x / 2), s2 = sin(y / 2), s3 = sin(z / 2);
   q[0] = s1 * c2 * c3 + c1 * s2 * s3; q[1] = c1 * s2 * c3 - s1 * c2 * s3; q[2] = c1 * c2 * s3 + s1 * s2 * c3; q[3] = c1 * c2 * c3 - s1 * s2 * s3;
 }
-void World::hookOrigin(const CameraIn& cam, const double* p, double out[3]) {
+void World::hookOrigin(const CameraIn& cam, const double* p, double out[3]) { ResourceScope own(&m->owned);
   double* b = rc_hook_origin_buffer(); invertRigid(cam.view, b);   // the camera's world matrix
   const bool shown = p[0] != 0;
   if (shown) {   // the grapple model to view: the rig's turn and place, then the model's offset along the rig's z
@@ -973,7 +995,7 @@ void World::hookOrigin(const CameraIn& cam, const double* p, double out[3]) {
   }
   rc_hook_origin(shown ? 1 : 0); for (int k = 0; k < 3; ++k) out[k] = b[32 + k];
 }
-void World::placeViewGun(int heldHandle, const double* p) {
+void World::placeViewGun(int heldHandle, const double* p) { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj) return; const bool visible = p[0] != 0 && heldHandle >= 0;
   double q[4]; eulerXYZToQuat(p[4], p[5], p[6], q); w.gunShown = visible;
   double* pos = (double*)rc_scene_array(A_POS); double* quat = (double*)rc_scene_array(A_QUAT); uint32_t* flags = (uint32_t*)rc_scene_array(A_FLAGS);
@@ -981,12 +1003,12 @@ void World::placeViewGun(int heldHandle, const double* p) {
     for (int k = 0; k < 3; ++k) pos[node * 3 + k] = p[1 + k] + off[k]; for (int k = 0; k < 4; ++k) quat[node * 4 + k] = q[k]; if (visible && h == heldHandle) flags[node] |= 2u; else flags[node] &= ~2u; }
 }
 
-int World::addCoreModel(int kind, double radius) {
+int World::addCoreModel(int kind, double radius) { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj) return -1; const int model = objAddCoreModel(w, kind); if (model < 0) return -1;
   return objAddNode(w, model, radius, 1, 1u | (kind == 16 ? MINIMAP_LAYER : 0u));
 }
 
-void World::setGunGlow(uint32_t mask, double time) {
+void World::setGunGlow(uint32_t mask, double time) { ResourceScope own(&m->owned);
   if (!m->obj) return;
   m->obj->gunGlowMask = mask;
   m->obj->gunGlowTime = (float)fmod(time, 1.0 / 0.35);   // the shader's bands repeat every 1 / 0.35 s
@@ -1014,7 +1036,7 @@ static void recordDraws(World::Impl& w, VkCommandBuffer cb, int i, uint32_t base
   }
 }
 
-void World::record(VkCommandBuffer cb, VkFramebuffer mainFb, int sw, int sh, const CameraIn& cam, double time, const uint8_t* poses, int nPoses, const std::function<void(VkCommandBuffer)>& overlay) {
+void World::record(VkCommandBuffer cb, VkFramebuffer mainFb, int sw, int sh, const CameraIn& cam, double time, const uint8_t* poses, int nPoses, const std::function<void(VkCommandBuffer)>& overlay) { ResourceScope own(&m->owned);
   if (m->worldless) { recordWorldless(*m, cb, mainFb, sw, sh, cam, time, overlay); return; }
   Impl& w = *m; const auto t0 = std::chrono::steady_clock::now(); ++w.frameStamp; w.st.worldDraws = 0; w.st.objectDraws = 0;
   if (w.obj) sprayPoses(w, poses, nPoses);
@@ -1079,7 +1101,7 @@ void World::record(VkCommandBuffer cb, VkFramebuffer mainFb, int sw, int sh, con
 
 bool World::recordMinimap(VkCommandBuffer cb, int wPixels, int hPixels, const float box[4],
                           const QcMinimapOut& view, double playerY, double minY,
-                          double time, const uint8_t* poses, int nPoses, VkQueryPool timestamps) {
+                          double time, const uint8_t* poses, int nPoses, VkQueryPool timestamps) { ResourceScope own(&m->owned);
   const int x = (int)std::lround(box[0]), y = (int)std::lround(box[1]);
   const int bw = (int)std::lround(box[2]), bh = (int)std::lround(box[3]);
   const int left = std::max(0, x), top = std::max(0, y);
@@ -1151,7 +1173,7 @@ bool World::recordMinimap(VkCommandBuffer cb, int wPixels, int hPixels, const fl
 
 // ---- the !showtriggers overlay (interface 8): rc_trigger_overlay's model record as scene nodes, one per mesh, on the transparent single-sided class 6; fills and edges (line segments) at the core's render orders (rc_trigger_order),
 // so the core's sort draws them after the world's translucent surfaces. Built hidden; nothing in it moves.
-bool World::buildTriggerOverlay(const std::string& fixes, const std::string& name, bool vql, bool runway) {
+bool World::buildTriggerOverlay(const std::string& fixes, const std::string& name, bool vql, bool runway) { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj) return false; Impl::Obj& o = *w.obj;
   if (!o.trig.empty()) {   // the previous overlay (a mode change): its nodes, buffers and label images go; descriptor sets and material blocks are kept for the next one
     vkDeviceWaitIdle(w.c.dev);
@@ -1176,13 +1198,13 @@ bool World::buildTriggerOverlay(const std::string& fixes, const std::string& nam
   logf("trigger overlay: %d fill meshes, %d edge meshes, %.1f MB of label images (%s)", fills, edges, (double)texBytes / 1048576.0, o.trigShown ? "shown" : "hidden");
   return true;
 }
-void World::showTriggerOverlay(bool on) {
+void World::showTriggerOverlay(bool on) { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj || w.obj->trigShown == on) return; w.obj->trigShown = on; uint32_t* flags = (uint32_t*)rc_scene_array(A_FLAGS);
   for (int h : w.obj->trig) { const int node = w.obj->insts[(size_t)h].node; if (on) flags[node] |= 2u; else flags[node] &= ~2u; }
 }
 
 int World::addPickup(uint32_t weapon, const std::string& glbRel, const char* icons, double size,
-                     uint32_t marker, uint32_t glow, double radius, double stretch) {
+                     uint32_t marker, uint32_t glow, double radius, double stretch) { ResourceScope own(&m->owned);
   Impl& w = *m;
   if (!w.obj) return -1;
   auto& cache = w.obj->modelByFile;
@@ -1224,7 +1246,7 @@ int World::addPickup(uint32_t weapon, const std::string& glbRel, const char* ico
   }
   return addPickupNode(w, model, radius * std::max(1.0, stretch), glow, false);
 }
-void World::setObject(int handle, const double pos[3], double yaw, bool visible, double glowOffsetY) {
+void World::setObject(int handle, const double pos[3], double yaw, bool visible, double glowOffsetY) { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj || handle < 0 || handle >= (int)w.obj->insts.size()) return; const auto& inst = w.obj->insts[handle]; const int node = inst.node;
   double* p = (double*)rc_scene_array(A_POS); double* q = (double*)rc_scene_array(A_QUAT); uint32_t* flags = (uint32_t*)rc_scene_array(A_FLAGS);
   for (int k = 0; k < 3; ++k) p[node * 3 + k] = pos[k];

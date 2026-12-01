@@ -2,8 +2,8 @@
   "interfaceVersion": 12,
   "files": {
     "render_core.h": {
-      "sha256": "7ddc3a4839f8164cc7b80cf1e6f99998820c36f799536b668a2325e61f3853a4",
-      "surface": "b89ded0236b9bbd17153fdf66842164069131089b7b47af2eb122ee0c2b9dc11"
+      "sha256": "bc1eaa5269da861bc57ea21eb8bc238d78466dbb12e5c708634503792d45916b",
+      "surface": "e65d8506803309d1381f9c574cb81db5beff3a3436ee4043f7fe69e08bdd1b1e"
     },
     "text_api.h": {
       "sha256": "e7228f206cb0a5d6715ac15ba0ef023b423410fdbe5a1cdca02c4efdd1c0776a",

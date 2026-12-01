@@ -31,6 +31,12 @@ static decltype(&qc_ses_hud) g_hud = nullptr;
 static decltype(&qc_ses_hud_keys) g_hudKeys = nullptr;
 static int (*g_raceFlags)(RaceFlag*, int) = nullptr;
 int raceFlags(RaceFlag* out, int capacity) { return g_raceFlags ? g_raceFlags(out, capacity) : 0; }
+static decltype(&rc_set_physics_mode) g_physicsMode = nullptr;
+bool renderPhysicsSupported() { return g_physicsMode != nullptr; }
+static decltype(&rc_set_physics_visible) g_physicsVisible = nullptr;
+bool renderPhysicsInstant() { return g_physicsMode && g_physicsVisible; }
+void setRenderPhysicsMode(bool vql) { if (g_physicsMode) g_physicsMode(g_physicsVisible ? 3 : vql ? 2 : 1); }
+void setRenderPhysicsVisible(bool vql) { if (renderPhysicsInstant()) g_physicsVisible(vql ? 2 : 1); }
 static long long g_build = 0;
 static constexpr size_t kMaxCoreBytes = 64 * 1024 * 1024;
 #if defined(NC_WINDOWS)
@@ -136,6 +142,8 @@ bool loadCore(const std::vector<std::string>& dirs, const std::string& devPath, 
     g_hud = reinterpret_cast<decltype(g_hud)>(symbol("qc_ses_hud"));
     g_hudKeys = reinterpret_cast<decltype(g_hudKeys)>(symbol("qc_ses_hud_keys"));
     g_raceFlags = reinterpret_cast<decltype(g_raceFlags)>(symbol("qc_ses_race_flags"));
+    g_physicsMode = reinterpret_cast<decltype(g_physicsMode)>(symbol("rc_set_physics_mode"));
+    g_physicsVisible = reinterpret_cast<decltype(g_physicsVisible)>(symbol("rc_set_physics_visible"));
     CoreNet net;
     net.in = reinterpret_cast<decltype(net.in)>(symbol("qc_ses_net_in"));
     net.out = reinterpret_cast<decltype(net.out)>(symbol("qc_ses_net_out"));

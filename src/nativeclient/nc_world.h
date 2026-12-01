@@ -59,6 +59,9 @@ class World {
   int addObjectGlb(const std::vector<uint8_t>& glb, double size, uint32_t glow);   // /custompickup
   void setLoadOptions(int picmip, bool mapFx);   // r_picmip, r_mapFx: read by load()
   void setPicmip(int level);
+  bool physicsMatters() const;   // the loaded map's brush models differ between PQL and VQL
+  void unload();   // frees the GPU side and every handle; load() again afterwards (settings and objects are the caller's to set again; onProgress stays)
+  void setPhysics(bool vql);   // which physics version is shown: before load(), or on a loaded map when renderPhysicsInstant() (else unload and load again)
   void refreshPicmip();   // render thread, after the previous frame's fence and before recording
   void setRender(bool sortTranslucent, bool volumeFog, bool fastSky);   // r_sortTranslucent, r_volumeFog, r_fastSky: any time after load
   // cg_ghostPath: the ghost's route as two lines (ghost-path.js). Build once per track (rows = stride 14: t x y z ... teleport counter in 13); draw every frame (no allocation). k = the sample the ghost is at; resW / resH in layout pixels.

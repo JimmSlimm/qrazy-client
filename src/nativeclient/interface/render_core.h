@@ -22,6 +22,8 @@ int rc_packet_len(void);
 int rc_layout(int what);   /* struct sizes, for a consumer to assert against its own copy of frame_packet.hpp */
 /* resident world visibility (cl_wasmrender phase C): load once per map, then one call per frame */
 const uint32_t* rc_shader_infos(const char* files, int files_len, int map_fx);   /* after rc_bsp_load + rc_parse_scripts: {flags, cull} per BSP shader (batches.hpp ShaderBatchInfo), decided by the core; null on failure */
+void rc_set_physics_mode(int mode);   /* before rc_build_batches_auto: 0 = none (default), 1 = PQL, 2 = VQL, 3 = both (rc_set_physics_visible picks); entities with a non-zero notcpm (PQL) / notvq3 (VQL) are not drawn, not movers, not portals. Sticky until set again */
+void rc_set_physics_visible(int mode);   /* 1 = PQL, 2 = VQL: the mode a world built with mode 3 shows from the next frame plan on; any time after rc_world_scene_prepare, no allocation or rebuild; PQL until called, rc_reset clears it. This export present = mode 3 works */
 int rc_build_batches_auto(const char* files, int files_len, int map_fx, const char* ents, int ents_len);   /* rc_shader_infos + movers / triggers from the entity text + rc_build_batches in one call; 0 or a negative error */
 int rc_world_scene_prepare(const char* files, int files_len, int map_fx, const double* sweeps, int n_sweeps);   /* after rc_build_batches_auto + rc_merge_batches: one material per batch + the culling instances; sweeps: n x 7 doubles {model, rest xyz, end xyz} of the sliding movers; call before rc_mark */
 int rc_frame_objects(const uint8_t* camera, double time, const uint8_t* poses, int n_poses, int include_static, uint32_t layer_mask, int root);   /* one frame of play: rc_world_frame's packet + the object list, see FRAME-PACKET.md "Frame list" */
@@ -38,6 +40,7 @@ int rc_mirror_aperture(const double* in, const double* pos, int count, double* o
 int rc_minimap_camera(const double* in, uint8_t* out);   /* in = {cx, cz, S, minY, maxY, clipY} (the map's box and the clip height), out = a fp::Camera (440 bytes): the orthographic top-down camera of the minimap bake, for rc_world_frame; returns the byte count or -1 */
 /* Scene axes (+Y up). Writes a 440-byte fp::Camera with GL clip depth and CAM_NO_PVS to an 8-byte-aligned buffer. Returns 440 or -1. */
 int rc_minimap_live_camera(const struct QcMinimapOut* view, double playerY, double minY, uint8_t* out);
+uint8_t* rc_minimap_live_scratch(void);   /* a static 8-byte-aligned buffer holding a QcMinimapOut followed by a fp::Camera, for rc_minimap_live_camera */
 const float* rc_lights_block(void);   /* the std140 LightBlock (480 bytes) of the last rc_lights_pack */
 int rc_vulkan_attribute_count(void);   /* the Vulkan dialect's vertex inputs in AttributeBit order */
 int rc_vulkan_attribute(int i, int what);   /* what: 0 the AttributeBit, 1 the float count, 2 the locations taken */

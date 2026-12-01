@@ -1,6 +1,18 @@
 {
   "releases": [
     {
+      "version": "0.6.12",
+      "date": "2026-12-01",
+      "added": [],
+      "changed": [],
+      "fixed": [
+        "Native matches: In PQL and VQL, maps no longer show map models that belong to the other physics mode.",
+        "Native spectator POV: The map now matches the watched player's PQL or VQL mode in first person.",
+        "Windows native matches: A late reply from the previous match no longer ends a newly started one, which could bring back the menu music.",
+        "Linux: Attempted fix for flicker when entering and leaving the menu in fullscreen."
+      ]
+    },
+    {
       "version": "0.6.11",
       "date": "2026-12-01",
       "added": [],
