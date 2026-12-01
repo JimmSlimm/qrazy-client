@@ -201,6 +201,13 @@
     },
     clear() { hideInformation(); informationSnapshot = null; }
   };
+  // Temporary Tab diagnostics: a native view Tab press logs why no board opened (the game swallows these errors).
+  let informationError = '';
+  for (const name of ['report', 'setHeld']) {
+    const call = information[name];
+    information[name] = value => { try { call(value); } catch (error) { informationError = `${name}: ${error?.message}`; throw error; } };
+  }
+  window.__qrazyTabDiag = () => { const error = informationError; informationError = ''; return {held: informationHeld, error}; };
   window.addEventListener('keyup', event => { if (event.code === 'Tab') hideInformation(); }, true);
   window.addEventListener('blur', () => { if (window.__qtcOn !== true) hideInformation(); });
   window.addEventListener('pagehide', information.clear);

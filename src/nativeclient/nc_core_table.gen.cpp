@@ -77,6 +77,7 @@ static const char* const kCoreFunctions[] = {
   "qc_sim_item_count",
   "qc_sim_item",
   "qc_sim_item_visible",
+  "qc_view_items",
   "qc_sim_hud",
   "qc_sim_cgaz",
   "qc_sim_trail",
@@ -528,6 +529,7 @@ static int (*p_qc_sim_poses)(uint8_t* out, int capacityBytes);
 static int (*p_qc_sim_item_count)(void);
 static int (*p_qc_sim_item)(int index, QcItem* out);
 static int (*p_qc_sim_item_visible)(int index);
+static int (*p_qc_view_items)(int vql, int strafe, int hook, const int32_t* takenEntities, int takenCount, QcViewItem* out, int capacity);
 static void (*p_qc_sim_hud)(QcHud* out);
 static int (*p_qc_sim_cgaz)(QcCgaz* out);
 static int (*p_qc_sim_trail)(float* out_xz, int maxPoints);
@@ -966,6 +968,7 @@ int qc_sim_poses(uint8_t* out, int capacityBytes) { return p_qc_sim_poses(out, c
 int qc_sim_item_count(void) { return p_qc_sim_item_count(); }
 int qc_sim_item(int index, QcItem* out) { return p_qc_sim_item(index, out); }
 int qc_sim_item_visible(int index) { return p_qc_sim_item_visible(index); }
+int qc_view_items(int vql, int strafe, int hook, const int32_t* takenEntities, int takenCount, QcViewItem* out, int capacity) { return p_qc_view_items(vql, strafe, hook, takenEntities, takenCount, out, capacity); }
 void qc_sim_hud(QcHud* out) { p_qc_sim_hud(out); }
 int qc_sim_cgaz(QcCgaz* out) { return p_qc_sim_cgaz(out); }
 int qc_sim_trail(float* out_xz, int maxPoints) { return p_qc_sim_trail(out_xz, maxPoints); }
@@ -1411,6 +1414,7 @@ bool bindCoreTable(void* library, std::string& missing, bool bind) {
     {"qc_sim_item_count", (void**)&p_qc_sim_item_count},
     {"qc_sim_item", (void**)&p_qc_sim_item},
     {"qc_sim_item_visible", (void**)&p_qc_sim_item_visible},
+    {"qc_view_items", (void**)&p_qc_view_items},
     {"qc_sim_hud", (void**)&p_qc_sim_hud},
     {"qc_sim_cgaz", (void**)&p_qc_sim_cgaz},
     {"qc_sim_trail", (void**)&p_qc_sim_trail},

@@ -4,7 +4,7 @@ parser=argparse.ArgumentParser(description='Prepare an unsigned Linux candidate 
 parser.add_argument('--workspace',required=True);parser.add_argument('--dependencies',required=True)
 parser.add_argument('--version',required=True);parser.add_argument('--sequence',required=True,type=int)
 parser.add_argument('--notes-file',help='Finalized release notes; replaces the packaged CHANGES.txt')
-parser.add_argument('--native-core',type=pathlib.Path,help='Linux interface-12 core to bundle as the startup fallback')
+parser.add_argument('--native-core',type=pathlib.Path,help='Linux core to bundle as the startup fallback')
 parser.add_argument('--native-core-manifest',type=pathlib.Path,help='Publisher manifest for the bundled Linux core')
 args=parser.parse_args()
 assert re.fullmatch(r'(0|[1-9][0-9]{0,5})[.](0|[1-9][0-9]{0,5})[.](0|[1-9][0-9]{0,5})',args.version) and args.sequence>0
@@ -21,10 +21,11 @@ if native or args.native_core or args.native_core_manifest:
  manifest=json.loads(args.native_core_manifest.read_text())
  platform=manifest['files']['linux-x64']
  core_build=manifest['build']
- if (manifest['interfaceVersion']!=12 or type(core_build) is not int or not 1<=core_build<10**15
+ interface=json.loads((source.parent/'nativeclient/interface/manifest.json').read_text())['interfaceVersion']
+ if (manifest['interfaceVersion']!=interface or type(core_build) is not int or not 1<=core_build<10**15
      or args.native_core.suffix!='.so' or args.native_core.stat().st_size!=platform['size']
      or sha(args.native_core)!=platform['sha256']):
-  parser.error('The bundled Linux core must match its interface-12 manifest entry')
+  parser.error('The bundled Linux core must match its interface-%d manifest entry'%interface)
 target=out/('Qrazy-SDLCEF-linux-x64-'+args.version);target.mkdir() # Refuse rebuilding a used/prepared candidate.
 runtime=target/'runtime';runtime.mkdir();control=target/'updater';control.mkdir()
 cef=pathlib.Path((old/'cef-path.txt').read_text().strip())

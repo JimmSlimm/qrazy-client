@@ -1,6 +1,16 @@
 {
   "releases": [
     {
+      "version": "0.6.13",
+      "date": "2026-12-01",
+      "added": [],
+      "changed": [],
+      "fixed": [
+        "Native spectator POV: Floor items are now shown as the watched player sees them.",
+        "Native matches: Releasing Tab while chat or the console is open now closes the scoreboard."
+      ]
+    },
+    {
       "version": "0.6.12",
       "date": "2026-12-01",
       "added": [],

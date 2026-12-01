@@ -110,6 +110,7 @@ bool Input::keyScan(int scan, bool down, bool repeat, int64_t at) {
       SDL_SCANCODE_GRAVE;
 #endif
   const bool boxOpen = textState.load() != 0;
+  if (!down && tfKeyOf(scan) == TF_KEY_TAB) tabEdge = 2;   // a Tab held while chat / console opened must still close the scoreboard
   if (textKey && (boxOpen || scan == BACKQUOTE)) {   // the core's text field: every key while it is open (the state also covers an Escape held down), and the console key always
     const bool isDown = std::find(typeDown_.begin(), typeDown_.end(), scan) != typeDown_.end();
     if (boxOpen && down && isDown && !repeat) return true;   // the same press twice (two raw-input routes)

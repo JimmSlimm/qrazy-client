@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define QC_INTERFACE_VERSION 12   // 12: qc_sim_trail_push / qc_sim_trail_clear for followed players; 11: the hub wire codec and peer table; 10: qc_dry_cues; 9: dry shot queries; 8: trigger overlay
+#define QC_INTERFACE_VERSION 13   // 13: qc_view_items; 12:qc_sim_trail_push / qc_sim_trail_clear for followed players; 11: the hub wire codec and peer table; 10: qc_dry_cues; 9: dry shot queries; 8: trigger overlay
 
 #ifdef __cplusplus
 extern "C" {
@@ -268,6 +268,11 @@ int qc_sim_poses(uint8_t* out, int capacityBytes);   // fills out and returns th
 int qc_sim_item_count(void);
 int qc_sim_item(int index, QcItem* out);   // item spot `index` (the id the sim's item-visibility events carry); 0 = no such spot
 int qc_sim_item_visible(int index);   // local sim visibility now: 1 visible, 0 hidden or invalid index
+// The loaded map's item spots as a load with this physics (vql) / weapon set (strafe) / hook mode would have them: for drawing a watched player's floor items. Reads only; the live sim is not touched.
+// takenEntities: the entity indices of the watched player's "world" message ("it"[k][0]); takenCount < 0: no world message yet. visible 0: listed there, or an item with a targetname (not present until brought in).
+// out = NULL with capacity 0 returns the count; -1 on invalid arguments or a short buffer; 0 with no map loaded. World axes.
+typedef struct QcViewItem { double pos[3]; char classname[48]; int32_t visible, reserved; } QcViewItem;   // 80 bytes
+int qc_view_items(int vql, int strafe, int hook, const int32_t* takenEntities, int takenCount, QcViewItem* out, int capacity);
 
 void qc_sim_hud(QcHud* out);   // call after a tick. Version 3 adds the weapon state: weaponInHand = the weapon id drawn now, selected = the weapon the player wants (a switch is under way when they differ), weaponState 0 ready / 1 firing / 2 dropping / 3 raising, cooldownMs = milliseconds until the weapon can fire or the switch finishes. Weapon ids are the game's (game-rules.js WP_*: 1 gauntlet, 2 machinegun, 3 shotgun, 4 grenade launcher, 5 rocket, 7 railgun, 8 plasma, 9 BFG, 10 grappling hook). barAmmo / barOwned are indexed by the HUD weapon bar slot, as before.
 

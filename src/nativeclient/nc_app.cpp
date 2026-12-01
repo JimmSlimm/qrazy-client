@@ -496,7 +496,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     if (optHasPos) memcpy(eye, optPos, sizeof eye); if (optHasYaw) yaw0 = optYaw;
   }
   // ---- the simulation
-  struct Pickup { int handle, index; double pos[3]; }; std::vector<Pickup> pickups;
+  struct Pickup { int handle, index; double pos[3]; bool visible; }; std::vector<Pickup> pickups;
   std::map<std::string, std::vector<int>> pickupHandles;
   static_assert(sizeof(QcCameraInput) == 264 && offsetof(QcCameraInput, mode) == 184);
   static_assert(sizeof(QcCamera) == 168 && offsetof(QcCamera, gun) == 104 &&
@@ -554,12 +554,27 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         file.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") != std::string::npos) return {};
     return "assets/models/" + file;
   };
+  // spectator POV: the floor items are the followed player's (their mode's spots, their taken list), not the local sim's
+  int viewItems = -1; bool viewItemsDirty = false;   // -1 own items, else vql | strafe << 1 | hook << 2
+  std::vector<int32_t> watchedTaken; int watchedTakenFollow = 0;   // the entities of the last "world" message and whose it was
   const auto syncPickups = [&] {
     if (!haveWorld) return;
     for (const Pickup& pickup : pickups) world.setObject(pickup.handle, pickup.pos, 0, false);
     pickups.clear();
     std::map<std::string, size_t> used;
-    for (const auto& spot : sim.items()) {
+    struct Spot { int index; double pos[3]; std::string classname; bool visible; };
+    std::vector<Spot> spots;
+    if (viewItems < 0) {
+      for (const auto& s : sim.items()) spots.push_back({s.index, {s.pos[0], s.pos[1], s.pos[2]}, s.classname, true});
+    } else {
+      const bool known = watchedTakenFollow == followN;
+      const int vql = viewItems & 1, strafe = (viewItems >> 1) & 1, hook = (viewItems >> 2) & 1, taken = known ? int(watchedTaken.size()) : -1;
+      const int count = qc_view_items(vql, strafe, hook, watchedTaken.data(), taken, nullptr, 0);
+      std::vector<QcViewItem> rows(count > 0 ? count : 0);
+      if (count > 0 && qc_view_items(vql, strafe, hook, watchedTaken.data(), taken, rows.data(), count) == count)
+        for (const QcViewItem& r : rows) spots.push_back({-1, {r.pos[0], r.pos[1], r.pos[2]}, r.classname, r.visible != 0});
+    }
+    for (const auto& spot : spots) {
       const auto visual = pickupVisuals.find(spot.classname);
       if (visual == pickupVisuals.end()) continue;
       const auto& row = visual->second;
@@ -572,8 +587,9 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         handles.push_back(handle);
       }
       const int handle = handles[next++];
-      pickups.push_back({handle, spot.index, {spot.pos[0], spot.pos[1], spot.pos[2]}});
-      world.setObject(handle, spot.pos, 0, sim.itemVisible(spot.index));
+      const bool visible = spot.index < 0 ? spot.visible : sim.itemVisible(spot.index);
+      pickups.push_back({handle, spot.index, {spot.pos[0], spot.pos[1], spot.pos[2]}, visible});
+      world.setObject(handle, spot.pos, 0, visible);
     }
     nc::logf("pickups: %zu placed", pickups.size());
   };
@@ -634,7 +650,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   const auto resetPickupSpins = [&] {
     spins.clear();
     spins.reserve(pickups.size() + CUSTOM_ITEMS);
-    for (const Pickup& pk : pickups) addSpin(pk.pos, sim.itemVisible(pk.index));
+    for (const Pickup& pk : pickups) addSpin(pk.pos, pk.index < 0 ? pk.visible : sim.itemVisible(pk.index));
     for (const CustomItem& item : customItems) addSpin(item.pos);
   };
   customItems.reserve(CUSTOM_ITEMS);
@@ -803,6 +819,14 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           if (!trailRun.empty() && state != "finished" && (state != trailRun || (state == "running" && t < previous - 0.1))) qc_sim_trail_clear();
           trailRun = state; trailRunTime = t; trailRunAt = now; const nc::J* paused = message.get("p"); trailRunPaused = paused && paused->t == nc::J::Bool && paused->b;
         }
+        if ((bits & QC_NET_FOLLOW_STATE) && followN > 0 && message.str("type") == "world" && nc::isFollowedSender(followN, message.str("id"))) {
+          if (const nc::J* it = message.get("it"); it && it->t == nc::J::Arr && it->a.size() <= 2048) {
+            watchedTaken.clear();
+            for (const nc::J& e : it->a)
+              if (e.t == nc::J::Arr && !e.a.empty() && e.a[0].t == nc::J::Num && e.a[0].n >= 0 && e.a[0].n < 65536) watchedTaken.push_back(int32_t(e.a[0].n));
+            watchedTakenFollow = followN; viewItemsDirty = true;
+          }
+        }
         if (watchedSound) {
           nc::watchedSound(message, followN);
         } else if ((bits & QC_NET_FOLLOW_STATE) && message.str("type") == "keys") {
@@ -824,6 +848,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       if (netGeneration != hub.generation()) {
         netGeneration = hub.generation();
         watchedGlow = 0; watchedGlowFollow = 0;
+        watchedTakenFollow = 0; viewItemsDirty = true;
         followClockBoundary = nc::qpcNow();
         ghostClock = {};
         if (traceFollowHud) nc::logf("follow HUD clock cleared: hub generation %u", netGeneration);
@@ -1200,6 +1225,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           }
           if (followN != n) {
             watchedGlow = 0; watchedGlowFollow = 0;
+            watchedTakenFollow = 0; viewItemsDirty = true;
             qc_sim_trail_clear(); trailRun.clear();
             // HUD deltas and sim ops drain separately. Keep a clock received after this follow op.
             followClockBoundary = std::max(followClockBoundary, message.receivedAt);
@@ -1336,7 +1362,21 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       hub.state(ws);
     }
     if (followN > 0 && qc_peer_pose(followN, &followPose)) haveFollow = true;
-    if (syncRenderPhysics()) { syncPickups(); resetPickupSpins(); buildTriggers(); }
+    {
+      const bool physicsChanged = syncRenderPhysics();
+      int want = followN > 0 ? viewItems : -1;   // between players, or no sample yet: keep what is shown
+      QcPeerInfo info{};
+      if (followN > 0 && haveFollow && qc_peer_info(followPose.slot, &info) && info.number == followN) {
+        const bool hook = info.wm ? info.wm == 'h' : optHook, strafe = info.wm ? info.wm != 'w' : optHook || optWeaponS;
+        want = int(info.phys ? info.phys == 2 : !optPql) | int(strafe) << 1 | int(hook) << 2;
+      }
+      const bool modeChanged = want != viewItems;
+      viewItems = want;
+      if (physicsChanged || modeChanged || (viewItemsDirty && viewItems >= 0)) syncPickups();
+      if (physicsChanged || modeChanged) resetPickupSpins();
+      if (physicsChanged) buildTriggers();
+      viewItemsDirty = false;
+    }
     if (followN > 0 && haveFollow) { for (int k = 0; k < 3; ++k) { cur.pos[k] = followPose.pos[k]; cur.vel[k] = followPose.vel[k]; } cur.crouched = followPose.crouched != 0; g_input.yaw = followPose.yaw; g_input.pitch = followPose.pitch; qc_sim_trail_push(cur.pos[0], cur.pos[2]); }   // the camera, speedometer and minimap are the followed player's
     if (sharedMatch) nc::matchHud(sessionHud);
     if (haveNet && sharedMatch) {
@@ -1422,7 +1462,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         }
       }
       for (size_t i = 0; i < pickups.size(); ++i)
-        spins[i].visible = sim.itemVisible(pickups[i].index);
+        spins[i].visible = pickups[i].index < 0 ? pickups[i].visible : sim.itemVisible(pickups[i].index);
       qc_ses_items(composeTime, itemsAt < 0 ? 0 : std::min(0.1, composeTime - itemsAt), spins.data(), (int)spins.size()); itemsAt = composeTime;
       const auto placeItem = [&](int handle, const double pos[3], const QcItemSpin& it) { const double p[3] = {pos[0], it.y, pos[2]}; world.setObject(handle, p, it.yaw, it.visible != 0, it.baseY - it.y); };
       for (size_t i = 0; i < pickups.size(); ++i) placeItem(pickups[i].handle, pickups[i].pos, spins[i]);
