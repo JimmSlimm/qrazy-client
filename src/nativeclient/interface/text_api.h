@@ -211,6 +211,7 @@ enum { TEXT_ANIM_SHIFT = 28 };
    lines added or dropped keep a scrolled-up view where it was) and handles the pointer for selection and the fold heads. The selected text is returned PLAIN; only the clipboard write is the host's.
    Everything is in the frame's layout pixels. The text model of the input line stays with the host (text_hud_input / text_hud_selection). */
 enum { LV_F_MONO = 1, LV_F_FOLD_HEAD = 2 };
+enum { LV_F_LINKS = 4 /* a click (no drag) on this entry raises TF_EV_LINK: the '|'-separated segment under the pointer, plain text */ };   /* added in interface 2026-12-02 (additive) */
 void     text_lv_clear(uint32_t view);
 void     text_lv_config(uint32_t view, uint32_t width_px, uint32_t height_px, uint32_t size_id, uint32_t style, uint32_t gap_px, uint32_t max_entries);   /* style: text flags (2 bold, 4 mono); max_entries <= 512: older ones are dropped */
 int32_t  text_lv_append(uint32_t view, const uint8_t* utf8, uint32_t len, uint32_t rgba, uint32_t flags, uint32_t group);   /* flags LV_F_*; group 1..255 = a member of a foldable block (the LV_F_FOLD_HEAD entry of the same group is its head); returns the entry's sequence number, -1 bad view */
@@ -243,6 +244,21 @@ uint32_t text_hud_ql_speedo(uint32_t fb_width, uint32_t fb_height, uint32_t mode
    utf8 / len: the bubble's text (UTF-8, at most 512 bytes), given when it changes; len 0 keeps the last one. Fixed pixel sizes (not the HUD scale), layer 3, drawn as solid triangles / rectangles + wrapped text: no image to load.
    His box (for a client that wants to dismiss him by a click) is text_hud_box(HUD_BOX_CLIPPY). Returns 1 = a glyph was over budget. */
 uint32_t text_hud_clippy(uint32_t fb_width, uint32_t fb_height, double shown_ms, const uint8_t* utf8, uint32_t len);
+
+/* THE TAB SCREEN (additive, 2026-12-02): the hold-Tab information board is decided here, not by the client. The page reports its information snapshot (information-overlay.js, layoutVersion 3) as JSON; the core formats it
+   (header line, WR cards, rows per category, "0.000 vs WR" colours, spectators, footer) and lays the panel out into the list: layer 4 panel, 5 rows / rules, 6 text. Limits: 64 players, 64 groups, 64 spectators, 6 cards; unknown values show as "—".
+   The game owns eligibility (when Tab may open) and ordering (which category / row comes first); the core only formats and lays out what it is given, and the board draws only while the host says Tab is down.
+   text_tab_set_json: the snapshot object, or the wrapper {"held": bool, "snap": {...}} (snap absent = only the held flag changed); 1 = understood, 0 = rejected (the board stays as it was). A wasm host writes the JSON to text_tab_input() (cap bytes) first.
+   text_tab_set_held(0) always hides; text_tab_clear = map / session teardown (hide + forget). text_tab_set_clock: the footer's right-hand time in the user's locale (the host formats it). text_tab_state: bit 0 held, bit 1 snapshot known.
+   text_tab_draw(fb_w, fb_h): between text_hud_begin and text_hud_finish, last (it is the top layer); returns 0 when nothing is shown, 1 = a glyph was over budget (call again next frame). */
+uint32_t text_tab_set_json(const uint8_t* utf8, uint32_t len);
+uint8_t* text_tab_input(void);
+uint32_t text_tab_input_cap(void);
+void     text_tab_set_held(uint32_t held);
+void     text_tab_clear(void);
+void     text_tab_set_clock(const uint8_t* utf8, uint32_t len);
+uint32_t text_tab_state(void);
+uint32_t text_tab_draw(uint32_t fb_width, uint32_t fb_height);
 
 /* a mouse click in an input line: the caret byte offset nearest to x_px pixels from the text's left edge (add the scroll text_hud_input applied: caret_x returned there = caret - scroll). Left-to-right text. */
 uint32_t text_caret_from_x(const uint8_t* utf8, uint32_t len, uint32_t size_id, uint32_t style, int32_t x_px);
@@ -320,6 +336,7 @@ void     text_tf_caret_rect(float* out4);                      /* x, y, w, h of 
 typedef struct TextFieldEvent { uint32_t type, a, b, len; } TextFieldEvent;   /* 16 bytes */
 enum { TF_EV_OPENED = 1 /* a = mode */, TF_EV_CLOSED = 2 /* a = mode, b = reason: 1 submit 2 escape 3 toggle key 4 close button 5 superseded 6 host */, TF_EV_SUBMIT = 3 /* a = mode, the bytes = the line, UTF-8, NOT trimmed */,
        TF_EV_CLIPBOARD_SET = 4 /* the bytes = the text to put on the clipboard */, TF_EV_PASTE_REQUEST = 5 /* the host reads its clipboard and calls text_tf_paste */, TF_EV_ESCAPE_RELEASED = 6 /* the Escape that closed the box was released: the host may re-grab the mouse */, TF_EV_FONT_WANTED = 7 /* a = 1: the console's monospace face is needed (first open only) */ };
+enum { TF_EV_LINK = 8 /* a = mode, the bytes = the clicked LV_F_LINKS segment, UTF-8 (additive) */ };
 uint32_t text_tf_poll(TextFieldEvent* out);                    /* pops the next event: 1, or 0 when empty; its bytes (len of them) are at text_tf_event_bytes() until the next input call or poll that queues an event */
 const uint8_t* text_tf_event_bytes(void);
 uint32_t text_tf_draw(uint32_t fb_width, uint32_t fb_height, double now_ms);   /* the whole box on layer 3 in the order drawLogView + the input box did (draw list byte-equal to hud-log.mjs); state 0 returns 0 at once; call where text_lv_draw is called today (between text_hud_el_frame_part 0 and 1); 1 = a glyph was over budget. The caret blinks from now_ms */

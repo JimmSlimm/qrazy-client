@@ -21,18 +21,11 @@ struct HudNumbers {
   int weaponInHand = 0, selected = 0, weaponState = 0; double cooldownMs = 0;   // the sim's weapon state: the weapon id drawn now, the wanted one, 0 ready / 1 firing / 2 dropping / 3 raising, ms to ready
 };
 
-// The hold-Tab information board (the page's qrazyDesktop.information snapshot, layout 3), reduced to what is drawn.
-struct ScoreRow { std::string name, pb, best, ping, pbCmp, bestCmp; bool you = false, watching = false; };   // name: QL colour codes, "#n " number and clan tag already joined
-struct ScoreGroup { std::string label; std::vector<ScoreRow> rows; };
-struct ScoreCard { std::string title, time, name; bool active = false; };
-struct Scoreboard { bool held = false; std::string map, info, notice, footer; std::vector<ScoreCard> cards; std::vector<ScoreGroup> groups; std::vector<std::string> spectators; };
-// json: {"held":bool,"snap":{...}} from the host bridge. Returns false when it cannot be read. Keeps the last snapshot when only `held` changes.
-bool parseScoreboard(const std::string& json, Scoreboard& board);
-
 // The core text field (text_tf_*, CORE-TEXT-FIELD-DESIGN.md 4.2): chat, team chat and the console. Keys come from the render thread's raw input; characters and IME text from the host window's message thread (queued).
 namespace tf {
 void setJsOut(void (*f)(const char* js));            // where the page messages (qrazyNativeTextState / qrazyNativeTextSubmit / qrazyNativeTextEscapeReleased) go: a script for the hidden page
-void queueChar(uint32_t codepoint);                  // any thread: WM_CHAR (surrogates already combined) / the toolkit's text input
+void noteKeyDown(int scan);                          // render thread: a key went down (the opener of a box: characters typed after it are kept until it opens)
+void queueChar(uint32_t codepoint);                 // any thread: WM_CHAR (surrogates already combined) / the toolkit's text input
 void queueCommit(const std::string& utf8);           // any thread: an IME result
 void queuePreedit(const std::string& utf8, uint32_t curFrom, uint32_t curTo, uint32_t ulFrom, uint32_t ulTo);   // any thread: the IME composition (byte offsets); empty ends it
 uint32_t key(uint32_t tfKey, uint32_t mods, bool down, uint32_t hostId);   // render thread: TF_R_* bits (1 = consumed); the events it queued are handled
@@ -92,8 +85,10 @@ class Hud {
   void setSpeedometer(uint32_t mode, double maxSpeed);   // "speedometer": 0 off, 1-3 QL cg_speedometer styles (the engine draws them), 4 the Qrazy one (part of the core HUD)
   void setPlayerHudView(bool playing, bool following);
   void setCgaz(bool on, const void* state136, double yawDeg, double fovX, double ypos, uint32_t flags);
-  // The information board drawn over the HUD while board.held is true; nullptr or not held = nothing.
-  void setBoard(const Scoreboard* board);
+  // The hold-Tab information board is the core's (text_tab_*): the page's JSON, the held flag (0 always hides) and a clear (render thread). It is drawn by prepare, last.
+  void tabSetJson(const std::string& json, bool tabDown);
+  void tabSetHeld(bool held);
+  void tabClear();
   // The log views: the open chat box (view 0) and the console (view 1) are the engine's scrollable, selectable text views. The page's operations arrive in order (render thread): 'c' clear, 'a' append (text, rgba, flags, group), 'r' repeat (n), 'p' pop, 'g' collapse (group, n = collapsed).
   void logOp(int view, char op, const std::string& text, uint32_t rgba, uint32_t flags, uint32_t group, uint32_t n);
   // The mouse on the open text field (chat box / console): queued from any thread, applied in prepare through text_tf_pointer. kind: 0 down, 1 move, 2 up (double / triple clicks are counted here); px / py in framebuffer pixels. wheel: notches (+1 = up, towards older lines).

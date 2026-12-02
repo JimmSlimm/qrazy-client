@@ -1,6 +1,22 @@
 {
   "releases": [
     {
+      "version": "0.7.0",
+      "date": "2026-12-02",
+      "added": [
+        "Native client: map lists in chat (!unplayed, !randommap, !mylast) are clickable."
+      ],
+      "changed": [
+        "Native matches: the Tab scoreboard is now drawn by the game core with the same look; unknown values show a dash."
+      ],
+      "fixed": [
+        "Native matches: recent chat lines are wide enough for tables like !overalltop.",
+        "Native matches: fast typing right after opening chat or the console no longer drops the first character.",
+        "Native spectator view: the followed player's gun fire animation plays on every shot for all weapons.",
+        "Native client: the timer behind the menu shows your running time instead of 00:00.000."
+      ]
+    },
+    {
       "version": "0.6.14",
       "date": "2026-12-01",
       "added": [

@@ -41,7 +41,7 @@ struct Hud::Impl {
   VkDescriptorSetLayout setLayout = VK_NULL_HANDLE; VkPipelineLayout layout = VK_NULL_HANDLE; VkPipeline pipes[3] = {}; VkDescriptorPool pool = VK_NULL_HANDLE; VkSampler sampLinear = VK_NULL_HANDLE, sampNearest = VK_NULL_HANDLE;
   Buf vb, stage; std::map<uint32_t, VkDescriptorSet> texSets; std::vector<Image> images;
   std::map<uint32_t, hud::GlyphDef> defs; struct Page { Image img; bool ready = false; }; std::map<uint32_t, Page> pages;
-  std::vector<std::vector<uint8_t>> fonts; float uiScale = 1.f; std::string chat; bool chatHistory = false; Scoreboard board; bool boardOn = false; bool cgazOn = false; uint8_t cgazState[136] = {};
+  std::vector<std::vector<uint8_t>> fonts; float uiScale = 1.f; std::string chat; bool chatHistory = false; bool cgazOn = false; uint8_t cgazState[136] = {};
   struct ElHit { std::vector<std::array<float, 4>> rects; std::vector<std::string> links; };
   float clippyRect[4] = {}; bool clippyOn = false; double clippyMs = -1; std::string clippyText; bool clippyTextNew = false;   // Clippy: the page's state; the rect (layout px) the core drew him in, under hitMu
   std::mutex hitMu; std::map<int, ElHit> hits;   // the clickable elements: the flagged runs (layout px) and the page's link addresses (element 16)
@@ -58,7 +58,6 @@ struct Hud::Impl {
   std::string pausedHint;
   std::string timerStatus; double conHeight = 0.5, conOpacity = 0.9, conScale = 1.0;
   TextHudLayout hudLayout;
-  void drawBoard(int W, int H);
   std::vector<HudDraw> draws; const uint8_t* cur = nullptr; uint32_t curBytes = 0; uint32_t serial = 0; bool haveSerial = false; uint32_t nVerts = 0;
 
   void registerTexture(uint32_t id, const Image& im, bool nearest);
@@ -152,12 +151,15 @@ void Hud::setClippy(double ms, const std::string& text) { std::lock_guard<std::m
 bool Hud::hitClippy(double px, double py) { Impl& h = *m; const float x = (float)(px / h.uiScale), y = (float)(py / h.uiScale); std::lock_guard<std::mutex> lk(h.hitMu); const float* r = h.clippyRect; return r[2] > 0 && x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]; }
 void Hud::setTimerStatus(const std::string& text) { m->timerStatus = text; }
 void Hud::setConsoleLook(double height, double opacity, double scale) { m->conHeight = std::min(1.0, std::max(0.1, height)); m->conOpacity = std::min(1.0, std::max(0.0, opacity)); m->conScale = std::min(3.0, std::max(0.5, scale)); }
-void Hud::setBoard(const Scoreboard* b) { if (b && b->held) { m->board = *b; m->boardOn = true; } else m->boardOn = false; }
 
 // ---- the core text field (text_tf_*): the chat box, team chat and the console. Every core call is on the render thread; the host window's thread only queues characters / IME text.
 namespace tf {
 static std::atomic<uint32_t> g_state{0}; static void (*g_js)(const char*) = nullptr;
-struct In { int kind; uint32_t cp; std::string s; uint32_t a, b, c, d; };   // kind 0 char, 1 commit, 2 preedit
+static int64_t nowMs() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+struct In { int kind; uint32_t cp; std::string s; uint32_t a, b, c, d; int64_t t = 0; };   // kind 0 char, 1 commit, 2 preedit; t = when it arrived (ms)
+static std::atomic<int64_t> g_downAt[512];   // when each key last went down (ms): the opener of a box
+static std::vector<In> g_held;   // characters that arrived while no box was open: replayed when a box opens from a key pressed before them
+void noteKeyDown(int scan) { if (scan >= 0 && scan < 512) g_downAt[scan] = nowMs(); }
 static std::mutex g_mu; static std::vector<In> g_in; static std::mutex g_caretMu; static float g_caret[4] = {};
 void setJsOut(void (*f)(const char*)) { g_js = f; }
 static const char* modeName(uint32_t m) { return m == TF_CHAT ? "chat" : m == TF_TEAM ? "team" : m == TF_CONSOLE ? "console" : ""; }
@@ -167,9 +169,9 @@ static std::string jsString(const std::string& t) {   // a JS / JSON string lite
   return r + "\"";
 }
 static void emit(const std::string& js) { if (g_js) g_js(js.c_str()); }
-void queueChar(uint32_t cp) { std::lock_guard<std::mutex> lk(g_mu); if (g_in.size() < 1024) g_in.push_back({0, cp, std::string(), 0, 0, 0, 0}); }
-void queueCommit(const std::string& u) { std::lock_guard<std::mutex> lk(g_mu); if (g_in.size() < 1024) g_in.push_back({1, 0, u, 0, 0, 0, 0}); }
-void queuePreedit(const std::string& u, uint32_t a, uint32_t b, uint32_t c, uint32_t d) { std::lock_guard<std::mutex> lk(g_mu); if (g_in.size() < 1024) g_in.push_back({2, 0, u, a, b, c, d}); }
+void queueChar(uint32_t cp) { std::lock_guard<std::mutex> lk(g_mu); if (g_in.size() < 1024) g_in.push_back({0, cp, std::string(), 0, 0, 0, 0, nowMs()}); }
+void queueCommit(const std::string& u) { std::lock_guard<std::mutex> lk(g_mu); if (g_in.size() < 1024) g_in.push_back({1, 0, u, 0, 0, 0, 0, nowMs()}); }
+void queuePreedit(const std::string& u, uint32_t a, uint32_t b, uint32_t c, uint32_t d) { std::lock_guard<std::mutex> lk(g_mu); if (g_in.size() < 1024) g_in.push_back({2, 0, u, a, b, c, d, nowMs()}); }
 void setCaret(float x, float y, float w, float h) { std::lock_guard<std::mutex> lk(g_caretMu); g_caret[0] = x; g_caret[1] = y; g_caret[2] = w; g_caret[3] = h; }
 void caretRect(float out[4]) { std::lock_guard<std::mutex> lk(g_caretMu); for (int i = 0; i < 4; ++i) out[i] = g_caret[i]; }
 uint32_t state() { return g_state.load(); }
@@ -181,6 +183,7 @@ void flushEvents() {   // poll to empty after every input call: the page learns 
       case TF_EV_OPENED: logf("text field: opened (%s)", modeName(ev.a)); emit(std::string("window.qrazyNativeTextState&&window.qrazyNativeTextState({open:true,mode:\"") + modeName(ev.a) + "\",reason:0})"); break;
       case TF_EV_CLOSED: logf("text field: closed (%s, reason %u)", modeName(ev.a), ev.b); emit(std::string("window.qrazyNativeTextState&&window.qrazyNativeTextState({open:false,mode:\"") + modeName(ev.a) + "\",reason:" + std::to_string(ev.b) + "})"); break;
       case TF_EV_SUBMIT: { const std::string t((const char*)text_tf_event_bytes(), ev.len); emit(std::string("window.qrazyNativeTextSubmit&&window.qrazyNativeTextSubmit({mode:\"") + modeName(ev.a) + "\",text:" + jsString(t) + "})"); break; }
+      case TF_EV_LINK: { const std::string t((const char*)text_tf_event_bytes(), ev.len); emit(std::string("window.qrazyNativeChatLink&&window.qrazyNativeChatLink({text:") + jsString(t) + "})"); break; }   // a click on a LV_F_LINKS chat line: the page resolves the map and votes
       case TF_EV_CLIPBOARD_SET: setClipboardText(std::string((const char*)text_tf_event_bytes(), ev.len)); break;
       case TF_EV_PASTE_REQUEST: { const std::string c = getClipboardText(); text_tf_paste((const uint8_t*)c.data(), (uint32_t)c.size()); break; }
       case TF_EV_ESCAPE_RELEASED: emit("window.qrazyNativeTextEscapeReleased&&window.qrazyNativeTextEscapeReleased()"); break;
@@ -189,15 +192,39 @@ void flushEvents() {   // poll to empty after every input call: the page learns 
   }
   g_state = text_tf_state();
 }
-uint32_t key(uint32_t tfKey, uint32_t mods, bool down, uint32_t hostId) { const uint32_t r = text_tf_key((hostId << 8) | (tfKey & 0xFF), mods, down ? 1u : 0u); flushEvents(); return r; }
-bool open(uint32_t mode, uint32_t hostId) { text_tf_open(mode, hostId); flushEvents(); return (g_state.load() & (TF_STATE_CHAT | TF_STATE_TEAM | TF_STATE_CONSOLE)) != 0; }
+static int64_t g_openerFrom = -1, g_openerSet = 0;   // the opener's own character (typed with the key that opened the box) is dropped, never the characters typed after it, even while the opener is still held
+static void armOpener(uint32_t hostId) { g_openerFrom = (hostId > 0 && hostId <= 512) ? g_downAt[hostId - 1].load() - 80 : -1; g_openerSet = nowMs(); }
+static void feed(const In& e) {
+  if (e.kind == 0 && g_openerFrom >= 0) { const bool fresh = nowMs() - g_openerSet < 500; const bool own = e.t >= g_openerFrom; if (!fresh || own) g_openerFrom = -1; if (fresh && own) return; }
+  if (e.kind == 0) text_tf_char(e.cp); else if (e.kind == 1) text_tf_commit((const uint8_t*)e.s.data(), (uint32_t)e.s.size()); else text_tf_preedit((const uint8_t*)e.s.data(), (uint32_t)e.s.size(), e.a, e.b, e.c, e.d);
+  flushEvents();
+}
+uint32_t key(uint32_t tfKey, uint32_t mods, bool down, uint32_t hostId) {
+  const bool closedDown = down && !text_tf_state();   // the core's own suppress-until-key-up would also drop fast characters typed while the opener is held: the opener is told to the core as no key
+  const uint32_t r = text_tf_key(((closedDown ? 0u : hostId) << 8) | (tfKey & 0xFF), mods, down ? 1u : 0u); flushEvents();
+  if (closedDown && text_tf_state()) armOpener(hostId);
+  return r;
+}
+bool open(uint32_t mode, uint32_t hostId) {
+  text_tf_open(mode, 0); flushEvents();
+  const bool opened = (g_state.load() & (TF_STATE_CHAT | TF_STATE_TEAM | TF_STATE_CONSOLE)) != 0;
+  std::vector<In> held; held.swap(g_held);
+  if (opened) {
+    armOpener(hostId);   // typed fast right after the opener: nothing is lost
+    const int64_t from = hostId > 0 && hostId <= 512 ? g_downAt[hostId - 1].load() - 80 : nowMs() + 1;
+    for (const In& e : held) if (e.t >= from) feed(e);
+  }
+  return opened;
+}
 void close(uint32_t reason) { text_tf_close(reason); flushEvents(); }
-void reset() { { std::lock_guard<std::mutex> lk(g_mu); g_in.clear(); } if (text_tf_state()) text_tf_close(6); flushEvents(); }
+void reset() { { std::lock_guard<std::mutex> lk(g_mu); g_in.clear(); } g_held.clear(); if (text_tf_state()) text_tf_close(6); flushEvents(); }
 void frame(double dtMs) {
   std::vector<In> in; { std::lock_guard<std::mutex> lk(g_mu); in.swap(g_in); }
+  const int64_t now = nowMs();
+  g_held.erase(std::remove_if(g_held.begin(), g_held.end(), [now](const In& e) { return now - e.t > 1000; }), g_held.end());
   for (const In& e : in) {
-    if (e.kind == 0) text_tf_char(e.cp); else if (e.kind == 1) text_tf_commit((const uint8_t*)e.s.data(), (uint32_t)e.s.size()); else text_tf_preedit((const uint8_t*)e.s.data(), (uint32_t)e.s.size(), e.a, e.b, e.c, e.d);
-    flushEvents();
+    if (!text_tf_state()) { if (g_held.size() < 64) g_held.push_back(e); continue; }   // closed: kept a second for a box about to open
+    feed(e);
   }
   if (g_state.load()) { text_tf_tick(dtMs); flushEvents(); }
   g_state = text_tf_state();
@@ -238,64 +265,24 @@ void Hud::Impl::pumpLog() {   // the mouse on the open text field: text_tf_point
   }
 }
 
-// The information board (information-overlay.js layout 3; the page's DOM version is bridge-production.js renderInformation): a centred panel with the map line, the six record cards, the player table by category and the spectators.
-static uint32_t col(uint32_t r, uint32_t g, uint32_t b, uint32_t a = 255) { return r | g << 8 | b << 16 | a << 24; }
-void Hud::Impl::drawBoard(int W, int H) {
-  const float s = std::max(0.8f, std::min(2.f, (float)H / 1080.f)); const Scoreboard& b = board;
-  const uint32_t szTitle = text_size_for_px((uint32_t)(26 * s + .5f)), szRow = text_size_for_px((uint32_t)(16 * s + .5f)), szSmall = text_size_for_px((uint32_t)(14 * s + .5f));
-  const float pw = std::min((float)W - 48 * s, 1200 * s), pad = 24 * s, iw = pw - 2 * pad, rowH = 40 * s, groupH = 34 * s;
-  const float cardsH = b.cards.empty() ? 0.f : 84 * s, headH = 76 * s, tailH = 76 * s;
-  const float maxH = (float)H - 16 * s;
-  float need = 2 * pad + headH + cardsH + tailH + (b.notice.empty() ? 0.f : 40 * s);
-  size_t shown = 0; for (const ScoreGroup& g : b.groups) { if (need + groupH + rowH > maxH) break; need += groupH; for (size_t i = 0; i < g.rows.size() && need + rowH <= maxH; ++i) { need += rowH; ++shown; } }
-  const float px = ((float)W - pw) / 2, py = std::max(8 * s, ((float)H - need) / 2);
-  text_hud_rect(4, px, py, pw, need, col(0x0b, 0x14, 0x24, 0xf5));
-  const uint32_t gold = col(0xfb, 0xbf, 0x24), dim = col(0x9e, 0xaf, 0xc5), soft = col(0xc3, 0xcf, 0xdf), white = 0xFFFFFFFFu;
-  const float bw = 2 * s; text_hud_rect(5, px, py, pw, bw, gold); text_hud_rect(5, px, py + need - bw, pw, bw, gold); text_hud_rect(5, px, py, bw, need, gold); text_hud_rect(5, px + pw - bw, py, bw, need, gold);
-  auto text = [&](float x, float y, uint32_t ha, uint32_t sz, uint32_t rgba, const std::string& t) { if (!t.empty()) text_hud_lines(6, x, y, ha, 0, sz, rgba, 0, 0, (const uint8_t*)t.data(), (uint32_t)t.size(), 0); };
-  const float x0 = px + pad; float y = py + pad;
-  text(x0, y, 0, szTitle, gold, b.map); y += 38 * s;
-  text(x0, y, 0, szRow, soft, b.info); y += headH - 38 * s;
-  if (!b.cards.empty()) {   // six cards across (the page: grid of 6)
-    const float gap = 8 * s, cw = (iw - gap * 5) / 6;
-    for (size_t i = 0; i < b.cards.size() && i < 6; ++i) { const ScoreCard& c = b.cards[i]; const float cx = x0 + (float)i * (cw + gap);
-      text_hud_rect(5, cx, y, cw, 70 * s, c.active ? col(0x1d, 0x25, 0x35) : col(0x15, 0x22, 0x38));
-      if (c.active) { text_hud_rect(6, cx, y, cw, 2 * s, col(0x8a, 0x7a, 0x45)); text_hud_rect(6, cx, y + 68 * s, cw, 2 * s, col(0x8a, 0x7a, 0x45)); }
-      text(cx + 9 * s, y + 6 * s, 0, szSmall, gold, c.title); text(cx + 9 * s, y + 24 * s, 0, szRow, white, c.time); text(cx + 9 * s, y + 46 * s, 0, szSmall, col(0xb8, 0xc8, 0xdc), c.name); }
-    y += cardsH;
-  }
-  if (!b.notice.empty()) { text(x0, y, 0, szRow, soft, b.notice); y += 40 * s; }
-  const float cn = x0 + 12 * s, cpb = x0 + iw * 0.68f - 12 * s, cbest = x0 + iw * 0.90f - 12 * s, cping = x0 + iw - 12 * s;
-  size_t left = shown; bool first = true;
-  for (const ScoreGroup& g : b.groups) {
-    if (!left) break;
-    text_hud_rect(5, x0, y, iw, groupH, col(0x19, 0x26, 0x3a)); text(cn, y + 6 * s, 0, szRow, gold, g.label);
-    if (first) { text(cpb, y + 8 * s, 2, szSmall, dim, "PB"); text(cbest, y + 8 * s, 2, szSmall, dim, "Session best"); text(cping, y + 8 * s, 2, szSmall, dim, "Ping"); first = false; }
-    y += groupH;
-    for (const ScoreRow& r : g.rows) {
-      if (!left) break; --left;
-      if (r.you || r.watching) text_hud_rect(5, x0, y, iw, rowH, col(0x1d, 0x25, 0x35));
-      text_hud_rect(5, x0, y + rowH - 1, iw, 1, col(0x26, 0x35, 0x4b));
-      text(cn, y + 6 * s, 0, szRow, white, r.name); text(cpb, y + 6 * s, 2, szRow, white, r.pb); text(cbest, y + 6 * s, 2, szRow, white, r.best); text(cping, y + 6 * s, 2, szRow, white, r.ping);
-      auto cmp = [&](float x, const std::string& c) { if (c.empty()) return; text(x, y + 24 * s, 2, szSmall, c[0] == '-' ? col(0x86, 0xef, 0xac) : c[0] == '+' ? col(0xfc, 0xa5, 0xa5) : soft, c + " vs WR"); };
-      cmp(cpb, r.pbCmp); cmp(cbest, r.bestCmp);
-      y += rowH;
-    }
-  }
-  const float fy = py + need - tailH + 6 * s; text_hud_rect(5, x0, fy - 6 * s, iw, 1, col(0x40, 0x51, 0x6a));
-  std::string sp; for (size_t i = 0; i < b.spectators.size(); ++i) { if (i) sp += "   ^7"; sp += b.spectators[i]; }
-  text(x0, fy + 4 * s, 0, szSmall, dim, "SPECTATORS:"); text(x0 + 110 * s, fy + 2 * s, 0, szRow, white, sp.empty() ? "None" : sp);
-  text(x0, fy + 34 * s, 0, szSmall, dim, b.footer);
-  {   // the browser footer's right-hand clock: new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}), the user's own locale, redrawn every frame
-    char tb[64] = {};
+// The hold-Tab information board is the render core's (text_tab_*): the host forwards the page's JSON, the held flag and the footer clock, and draws the panel last.
+static void tabClockTick() {   // the footer's right-hand time (the user's locale): handed to the core only when the minute changes
+  static long long lastMin = -1; const long long min = (long long)time(nullptr) / 60; if (min == lastMin) return; lastMin = min;
+  char tb[64] = {};
 #if defined(NC_WINDOWS)
-    wchar_t w[64] = {}; if (GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, nullptr, nullptr, w, 64) > 0) WideCharToMultiByte(CP_UTF8, 0, w, -1, tb, (int)sizeof tb, nullptr, nullptr);
+  wchar_t w[64] = {}; if (GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, nullptr, nullptr, w, 64) > 0) WideCharToMultiByte(CP_UTF8, 0, w, -1, tb, (int)sizeof tb, nullptr, nullptr);
 #else
-    time_t now = time(nullptr); struct tm lt; localtime_r(&now, &lt); strftime(tb, sizeof tb, "%H:%M", &lt);
+  time_t now = time(nullptr); struct tm lt; localtime_r(&now, &lt); strftime(tb, sizeof tb, "%H:%M", &lt);
 #endif
-    text(x0 + iw, fy + 34 * s, 2, szSmall, dim, tb);
-  }
+  text_tab_set_clock((const uint8_t*)tb, (uint32_t)strlen(tb));
 }
+void Hud::tabSetJson(const std::string& json, bool tabDown) {   // tabDown: Tab is physically down, so a "held:false" the page sends mid-hold (its blur / key-up handlers) is ignored; Tab-up closes it
+  const bool was = (text_tab_state() & 1u) != 0;
+  text_tab_set_json((const uint8_t*)json.data(), (uint32_t)json.size());
+  if (tabDown && was && !(text_tab_state() & 1u)) text_tab_set_held(1);
+}
+void Hud::tabSetHeld(bool held) { text_tab_set_held(held ? 1u : 0u); }
+void Hud::tabClear() { text_tab_clear(); }
 uint32_t Hud::listBytes() const { return m->curBytes; }
 uint32_t Hud::drawCount() const { return (uint32_t)m->draws.size(); }
 
@@ -517,7 +504,7 @@ void Hud::prepare(VkCommandBuffer cb, int W, int H, const HudNumbers& n) {
     if (h.conHeight != h.tfCfgH || h.conOpacity != h.tfCfgO || h.conScale != h.tfCfgS) { h.tfCfgH = h.conHeight; h.tfCfgO = h.conOpacity; h.tfCfgS = h.conScale; text_tf_config(-1, -1, 0, 0, 0, h.conHeight, h.conOpacity, h.conScale); }   // on change only; the chat box keeps its default place and size
     if (st & (TF_STATE_CHAT | TF_STATE_TEAM | TF_STATE_CONSOLE)) text_tf_draw((uint32_t)W, (uint32_t)H, nowMs());
     if (!(st & (TF_STATE_CHAT | TF_STATE_TEAM | TF_STATE_CONSOLE)) && !h.chat.empty()) {   // the chat feed: bottom-left at 36 / 90, at most 640 px wide (half the window minus 170), the last lines in white / green
-      const float s = 1.f; const float left = 36 * s, bottom = (float)H - 90 * s; const uint32_t width = (uint32_t)std::max(60.f, std::min(640.f * s, (float)W / 2.f - 170.f * s));
+      const float s = 1.f; const float left = 36 * s, bottom = (float)H - 90 * s; const uint32_t width = (uint32_t)std::max(60.f, std::min(720.f * s, (float)W - 72.f * s));   // a bit wider than the open chat box (640), so wide tables such as !overalltop wrap the same in both
       const uint32_t sz = text_size_for_px((uint32_t)(16 * s + .5f)); const uint8_t* ct = (const uint8_t*)h.chat.data(); const uint32_t cn = (uint32_t)h.chat.size();
       if (h.chatHistory) {   // +chat held (hud-feed.mjs, ch.history): the same lines in a dark box, as tall as its wrapped lines (at most 440 px), padding 6 x 10, drawn with the same call inside it
         const float hw = (float)width; text_lv_config(0, 100, 100, sz, 0, 3, 200); const uint32_t lh = text_lv_line_height(0);
@@ -541,7 +528,7 @@ void Hud::prepare(VkCommandBuffer cb, int W, int H, const HudNumbers& n) {
       for (uint32_t i = 0; i < nr; ++i) { const float* r = rb + 6 * (i + 1); if (((uint32_t)r[4]) & 512u) eh.rects.push_back({r[0], r[1], r[2], r[3]}); }
       if (eh.rects.empty() && eh.links.empty()) h.hits.erase(el); }
   }
-  if (h.boardOn) h.drawBoard(W, H);
+  tabClockTick(); text_tab_draw((uint32_t)W, (uint32_t)H);   // last: the top layer
   const uint32_t bytes = text_hud_finish(); if (!bytes) return;
   h.cur = text_hud_out(); h.curBytes = bytes; h.apply(cb, h.cur, bytes);
 }

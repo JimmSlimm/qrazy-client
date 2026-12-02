@@ -416,6 +416,14 @@ static const char* const kCoreFunctions[] = {
   "text_lv_draw",
   "text_hud_ql_speedo",
   "text_hud_clippy",
+  "text_tab_set_json",
+  "text_tab_input",
+  "text_tab_input_cap",
+  "text_tab_set_held",
+  "text_tab_clear",
+  "text_tab_set_clock",
+  "text_tab_state",
+  "text_tab_draw",
   "text_caret_from_x",
   "text_hud_cgaz",
   "text_caret_x26",
@@ -869,6 +877,14 @@ static uint32_t (*p_text_lv_tick)(uint32_t view, double dt_ms);
 static uint32_t (*p_text_lv_draw)(uint32_t view, float left, float top, uint32_t width_px, uint32_t height_px, uint32_t size_id, uint32_t style, uint32_t gap_px, uint32_t sel_rgba, uint32_t layer);
 static uint32_t (*p_text_hud_ql_speedo)(uint32_t fb_width, uint32_t fb_height, uint32_t mode, double speed, double max, double now_ms);
 static uint32_t (*p_text_hud_clippy)(uint32_t fb_width, uint32_t fb_height, double shown_ms, const uint8_t* utf8, uint32_t len);
+static uint32_t (*p_text_tab_set_json)(const uint8_t* utf8, uint32_t len);
+static uint8_t* (*p_text_tab_input)(void);
+static uint32_t (*p_text_tab_input_cap)(void);
+static void (*p_text_tab_set_held)(uint32_t held);
+static void (*p_text_tab_clear)(void);
+static void (*p_text_tab_set_clock)(const uint8_t* utf8, uint32_t len);
+static uint32_t (*p_text_tab_state)(void);
+static uint32_t (*p_text_tab_draw)(uint32_t fb_width, uint32_t fb_height);
 static uint32_t (*p_text_caret_from_x)(const uint8_t* utf8, uint32_t len, uint32_t size_id, uint32_t style, int32_t x_px);
 static void (*p_text_hud_cgaz)(const TextCgazState* state);
 static int32_t (*p_text_caret_x26)(const uint8_t* utf8, uint32_t len, uint32_t size_id, uint32_t style, uint32_t caret_byte);
@@ -1309,6 +1325,14 @@ uint32_t text_lv_tick(uint32_t view, double dt_ms) { return p_text_lv_tick(view,
 uint32_t text_lv_draw(uint32_t view, float left, float top, uint32_t width_px, uint32_t height_px, uint32_t size_id, uint32_t style, uint32_t gap_px, uint32_t sel_rgba, uint32_t layer) { return p_text_lv_draw(view, left, top, width_px, height_px, size_id, style, gap_px, sel_rgba, layer); }
 uint32_t text_hud_ql_speedo(uint32_t fb_width, uint32_t fb_height, uint32_t mode, double speed, double max, double now_ms) { return p_text_hud_ql_speedo(fb_width, fb_height, mode, speed, max, now_ms); }
 uint32_t text_hud_clippy(uint32_t fb_width, uint32_t fb_height, double shown_ms, const uint8_t* utf8, uint32_t len) { return p_text_hud_clippy(fb_width, fb_height, shown_ms, utf8, len); }
+uint32_t text_tab_set_json(const uint8_t* utf8, uint32_t len) { return p_text_tab_set_json(utf8, len); }
+uint8_t* text_tab_input(void) { return p_text_tab_input(); }
+uint32_t text_tab_input_cap(void) { return p_text_tab_input_cap(); }
+void text_tab_set_held(uint32_t held) { p_text_tab_set_held(held); }
+void text_tab_clear(void) { p_text_tab_clear(); }
+void text_tab_set_clock(const uint8_t* utf8, uint32_t len) { p_text_tab_set_clock(utf8, len); }
+uint32_t text_tab_state(void) { return p_text_tab_state(); }
+uint32_t text_tab_draw(uint32_t fb_width, uint32_t fb_height) { return p_text_tab_draw(fb_width, fb_height); }
 uint32_t text_caret_from_x(const uint8_t* utf8, uint32_t len, uint32_t size_id, uint32_t style, int32_t x_px) { return p_text_caret_from_x(utf8, len, size_id, style, x_px); }
 void text_hud_cgaz(const TextCgazState* state) { p_text_hud_cgaz(state); }
 int32_t text_caret_x26(const uint8_t* utf8, uint32_t len, uint32_t size_id, uint32_t style, uint32_t caret_byte) { return p_text_caret_x26(utf8, len, size_id, style, caret_byte); }
@@ -1756,6 +1780,14 @@ bool bindCoreTable(void* library, std::string& missing, bool bind) {
     {"text_lv_draw", (void**)&p_text_lv_draw},
     {"text_hud_ql_speedo", (void**)&p_text_hud_ql_speedo},
     {"text_hud_clippy", (void**)&p_text_hud_clippy},
+    {"text_tab_set_json", (void**)&p_text_tab_set_json},
+    {"text_tab_input", (void**)&p_text_tab_input},
+    {"text_tab_input_cap", (void**)&p_text_tab_input_cap},
+    {"text_tab_set_held", (void**)&p_text_tab_set_held},
+    {"text_tab_clear", (void**)&p_text_tab_clear},
+    {"text_tab_set_clock", (void**)&p_text_tab_set_clock},
+    {"text_tab_state", (void**)&p_text_tab_state},
+    {"text_tab_draw", (void**)&p_text_tab_draw},
     {"text_caret_from_x", (void**)&p_text_caret_from_x},
     {"text_hud_cgaz", (void**)&p_text_hud_cgaz},
     {"text_caret_x26", (void**)&p_text_caret_x26},

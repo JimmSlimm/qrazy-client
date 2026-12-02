@@ -1,6 +1,7 @@
 #include "nc_capture.h"
 #define _USE_MATH_DEFINES
 #include "nc_input.h"
+#include "nc_hud.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -103,6 +104,7 @@ bool Input::keyScan(int scan, bool down, bool repeat, int64_t at) {
   const int ESC = SDL_SCANCODE_ESCAPE;
 #endif
   { const uint32_t bit = modBitOf(scan); if (bit) modBits_ = down ? (modBits_ | bit) : (modBits_ & ~bit); }
+  if (down && !repeat) tf::noteKeyDown(scan);
   const int BACKQUOTE =
 #if defined(NC_WINDOWS)
       0x29;

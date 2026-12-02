@@ -67,7 +67,7 @@ static void SendNativeShortcut(CefRefPtr<CefBrowserHost> host,bool tab,bool down
   const bool shift=(GetAsyncKeyState(VK_SHIFT)&0x8000)!=0,ctrl=(GetAsyncKeyState(VK_CONTROL)&0x8000)!=0,alt=(GetAsyncKeyState(VK_MENU)&0x8000)!=0;
   char js[1600];std::snprintf(js,sizeof js,"(function(){const e=new KeyboardEvent('%s',{code:'%s',key:'Unidentified',keyCode:%u,which:%u,shiftKey:%s,ctrlKey:%s,altKey:%s,bubbles:true,cancelable:true,composed:true});const c=document.querySelector('#qconsole.open .qcon-input'),w=document.getElementById('chat-input-wrap'),t=%s?document:(c||(w&&!w.hidden?document.getElementById('chat-input'):null)||document.activeElement||document);if(t!==document&&t.focus&&document.activeElement!==t)t.focus();t.dispatchEvent(e);if(%s){const d=window.__qrazyTabDiag?.();if(d&&!d.held)console.warn(`tab diag: board not held, keyTaken=${e.defaultPrevented} qtc=${window.__qtcOn} textBits=${window.qlraceDebugTextState?.()} shift=${e.shiftKey} ctrl=${e.ctrlKey} alt=${e.altKey} focus=${document.activeElement?.tagName} error=${d.error}`);}})()",down?"keydown":"keyup",code,static_cast<unsigned>(vk),static_cast<unsigned>(vk),shift?"true":"false",ctrl?"true":"false",alt?"true":"false",tab?"true":"false",tab&&down?"true":"false");host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(js,"qrazy-native-key",0);
 }
-void tc_board(const char* json);void tc_settings(const char* json);void tc_hud(const char* json);
+void tc_tab_json(const char* json);void tc_settings(const char* json);void tc_hud(const char* json);
 #include "nc_hub.h"
 bool tc_hub_ready();
 void tc_hub_service();
@@ -104,7 +104,7 @@ static LRESULT CALLBACK NativeViewProc(HWND h,UINT m,WPARAM w,LPARAM l){
   if(m==WM_MOUSEWHEEL){if(tc_typing())tc_log_wheel(GET_WHEEL_DELTA_WPARAM(w)/120.0);return 0;}
   if(m==WM_SETCURSOR){SetCursor(tc_cursor()?LoadCursorW(nullptr,IDC_ARROW):nullptr);return TRUE;}
   /* The core's text field: characters and IME text arrive here (the native view holds the keyboard focus while a box is open); the keys come from raw input on the render thread. */
-  if(m==WM_CHAR){if(tc_typing())tc_text_unit(static_cast<unsigned>(w));return 0;}
+  if(m==WM_CHAR){tc_text_unit(static_cast<unsigned>(w));return 0;}   /* always queued: one typed right after the opener arrives before the box is open (the core holds it a second) */
   if(m==WM_IME_SETCONTEXT){return DefWindowProcW(h,m,w,l&~static_cast<LPARAM>(ISC_SHOWUICOMPOSITIONWINDOW));}   /* the engine draws the composition; the system keeps its candidate list */
   if(m==WM_IME_STARTCOMPOSITION)return 0;
   if(m==WM_IME_ENDCOMPOSITION){tc_text_preedit("",0,0,0,0);return 0;}
@@ -753,7 +753,7 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
 #endif
 #ifdef QRAZY_NATIVE_CLIENT
     if(msg->GetName()=="qrazy-native-info-v1"||msg->GetName()=="qrazy-native-settings-v1"||msg->GetName()=="qrazy-native-hud-v1"){   /* data from the page: the information board, the player's settings, the chat lines and typing line */
-      if(source==PID_RENDERER&&frame->IsMain()&&Trusted(frame->GetURL())){auto a=msg->GetArgumentList();if(a->GetSize()==1&&a->GetType(0)==VTYPE_STRING){const std::string text=a->GetString(0).ToString();const std::string n=msg->GetName();if(n=="qrazy-native-info-v1")tc_board(text.c_str());else if(n=="qrazy-native-settings-v1")tc_settings(text.c_str());else tc_hud(text.c_str());}}
+      if(source==PID_RENDERER&&frame->IsMain()&&Trusted(frame->GetURL())){auto a=msg->GetArgumentList();if(a->GetSize()==1&&a->GetType(0)==VTYPE_STRING){const std::string text=a->GetString(0).ToString();const std::string n=msg->GetName();if(n=="qrazy-native-info-v1")tc_tab_json(text.c_str());else if(n=="qrazy-native-settings-v1")tc_settings(text.c_str());else tc_hud(text.c_str());}}
       return true;
     }
 #endif
@@ -1215,10 +1215,10 @@ int Run(HINSTANCE instance,void* sandbox) {
            {const std::string full=text+"\n\nReload the game now (RELOAD)? Choose No to stay in the menu.";const int wn=MultiByteToWideChar(CP_UTF8,0,full.c_str(),-1,nullptr,0);std::wstring wide(static_cast<size_t>(std::max(wn,1)),L'\0');MultiByteToWideChar(CP_UTF8,0,full.c_str(),-1,&wide[0],wn);
             if(MessageBoxW(hwnd,wide.c_str(),L"Qrazy",MB_YESNO|MB_ICONERROR|MB_SETFOREGROUND)==IDYES){tc_log("native view failed: RELOAD chosen");client->Host([](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->ReloadIgnoreCache();});}}}}
         {std::vector<std::pair<int,int>> clicks;{std::lock_guard<std::mutex> click_lock(native_click_mutex);clicks.swap(native_clicks);}if(!clicks.empty()&&tc_on)client->Host([clicks=std::move(clicks)](CefRefPtr<CefBrowserHost> host){for(const auto& c:clicks){if(c.first==1000){SendNativeShortcut(host,false,true);SendNativeShortcut(host,false,false);}else host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(NativeClickScript(c.first,c.second),"qrazy-native-click",0);}});}
-        {std::vector<std::string> scripts;{std::lock_guard<std::mutex> js_lock(native_js_mutex);scripts.swap(native_js);}if(!scripts.empty()&&tc_started)client->Host([scripts=std::move(scripts)](CefRefPtr<CefBrowserHost> host){for(const auto& js:scripts){if(js=="\x01tab-down"||js=="\x01tab-up"){const bool down=js=="\x01tab-down";if(down)host->SetFocus(true);SendNativeShortcut(host,true,down);}else host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(js,"qrazy-native-text",0);}});}
-        if(native_child&&tc_on){static bool was_typing=false;const bool typing_now=tc_typing();   /* the native view holds the keyboard focus while a box is open (WM_CHAR and the IME go to it); it is given back when the box closes */
-          if(typing_now&&Focused()&&GetFocus()!=native_child)SetFocus(native_child);
-          if(!typing_now&&was_typing&&GetFocus()==native_child)SetFocus(hwnd);was_typing=typing_now;
+        {std::vector<std::string> scripts;{std::lock_guard<std::mutex> js_lock(native_js_mutex);scripts.swap(native_js);}if(!scripts.empty()&&tc_started)client->Host([scripts=std::move(scripts)](CefRefPtr<CefBrowserHost> host){for(const auto& js:scripts){if(js=="\x01tab-down"||js=="\x01tab-up"){const bool down=js=="\x01tab-down";static bool tab_is_down=false;if(down&&tab_is_down)continue;/* a held Tab repeats as fresh downs: each one re-focused the page and the game closed the board on that focus change */tab_is_down=down;if(down)host->SetFocus(true);SendNativeShortcut(host,true,down);}else host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(js,"qrazy-native-text",0);}});}
+        if(native_child&&tc_on){static bool was_typing=false;const bool typing_now=tc_typing();   /* the native view holds the keyboard focus the whole time it is shown (WM_CHAR and the IME go to it, so fast typing right after the opener is not lost) */
+          if(Focused()&&GetFocus()!=native_child)SetFocus(native_child);
+          was_typing=typing_now;
           if(typing_now&&tc_text_composing()){float r[4];if(tc_caret_rect(r)){if(HIMC imc=ImmGetContext(native_child)){COMPOSITIONFORM cf{};cf.dwStyle=CFS_POINT;cf.ptCurrentPos={static_cast<LONG>(r[0]),static_cast<LONG>(r[1])};ImmSetCompositionWindow(imc,&cf);CANDIDATEFORM cd{};cd.dwIndex=0;cd.dwStyle=CFS_CANDIDATEPOS;cd.ptCurrentPos={static_cast<LONG>(r[0]),static_cast<LONG>(r[1]+r[3])};ImmSetCandidateWindow(imc,&cd);ImmReleaseContext(native_child,imc);}}}}
         {std::vector<std::string> sims;{std::lock_guard<std::mutex> sim_lock(native_sim_mutex);sims.swap(native_sim);}if(!sims.empty()&&tc_started)client->Host([sims=std::move(sims)](CefRefPtr<CefBrowserHost> host){for(const auto& j:sims)host->GetBrowser()->GetMainFrame()->ExecuteJavaScript("window.qrazyNativeSim&&window.qrazyNativeSim("+j+")","qrazy-native-sim",0);});}
         {static Uint64 pose_sent=0;const Uint64 now=SDL_GetTicksNS();   /* the player's position and view angles for the page (its /viewpos), 10 Hz: window.qrazyNativePose({x,y,z (feet), vx,vy,vz, yaw,pitch (radians), ex,ey,ez (eye), ground, crouched, weapon, movers}) */
