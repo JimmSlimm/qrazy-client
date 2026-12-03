@@ -47,7 +47,7 @@ struct Hud::Impl {
   std::mutex hitMu; std::map<int, ElHit> hits;   // the clickable elements: the flagged runs (layout px) and the page's link addresses (element 16)
   // the log views: the open box (-1 none) and where its log area is, the pointer focus, a running drag, and the queued mouse events
   struct LogEv { int kind; float x, y; uint32_t mods, clicks; double wheel; };
-  bool logDrag = false; double logTickMs = 0; float lastX = 0, lastY = 0; bool btnDown = false; double tfCfgH = -1, tfCfgO = -1, tfCfgS = -1;
+  bool logDrag = false; double logTickMs = 0; float lastX = 0, lastY = 0; bool btnDown = false; double tfCfgH = -1, tfCfgO = -1, tfCfgS = -1; uint32_t tfCfgBW = 0, tfCfgBH = 0;
   std::mutex logMu; std::vector<LogEv> logEvs; double lastDownMs = 0; float lastDownX = 0, lastDownY = 0; uint32_t downClicks = 0;
   void pumpLog(); void pushLayout();
   uint32_t speedoMode = 0; double speedoMax = 1200;
@@ -508,7 +508,7 @@ void Hud::Impl::buildVertices(const uint8_t* wire) {
 void Hud::prepare(VkCommandBuffer cb, int W, int H, const HudNumbers& n) {
   Impl& h = *m; h.cur = nullptr; if (!h.ok) return;
   W = std::max(1, (int)std::lround((double)W / h.uiScale)); H = std::max(1, (int)std::lround((double)H / h.uiScale));   // the list is laid out in layout pixels (the page's CSS pixels); record() scales it to the framebuffer: Windows display scaling
-  text_frame_begin(64); text_hud_begin((uint32_t)W, (uint32_t)H);
+  text_frame_begin(tf::state() ? 4096 : 64); text_hud_begin((uint32_t)W, (uint32_t)H);
   // the core-produced HUD (text_api.h): the player's layout and this frame's numbers are copied into the engine, which draws timer, vitals, crosshair, speedometer, fps, weapon bar and powerups
   static_assert(sizeof(TextHudFrame) == 288, "TextHudFrame");
   TextHudFrame f; memset(&f, 0, sizeof f); f.health = n.health; f.armor = n.armor; f.ammo = n.ammo;
@@ -537,7 +537,8 @@ void Hud::prepare(VkCommandBuffer cb, int W, int H, const HudNumbers& n) {
   if (h.cgazOn) { TextCgazState* st = (TextCgazState*)h.cgazState; st->fbWidth = (uint32_t)W; st->fbHeight = (uint32_t)H; text_hud_cgaz(st); }
   {   // the chat box and the console: the core's text field draws the whole box (chrome, log view, field, close buttons); the fading feed shows while the chat box is closed
     const uint32_t st = tf::state();
-    if (h.conHeight != h.tfCfgH || h.conOpacity != h.tfCfgO || h.conScale != h.tfCfgS) { h.tfCfgH = h.conHeight; h.tfCfgO = h.conOpacity; h.tfCfgS = h.conScale; text_tf_config(-1, -1, 0, 0, 0, h.conHeight, h.conOpacity, h.conScale); }   // on change only; the chat box keeps its default place and size
+    const uint32_t boxW = (uint32_t)std::max(200, std::min(640, W - 72)), boxH = (uint32_t)std::max(120, std::min(440, H - 100));   // the chat box (640 x 440, bottom 90 px up) shrinks to fit a small window
+    if (h.conHeight != h.tfCfgH || h.conOpacity != h.tfCfgO || h.conScale != h.tfCfgS || boxW != h.tfCfgBW || boxH != h.tfCfgBH) { h.tfCfgH = h.conHeight; h.tfCfgO = h.conOpacity; h.tfCfgS = h.conScale; h.tfCfgBW = boxW; h.tfCfgBH = boxH; text_tf_config(-1, -1, boxW, boxH, 0, h.conHeight, h.conOpacity, h.conScale); }   // on change only; the chat box keeps its default place and size
     if (st & (TF_STATE_CHAT | TF_STATE_TEAM | TF_STATE_CONSOLE)) text_tf_draw((uint32_t)W, (uint32_t)H, nowMs());
     if (!(st & (TF_STATE_CHAT | TF_STATE_TEAM | TF_STATE_CONSOLE)) && !h.chat.empty()) {   // the chat feed: bottom-left at 36 / 90, at most 640 px wide (half the window minus 170), the last lines in white / green
       const float s = 1.f; const float left = 36 * s, bottom = (float)H - 90 * s; const uint32_t width = (uint32_t)std::max(60.f, std::min(720.f * s, (float)W - 72.f * s));   // a bit wider than the open chat box (640), so wide tables such as !overalltop wrap the same in both
@@ -572,7 +573,7 @@ void Hud::prepare(VkCommandBuffer cb, int W, int H, const HudNumbers& n) {
 void Hud::prepareLoading(VkCommandBuffer cb, int W, int H, const std::string& text, double fraction) {
   Impl& h = *m; h.cur = nullptr; if (!h.ok) return;
   W = std::max(1, (int)std::lround((double)W / h.uiScale)); H = std::max(1, (int)std::lround((double)H / h.uiScale));
-  text_frame_begin(64); text_hud_begin((uint32_t)W, (uint32_t)H);
+  text_frame_begin(tf::state() ? 4096 : 64); text_hud_begin((uint32_t)W, (uint32_t)H);
   setLoading(text, fraction);
   text_hud_el_frame_part((uint32_t)W, (uint32_t)H, nowMs(), 1);
   const uint32_t bytes = text_hud_finish(); if (!bytes) return;

@@ -1,6 +1,15 @@
 {
   "releases": [
     {
+      "version": "0.7.2",
+      "date": "2026-12-03",
+      "added": [],
+      "changed": [],
+      "fixed": [
+        "Native matches: The chat box now shrinks to fit small windows instead of being cut off at the top and right."
+      ]
+    },
+    {
       "version": "0.7.1",
       "date": "2026-12-03",
       "added": [],
