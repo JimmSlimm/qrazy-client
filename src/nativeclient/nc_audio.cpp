@@ -298,7 +298,10 @@ struct Audio::Impl {
       }
       if (v.pos >= total && !v.loop) voices.erase(voices.begin() + (long)vi); else ++vi;
     }
-    for (uint32_t i = 0; i < frames * (uint32_t)channels; ++i) out[i] = std::max(-1.f, std::min(1.f, out[i]));   // hard limit: the mix of many voices must not wrap
+    for (uint32_t i = 0; i < frames * (uint32_t)channels; ++i) {   // soft knee above .8, then a hard stop: many voices must not wrap or slam into a clipped boom
+      const float x = out[i], a = std::fabs(x);
+      out[i] = a <= .8f ? x : std::copysign(.8f + .2f * std::tanh((a - .8f) / .2f), x);
+    }
   }
 };
 

@@ -158,8 +158,10 @@ static std::atomic<uint32_t> g_state{0}; static void (*g_js)(const char*) = null
 static int64_t nowMs() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 struct In { int kind; uint32_t cp; std::string s; uint32_t a, b, c, d; int64_t t = 0; };   // kind 0 char, 1 commit, 2 preedit; t = when it arrived (ms)
 static std::atomic<int64_t> g_downAt[512];   // when each key last went down (ms): the opener of a box
+static std::atomic<uint32_t> g_downCp[512];   // the character that key makes (0 = none)
 static std::vector<In> g_held;   // characters that arrived while no box was open: replayed when a box opens from a key pressed before them
-void noteKeyDown(int scan) { if (scan >= 0 && scan < 512) g_downAt[scan] = nowMs(); }
+static struct { bool on = false; uint32_t mode = 0, hostId = 0; int64_t at = 0; } g_pending;   // an open request that came before the text engine was ready (kept 3 s)
+void noteKeyDown(int scan, uint32_t cp) { if (scan >= 0 && scan < 512) { g_downCp[scan] = cp; g_downAt[scan] = nowMs(); } }
 static std::mutex g_mu; static std::vector<In> g_in; static std::mutex g_caretMu; static float g_caret[4] = {};
 void setJsOut(void (*f)(const char*)) { g_js = f; }
 static const char* modeName(uint32_t m) { return m == TF_CHAT ? "chat" : m == TF_TEAM ? "team" : m == TF_CONSOLE ? "console" : ""; }
@@ -192,36 +194,70 @@ void flushEvents() {   // poll to empty after every input call: the page learns 
   }
   g_state = text_tf_state();
 }
-static int64_t g_openerFrom = -1, g_openerSet = 0;   // the opener's own character (typed with the key that opened the box) is dropped, never the characters typed after it, even while the opener is still held
-static void armOpener(uint32_t hostId) { g_openerFrom = (hostId > 0 && hostId <= 512) ? g_downAt[hostId - 1].load() - 80 : -1; g_openerSet = nowMs(); }
+// The opener's own character is dropped only when it equals the character the opener key makes and arrives with its keydown (same input event, a few ms). A key that makes no character (Enter, a cancelled letter, F-keys) arms nothing, so the first real letter is never eaten.
+static uint32_t g_openerCp = 0; static int64_t g_openerDown = -1;
+static uint32_t pickOpener(uint32_t hostId) {   // the host key id (scan + 1) of the opener: the given one, else the earliest keydown within 200 ms before now (the open reached us a frame or more after the key)
+  if (hostId > 0 && hostId <= 512) return hostId;
+  const int64_t now = nowMs(); int64_t best = INT64_MAX; uint32_t id = 0;
+  for (int i = 0; i < 512; ++i) { const int64_t t = g_downAt[i].load(); if (t > 0 && now - t <= 200 && t < best) { best = t; id = (uint32_t)i + 1u; } }
+  return id;
+}
+static void armOpener(uint32_t hostId) {
+  g_openerCp = 0; g_openerDown = -1;
+  if (hostId > 0 && hostId <= 512) { g_openerCp = g_downCp[hostId - 1].load(); g_openerDown = g_downAt[hostId - 1].load(); }
+}
+static uint32_t g_conCp[2] = {0, 0}; static std::atomic<int64_t> g_conDown{-1000000};   // the console key's own character (plain, shifted) and its last keydown: never typed into a box, whatever the timing
+void noteConsoleKey(uint32_t plain, uint32_t shifted) { g_conCp[0] = plain; g_conCp[1] = shifted; g_conDown = nowMs(); }
 static void feed(const In& e) {
-  if (e.kind == 0 && g_openerFrom >= 0) { const bool fresh = nowMs() - g_openerSet < 500; const bool own = e.t >= g_openerFrom; if (!fresh || own) g_openerFrom = -1; if (fresh && own) return; }
+  if (e.kind == 0 && e.cp && (e.cp == g_conCp[0] || e.cp == g_conCp[1]) && e.t >= g_conDown - 100 && e.t <= g_conDown + 600) return;
+  if (e.kind == 0 && g_openerCp) {
+    const bool own = e.cp == g_openerCp && e.t >= g_openerDown - 80 && e.t <= g_openerDown + 60;
+    if (own || e.t > g_openerDown + 60) g_openerCp = 0;   // the window for the opener's character has passed
+    if (own) return;
+  }
   if (e.kind == 0) text_tf_char(e.cp); else if (e.kind == 1) text_tf_commit((const uint8_t*)e.s.data(), (uint32_t)e.s.size()); else text_tf_preedit((const uint8_t*)e.s.data(), (uint32_t)e.s.size(), e.a, e.b, e.c, e.d);
   flushEvents();
 }
 uint32_t key(uint32_t tfKey, uint32_t mods, bool down, uint32_t hostId) {
   const bool closedDown = down && !text_tf_state();   // the core's own suppress-until-key-up would also drop fast characters typed while the opener is held: the opener is told to the core as no key
   const uint32_t r = text_tf_key(((closedDown ? 0u : hostId) << 8) | (tfKey & 0xFF), mods, down ? 1u : 0u); flushEvents();
-  if (closedDown && text_tf_state()) armOpener(hostId);
+  if (closedDown && text_tf_state()) {   // the console key opened it
+    std::vector<In> held; held.swap(g_held);
+    armOpener(hostId);
+    const int64_t from = hostId > 0 && hostId <= 512 ? g_downAt[hostId - 1].load() - 80 : nowMs() + 1;
+    for (const In& e : held) if (e.t >= from) feed(e);
+  }
   return r;
 }
 bool open(uint32_t mode, uint32_t hostId) {
+  if (!hostId) hostId = pickOpener(0);
+  const bool already = text_tf_state() != 0;
   text_tf_open(mode, 0); flushEvents();
   const bool opened = (g_state.load() & (TF_STATE_CHAT | TF_STATE_TEAM | TF_STATE_CONSOLE)) != 0;
-  std::vector<In> held; held.swap(g_held);
-  if (opened) {
+  if (opened && !already) {
+    g_pending.on = false;
+    std::vector<In> held; held.swap(g_held);
     armOpener(hostId);   // typed fast right after the opener: nothing is lost
     const int64_t from = hostId > 0 && hostId <= 512 ? g_downAt[hostId - 1].load() - 80 : nowMs() + 1;
     for (const In& e : held) if (e.t >= from) feed(e);
+  } else if (!opened && !already && mode >= TF_CHAT && mode <= TF_CONSOLE) {   // engine / fonts not ready: remember the request, keep the typed keys
+    g_pending.on = true; g_pending.mode = mode; g_pending.hostId = hostId; g_pending.at = nowMs();
   }
   return opened;
 }
 void close(uint32_t reason) { text_tf_close(reason); flushEvents(); }
-void reset() { { std::lock_guard<std::mutex> lk(g_mu); g_in.clear(); } g_held.clear(); if (text_tf_state()) text_tf_close(6); flushEvents(); }
+void reset() { { std::lock_guard<std::mutex> lk(g_mu); g_in.clear(); } g_held.clear(); g_pending.on = false; if (text_tf_state()) text_tf_close(6); flushEvents(); }
 void frame(double dtMs) {
   std::vector<In> in; { std::lock_guard<std::mutex> lk(g_mu); in.swap(g_in); }
   const int64_t now = nowMs();
-  g_held.erase(std::remove_if(g_held.begin(), g_held.end(), [now](const In& e) { return now - e.t > 1000; }), g_held.end());
+  if (g_pending.on && now - g_pending.at > 3000) g_pending.on = false;
+  const int64_t keep = g_pending.on ? 3000 : 1000;
+  g_held.erase(std::remove_if(g_held.begin(), g_held.end(), [now, keep](const In& e) { return now - e.t > keep; }), g_held.end());
+  if (g_pending.on && !text_tf_state()) {   // retry the remembered open; the typed keys are replayed from g_held
+    { std::lock_guard<std::mutex> lk(g_mu); for (const In& e : g_in) if (g_held.size() < 64) g_held.push_back(e); g_in.clear(); }
+    const uint32_t mode = g_pending.mode, id = g_pending.hostId; open(mode, id);
+    return;
+  }
   for (const In& e : in) {
     if (!text_tf_state()) { if (g_held.size() < 64) g_held.push_back(e); continue; }   // closed: kept a second for a box about to open
     feed(e);

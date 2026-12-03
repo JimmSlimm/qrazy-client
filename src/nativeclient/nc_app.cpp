@@ -749,8 +749,13 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       if (count == -2) { nc::logf("session audio overflow; draining retained cues"); continue; }
       if (count == -1) nc::logf("session audio drain rejected");
       if (count <= 0) break;
+      // A backlog (back from the menu, a stalled frame) must not start dozens of one-shots at once: keep control cues and only the newest one-shots.
+      int shots = 0;
+      for (int i = 0; i < count; ++i) if (!(cueBuf[i].flags & (2 | 4 | 8 | 64 | QC_CUE_WORLD_MUTE | QC_CUE_STOP_FUNNY | QC_CUE_WR_CLIP | QC_CUE_UI))) ++shots;
+      int skip = std::max(0, shots - 16);
       if (haveAudio) for (int i = 0; i < count; ++i) {
         const QcCue& cue = cueBuf[i];
+        if (skip > 0 && !(cue.flags & (2 | 4 | 8 | 64 | QC_CUE_WORLD_MUTE | QC_CUE_STOP_FUNNY | QC_CUE_WR_CLIP | QC_CUE_UI))) { --skip; continue; }
         audio.cue(cue.name, cue.pos, cue.gain, cue.flags, cue.emitter,
           cue.group == 1 ? nc::SoundGroup::Footstep : cue.group == 2 ? nc::SoundGroup::Ambient : nc::SoundGroup::Effects);
       }

@@ -1,6 +1,17 @@
 {
   "releases": [
     {
+      "version": "0.7.1",
+      "date": "2026-12-03",
+      "added": [],
+      "changed": [],
+      "fixed": [
+        "Native matches: typing right after opening chat or the console no longer loses the first letters.",
+        "Native client: the console key's own character (§) no longer shows up in the console.",
+        "Native matches: returning from the menu in multiplayer no longer plays a cascade of overlapping sounds and a loud boom."
+      ]
+    },
+    {
       "version": "0.7.0",
       "date": "2026-12-02",
       "added": [

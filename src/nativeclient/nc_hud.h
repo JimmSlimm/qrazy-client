@@ -24,7 +24,8 @@ struct HudNumbers {
 // The core text field (text_tf_*, CORE-TEXT-FIELD-DESIGN.md 4.2): chat, team chat and the console. Keys come from the render thread's raw input; characters and IME text from the host window's message thread (queued).
 namespace tf {
 void setJsOut(void (*f)(const char* js));            // where the page messages (qrazyNativeTextState / qrazyNativeTextSubmit / qrazyNativeTextEscapeReleased) go: a script for the hidden page
-void noteKeyDown(int scan);                          // render thread: a key went down (the opener of a box: characters typed after it are kept until it opens)
+void noteConsoleKey(uint32_t plain, uint32_t shifted);   // the console key went down: its character is never typed
+void noteKeyDown(int scan, uint32_t cp);                         // render thread: a key went down (the opener of a box: characters typed after it are kept until it opens)
 void queueChar(uint32_t codepoint);                 // any thread: WM_CHAR (surrogates already combined) / the toolkit's text input
 void queueCommit(const std::string& utf8);           // any thread: an IME result
 void queuePreedit(const std::string& utf8, uint32_t curFrom, uint32_t curTo, uint32_t ulFrom, uint32_t ulTo);   // any thread: the IME composition (byte offsets); empty ends it

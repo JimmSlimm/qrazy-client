@@ -95,6 +95,19 @@ static uint32_t modBitOf(int scan) {   // 1 shift, 2 ctrl, 4 alt, 8 meta, each o
   switch (scan) { case SDL_SCANCODE_LSHIFT: return 1; case SDL_SCANCODE_RSHIFT: return 1 << 4; case SDL_SCANCODE_LCTRL: return 2; case SDL_SCANCODE_RCTRL: return 2 << 4; case SDL_SCANCODE_LALT: return 4; case SDL_SCANCODE_RALT: return 4 << 4; case SDL_SCANCODE_LGUI: return 8; case SDL_SCANCODE_RGUI: return 8 << 4; default: return 0; }
 #endif
 }
+static uint32_t charOfKey(int scan, uint32_t modBits) {   // the character this key makes with the current shift / caps (0 = none: Enter, F-keys, arrows, or Ctrl / Alt held)
+  if (modBits & (0x22 | 0x44 | 0x88)) return 0;
+#if defined(NC_WINDOWS)
+  HKL layout = GetKeyboardLayout(0); const UINT sc = (UINT)(scan & 0xFF) | ((scan & 0x100) ? 0xE000u : 0u);
+  const UINT vk = MapVirtualKeyExW(sc, MAPVK_VSC_TO_VK_EX, layout); if (!vk) return 0;
+  BYTE st[256] = {}; if (modBits & 0x11) st[VK_SHIFT] = 0x80; if (GetKeyState(VK_CAPITAL) & 1) st[VK_CAPITAL] = 1;
+  WCHAR out[4] = {}; const int n = ToUnicodeEx(vk, sc & 0xFF, st, out, 4, 4, layout);   // flag 4: leaves the dead-key state alone
+  return n == 1 && out[0] >= 0x20 && out[0] != 0x7F ? (uint32_t)out[0] : 0;
+#else
+  const SDL_Keycode k = SDL_GetKeyFromScancode((SDL_Scancode)scan, (modBits & 0x11) ? SDL_KMOD_SHIFT : SDL_KMOD_NONE, false);
+  return k >= 0x20 && k < 0x7F ? (uint32_t)k : 0;
+#endif
+}
 uint32_t Input::mods(bool repeat) const { return ((modBits_ & 0x11) ? TF_MOD_SHIFT : 0u) | ((modBits_ & 0x22) ? TF_MOD_CTRL : 0u) | ((modBits_ & 0x44) ? TF_MOD_ALT : 0u) | ((modBits_ & 0x88) ? TF_MOD_META : 0u) | (repeat ? TF_MOD_REPEAT : 0u); }
 
 bool Input::keyScan(int scan, bool down, bool repeat, int64_t at) {
@@ -104,13 +117,14 @@ bool Input::keyScan(int scan, bool down, bool repeat, int64_t at) {
   const int ESC = SDL_SCANCODE_ESCAPE;
 #endif
   { const uint32_t bit = modBitOf(scan); if (bit) modBits_ = down ? (modBits_ | bit) : (modBits_ & ~bit); }
-  if (down && !repeat) tf::noteKeyDown(scan);
+  if (down && !repeat && !modBitOf(scan)) tf::noteKeyDown(scan, charOfKey(scan, modBits_));
   const int BACKQUOTE =
 #if defined(NC_WINDOWS)
       0x29;
 #else
       SDL_SCANCODE_GRAVE;
 #endif
+  if (down && scan == BACKQUOTE) tf::noteConsoleKey(charOfKey(scan, 0), charOfKey(scan, 0x11));
   const bool boxOpen = textState.load() != 0;
   if (!down && tfKeyOf(scan) == TF_KEY_TAB) tabEdge = 2;   // a Tab held while chat / console opened must still close the scoreboard
   if (textKey && (boxOpen || scan == BACKQUOTE)) {   // the core's text field: every key while it is open (the state also covers an Escape held down), and the console key always
