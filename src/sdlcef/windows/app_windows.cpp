@@ -461,6 +461,10 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
 #ifdef QRAZY_NATIVE_CLIENT
   /* the page's warnings and errors go to the native log (there is no DevTools in this client) */
   bool OnConsoleMessage(CefRefPtr<CefBrowser>,cef_log_severity_t level,const CefString& message,const CefString& source,int line) override{
+    if(level==LOGSEVERITY_INFO && localhost_mode && std::getenv("QRAZY_TRACE_MAP_LOAD") && source.size() && message.size()<=2048) {
+      const auto lineText=message.ToString();
+      if(lineText.rfind("[load-times] ",0)==0) tc_log(lineText.c_str());
+    }
     if(level>=LOGSEVERITY_WARNING){std::string text="page console: "+message.ToString().substr(0,300)+" ("+source.ToString().substr(0,80)+":"+std::to_string(line)+")";tc_log(text.c_str());}
     return false;
   }
@@ -648,20 +652,24 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
     if(ToMain([self=CefRefPtr<Client>(this),bounds]{self->OnImeCompositionRangeChanged(nullptr,CefRange(),bounds);}))return;
     if(bounds.empty())return;auto r=bounds.back();float scale=CefScale();SDL_Rect area{static_cast<int>(r.x*scale),static_cast<int>(r.y*scale),static_cast<int>(r.width*scale),static_cast<int>(r.height*scale)};SDL_SetTextInputArea(window,&area,area.w);
   }
-  void Send(CefRefPtr<CefDictionaryValue> data) {
-    if(mt_loop){ /* callable from either thread: serialize here, deliver on CEF's UI thread */
-      auto value=CefValue::Create();value->SetDictionary(data);
-      OnUi([self=CefRefPtr<Client>(this),json=CefWriteJSON(value,JSON_WRITER_DEFAULT)]{
-        auto current=self->ui_browser;if(!current)return;auto frame=current->GetMainFrame();if(!frame||!Trusted(frame->GetURL()))return;
-        auto message=CefProcessMessage::Create("qrazy-event-v1");message->GetArgumentList()->SetString(0,json);frame->SendProcessMessage(PID_RENDERER,message);
-      });
-      return;
-    }
-    if(!browser||!Trusted(browser->GetMainFrame()->GetURL()))return;
-    auto v=CefValue::Create();v->SetDictionary(data);auto message=CefProcessMessage::Create("qrazy-event-v1");
-    message->GetArgumentList()->SetString(0,CefWriteJSON(v,JSON_WRITER_DEFAULT));browser->GetMainFrame()->SendProcessMessage(PID_RENDERER,message);
+  void SendSerialized(const CefString& json) {
+    auto deliver=[self=CefRefPtr<Client>(this),json]{
+      auto current=mt_loop?self->ui_browser:self->browser;
+      if(!current)return;
+      auto frame=current->GetMainFrame();
+      if(!frame||!Trusted(frame->GetURL()))return;
+      auto message=CefProcessMessage::Create("qrazy-event-v1");
+      message->GetArgumentList()->SetString(0,json);
+      frame->SendProcessMessage(PID_RENDERER,message);
+    };
+    if(mt_loop)OnUi(std::move(deliver));else deliver();
   }
-  void Reply(int id,CefRefPtr<CefDictionaryValue> value){auto data=Dict();data->SetString("type","reply");data->SetInt("id",id);data->SetDictionary("value",value);Send(data);}
+  void Send(CefRefPtr<CefDictionaryValue> data) {
+    auto value=CefValue::Create();
+    value->SetDictionary(data);
+    SendSerialized(CefWriteJSON(value,JSON_WRITER_DEFAULT));
+  }
+  void Reply(int id,CefRefPtr<CefDictionaryValue> value){Send(QrazyWindows::ReplyEnvelope(id,value));}
   void Release(const char* reason) {
     if(ToMain([self=CefRefPtr<Client>(this),why=std::string(reason)]{self->Release(why.c_str());}))return;
     SDL_SetWindowRelativeMouseMode(window,false);SDL_EnableScreenSaver();
@@ -710,7 +718,29 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
   void OnLoadEnd(CefRefPtr<CefBrowser>,CefRefPtr<CefFrame> frame,int code) override {
     const bool main=frame->IsMain(),trusted=Trusted(frame->GetURL());
 #ifdef QRAZY_NATIVE_CLIENT
-    if(main)frame->ExecuteJavaScript("console.warn('native probe: trusted="+std::string(trusted?"yes":"no")+" match='+typeof qrazyNativeMatch+' settings='+typeof qrazyNativeSettings+' quit='+typeof window.qrazyDesktop?.quit+' url='+location.href.slice(0,60))","qrazy-native-probe",0);
+    if(main && trusted && localhost_mode && std::getenv("QRAZY_TRACE_MAP_LOAD")) frame->ExecuteJavaScript(R"JS(
+      (() => {
+        const mark = (stage, at = performance.now()) =>
+          console.warn('map-load page=' + stage + ' epoch_ms=' + (performance.timeOrigin + at).toFixed(3));
+        document.addEventListener('dblclick', e => {
+          if (e.isTrusted && e.target.closest?.('#course-list > *')) mark('course-double-click', e.timeStamp);
+        }, true);
+        document.addEventListener('click', e => {
+          if (e.target.closest?.('#play')) mark('play', e.timeStamp);
+        }, true);
+        const status = document.querySelector('#map-load-screen')?.firstElementChild;
+        if (status) {
+          let last = '';
+          new MutationObserver(() => {
+            const stage = ['Downloading', 'Building map', 'Loading textures', 'Preparing graphics']
+              .find(label => status.textContent.includes(label)) || '';
+            if (stage && stage !== last) mark(stage);
+            last = stage;
+          }).observe(status, {childList:true, subtree:true, characterData:true});
+        }
+      })();
+    )JS","qrazy-map-load-trace",0);
+    if(main && localhost_mode && std::getenv("QRAZY_TRACE_MAP_LOAD"))frame->ExecuteJavaScript("console.warn('native probe: trusted="+std::string(trusted?"yes":"no")+" match='+typeof qrazyNativeMatch+' settings='+typeof qrazyNativeSettings+' quit='+typeof window.qrazyDesktop?.quit+' url='+location.href.slice(0,60))","qrazy-native-probe",0);
 #endif
 #ifdef QRAZY_TRUE_CLIENT
     if(main&&trusted&&tc_synth_flag)frame->ExecuteJavaScript(std::string(tc_view_on?"window.__qtcOn=true;":"window.__qtcOn=false;")+kTcSynthJs,"qrazy-tc-synth",0);
@@ -1143,7 +1173,7 @@ int Run(HINSTANCE instance,void* sandbox) {
         }
         client->Reply(job.id,reply);
       }
-      for(auto& job:asset_worker.Take())if(job.epoch==asset_worker.epoch.load()) {auto reply=CefParseJSON(job.response,JSON_PARSER_RFC);if(reply&&reply->GetType()==VTYPE_DICTIONARY)client->Reply(job.id,reply->GetDictionary());}
+      for(auto& job:asset_worker.Take())if(job.epoch==asset_worker.epoch.load())client->SendSerialized(job.response);
       std::deque<DialogResult> selected;{std::lock_guard<std::mutex> guard(dialog_mutex);selected.swap(dialog_results);}
       for(auto& choice:selected) {
         if(closing||choice.epoch!=asset_worker.epoch.load())continue;
@@ -1236,7 +1266,11 @@ int Run(HINSTANCE instance,void* sandbox) {
            else if(match.resume){tc_log("page: resume");if(tc_started&&!tc_on){for(const std::string& held:held_sim_ops)tc_sim_op(held.c_str());held_sim_ops.clear();tc_on=true;tc_view_on=true;tc_set_visible(true);client->Host([](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->GetMainFrame()->ExecuteJavaScript("window.__qtcOn=true","qrazy-tc-view",0);});}}
            else if(match.stop){held_sim_ops.clear();if(tc_started&&(tc_hud_feed()||(native_match_state==1&&native_running_cmd.find(" --hud-feed")!=std::string::npos))){tc_set_visible(false);tc_stop();tc_started=false;}native_match_state=0;tc_log("page: stop");/* no ended reply: the page asked for the stop, and a late reply would end the match it starts next */if(tc_on){tc_on=false;tc_view_on=false;tc_set_visible(false);client->Host([](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->GetMainFrame()->ExecuteJavaScript("window.__qtcOn=false","qrazy-tc-view",0);});}}
            else if(tc_started&&tc_on&&match.cmdline==native_running_cmd){tc_log("start for the match that is already running: ignored");if(native_match_state==2)native_state("started","","");else if(native_match_state==0)native_match_state=1;}
-           else{held_sim_ops.clear();if(tc_started){tc_set_visible(false);tc_stop();tc_started=false;}native_running_cmd=match.cmdline;{const size_t at=match.cmdline.find("--bsp \"");tc_log(((at==std::string::npos?std::string("match start: runway"):"match start: bsp "+match.cmdline.substr(at+7,match.cmdline.find('"',at+7)-at-7))+(match.cmdline.find(" --hud-feed")!=std::string::npos?", page offers hudFeed":", legacy page")).c_str());}tc_set_menu_request(NativeMenuRequest);tc_set_tab(NativeTab);tc_set_sim_out(NativeSimOut);tc_set_js_out(NativeJsOut);{std::string pacing=render_preferences.vsync?std::string(" --pm fifo"):" --pm immediate --cap "+std::to_string(render_preferences.max_fps);native_match_state=1;tc_start(EnsureNativeView(hwnd),(match.cmdline+pacing).c_str());}   /* the player's own VSync / Max FPS settings pace the native view too */tc_started=true;tc_on=true;tc_view_on=true;tc_set_visible(true);client->Host([](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->GetMainFrame()->ExecuteJavaScript("window.__qtcOn=true","qrazy-tc-view",0);});}
+           else{if(localhost_mode && std::getenv("QRAZY_TRACE_MAP_LOAD")) {
+          LARGE_INTEGER counter; QueryPerformanceCounter(&counter);
+          tc_log(("map-load stage=native-handoff qpc="+std::to_string(counter.QuadPart)).c_str());
+        }
+        held_sim_ops.clear();if(tc_started){tc_set_visible(false);tc_stop();tc_started=false;}native_running_cmd=match.cmdline;{const size_t at=match.cmdline.find("--bsp \"");tc_log(((at==std::string::npos?std::string("match start: runway"):"match start: bsp "+match.cmdline.substr(at+7,match.cmdline.find('"',at+7)-at-7))+(match.cmdline.find(" --hud-feed")!=std::string::npos?", page offers hudFeed":", legacy page")).c_str());}tc_set_menu_request(NativeMenuRequest);tc_set_tab(NativeTab);tc_set_sim_out(NativeSimOut);tc_set_js_out(NativeJsOut);{std::string pacing=render_preferences.vsync?std::string(" --pm fifo"):" --pm immediate --cap "+std::to_string(render_preferences.max_fps);native_match_state=1;tc_start(EnsureNativeView(hwnd),(match.cmdline+pacing).c_str());}   /* the player's own VSync / Max FPS settings pace the native view too */tc_started=true;tc_on=true;tc_view_on=true;tc_set_visible(true);client->Host([](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->GetMainFrame()->ExecuteJavaScript("window.__qtcOn=true","qrazy-tc-view",0);});}
          }}
 #endif
         const bool card=client->recovering||client->server_retry.active;

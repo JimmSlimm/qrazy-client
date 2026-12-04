@@ -146,6 +146,8 @@ static const char* const kCoreFunctions[] = {
   "qc_ses_items",
   "qc_ses_fx",
   "rc_version",
+  "rc_batch_origins",
+  "rc_batch_positions_local",
   "rc_reset",
   "rc_alloc",
   "rc_mark",
@@ -607,6 +609,8 @@ static int (*p_qc_ses_shadows)(const QcShadowIn* in, QcShadow* out, int capacity
 static int (*p_qc_ses_items)(double now, double dt, QcItemSpin* items, int n);
 static int (*p_qc_ses_fx)(const QcFxIn* in, QcFxCmd* out, int capacity);
 static int (*p_rc_version)(void);
+static const double* (*p_rc_batch_origins)(void);
+static const double* (*p_rc_batch_positions_local)(void);
 static void (*p_rc_reset)(void);
 static void* (*p_rc_alloc)(int bytes);
 static void (*p_rc_mark)(void);
@@ -1055,6 +1059,8 @@ int qc_ses_shadows(const QcShadowIn* in, QcShadow* out, int capacity) { return p
 int qc_ses_items(double now, double dt, QcItemSpin* items, int n) { return p_qc_ses_items(now, dt, items, n); }
 int qc_ses_fx(const QcFxIn* in, QcFxCmd* out, int capacity) { return p_qc_ses_fx(in, out, capacity); }
 int rc_version(void) { return p_rc_version(); }
+const double* rc_batch_origins(void) { return p_rc_batch_origins(); }
+const double* rc_batch_positions_local(void) { return p_rc_batch_positions_local(); }
 void rc_reset(void) { p_rc_reset(); }
 void* rc_alloc(int bytes) { return p_rc_alloc(bytes); }
 void rc_mark(void) { p_rc_mark(); }
@@ -1510,6 +1516,8 @@ bool bindCoreTable(void* library, std::string& missing, bool bind) {
     {"qc_ses_items", (void**)&p_qc_ses_items},
     {"qc_ses_fx", (void**)&p_qc_ses_fx},
     {"rc_version", (void**)&p_rc_version},
+    {"rc_batch_origins", (void**)&p_rc_batch_origins},
+    {"rc_batch_positions_local", (void**)&p_rc_batch_positions_local},
     {"rc_reset", (void**)&p_rc_reset},
     {"rc_alloc", (void**)&p_rc_alloc},
     {"rc_mark", (void**)&p_rc_mark},

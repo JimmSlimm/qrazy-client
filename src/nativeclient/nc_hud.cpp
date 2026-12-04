@@ -436,6 +436,7 @@ void Hud::Impl::apply(VkCommandBuffer cb, const uint8_t* wire, size_t len) {
       imageBarrier(cb, pg.img.img, pg.ready ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, pg.ready ? VK_ACCESS_SHADER_READ_BIT : 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                    pg.ready ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
       VkBufferImageCopy bc = {}; bc.bufferOffset = u.uploadOffset; bc.bufferRowLength = u.w; bc.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; bc.imageOffset = {u.x, u.y, 0}; bc.imageExtent = {u.w, u.h, 1};   // tightly packed rows of w texels
+      if (activeRouteTrace) activeRouteTrace->add("hud-atlas-update", 1, "atlas subimage");
       vkCmdCopyBufferToImage(cb, stage.buf, pg.img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bc);
       imageBarrier(cb, pg.img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
       pg.ready = true;

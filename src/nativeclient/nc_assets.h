@@ -39,6 +39,6 @@ bool loadImage(const FileSource& fs, const std::string& name, std::vector<uint8_
 bool decodeEncodedImage(const uint8_t* data, size_t len, std::vector<uint8_t>& rgba, int& w, int& h);   // PNG / JPEG in memory
 
 // RGBA8 UNORM texture with a full mip chain made by blits. flipRows: the game's textures are stored bottom-up for GL.
-Image makeTexture(const Context& c, const uint8_t* rgba, int w, int h, bool flipRows, bool srgb = false);   // srgb: the texels are sRGB-encoded colour (the map's images, as the frame packet says) and are sampled to linear; false: linear data (lightmap pages, the HUD)
+Image makeTexture(const Context& c, const uint8_t* rgba, int w, int h, bool flipRows, bool srgb = false, const char* caller = __builtin_FUNCTION());   // srgb: the texels are sRGB-encoded colour (the map's images, as the frame packet says) and are sampled to linear; false: linear data (lightmap pages, the HUD)
 
 }  // namespace nc

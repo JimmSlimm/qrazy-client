@@ -18,6 +18,22 @@ NC_VK_FUNCS(NC_DEF)
 
 namespace nc {
 
+thread_local RouteTrace* activeRouteTrace = nullptr;
+VkResult routeAllocateDescriptorSets(const char* caller, VkDevice device, const VkDescriptorSetAllocateInfo* info, VkDescriptorSet* sets) {
+  const VkResult result = (vkAllocateDescriptorSets)(device, info, sets);
+  if (result == VK_SUCCESS && activeRouteTrace)
+    activeRouteTrace->add("descriptor-set", info->descriptorSetCount, "%s", caller);
+  return result;
+}
+void RouteTrace::add(const char* kind, unsigned count, const char* format, ...) {
+  char message[384];
+  va_list args;
+  va_start(args, format);
+  vsnprintf(message, sizeof(message), format, args);
+  va_end(args);
+  events.push_back({nextFrame, kind, message, count});
+}
+
 static FILE* g_log = nullptr;
 void setLogFile(const std::string& path) { if (!g_log && !path.empty()) g_log = fopen(path.c_str(), "w"); }   // the host's own log file (the QRAZY_NC_LOG variable still wins when set)
 void logf(const char* fmt, ...) {
@@ -355,8 +371,8 @@ thread_local Tracked* owner = nullptr;
 }
 VkResult trackedCreateFramebuffer(VkDevice d, const VkFramebufferCreateInfo* i, const VkAllocationCallbacks* a, VkFramebuffer* o) { VkResult r = (vkCreateFramebuffer)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].Framebuffer.insert(*o); if (owner) owner->Framebuffer.insert(*o); } return r; }
 VkResult trackedCreateImageView(VkDevice d, const VkImageViewCreateInfo* i, const VkAllocationCallbacks* a, VkImageView* o) { VkResult r = (vkCreateImageView)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].ImageView.insert(*o); if (owner) owner->ImageView.insert(*o); } return r; }
-VkResult trackedCreateImage(VkDevice d, const VkImageCreateInfo* i, const VkAllocationCallbacks* a, VkImage* o) { VkResult r = (vkCreateImage)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].Image.insert(*o); if (owner) owner->Image.insert(*o); } return r; }
-VkResult trackedCreateBuffer(VkDevice d, const VkBufferCreateInfo* i, const VkAllocationCallbacks* a, VkBuffer* o) { VkResult r = (vkCreateBuffer)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].Buffer.insert(*o); if (owner) owner->Buffer.insert(*o); } return r; }
+VkResult trackedCreateImage(VkDevice d, const VkImageCreateInfo* i, const VkAllocationCallbacks* a, VkImage* o) { VkResult r = (vkCreateImage)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); if (activeRouteTrace) activeRouteTrace->add("image", 1, "usage=%u size=%ux%u", i->usage, i->extent.width, i->extent.height); tracked[d].Image.insert(*o); if (owner) owner->Image.insert(*o); } return r; }
+VkResult trackedCreateBuffer(VkDevice d, const VkBufferCreateInfo* i, const VkAllocationCallbacks* a, VkBuffer* o) { VkResult r = (vkCreateBuffer)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); if (activeRouteTrace) activeRouteTrace->add("buffer", 1, "usage=%u bytes=%llu", i->usage, (unsigned long long)i->size); tracked[d].Buffer.insert(*o); if (owner) owner->Buffer.insert(*o); } return r; }
 VkResult trackedCreateSampler(VkDevice d, const VkSamplerCreateInfo* i, const VkAllocationCallbacks* a, VkSampler* o) { VkResult r = (vkCreateSampler)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].Sampler.insert(*o); if (owner) owner->Sampler.insert(*o); } return r; }
 VkResult trackedCreateShaderModule(VkDevice d, const VkShaderModuleCreateInfo* i, const VkAllocationCallbacks* a, VkShaderModule* o) { VkResult r = (vkCreateShaderModule)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].ShaderModule.insert(*o); if (owner) owner->ShaderModule.insert(*o); } return r; }
 VkResult trackedCreateDescriptorSetLayout(VkDevice d, const VkDescriptorSetLayoutCreateInfo* i, const VkAllocationCallbacks* a, VkDescriptorSetLayout* o) { VkResult r = (vkCreateDescriptorSetLayout)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].DescriptorSetLayout.insert(*o); if (owner) owner->DescriptorSetLayout.insert(*o); } return r; }
@@ -374,7 +390,15 @@ void trackedDestroyBuffer(VkDevice d, VkBuffer h, const VkAllocationCallbacks* a
 void trackedDestroySemaphore(VkDevice d, VkSemaphore h, const VkAllocationCallbacks* a) { if (!h) return; { std::lock_guard<std::mutex> lock(trackedMutex); auto it = tracked.find(d); if (it != tracked.end()) it->second.Semaphore.erase(h); for (Tracked* set : owners) set->Semaphore.erase(h); } (vkDestroySemaphore)(d, h, a); }
 VkResult trackedAllocateMemory(VkDevice d, const VkMemoryAllocateInfo* i, const VkAllocationCallbacks* a, VkDeviceMemory* o) { VkResult r = (vkAllocateMemory)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].Memory.insert(*o); if (owner) owner->Memory.insert(*o); } return r; }
 void trackedFreeMemory(VkDevice d, VkDeviceMemory h, const VkAllocationCallbacks* a) { if (!h) return; { std::lock_guard<std::mutex> lock(trackedMutex); auto it = tracked.find(d); if (it != tracked.end()) it->second.Memory.erase(h); for (Tracked* set : owners) set->Memory.erase(h); } (vkFreeMemory)(d, h, a); }
-VkResult trackedCreateGraphicsPipelines(VkDevice d, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo* i, const VkAllocationCallbacks* a, VkPipeline* o) { for (uint32_t j = 0; j < n; ++j) o[j] = VK_NULL_HANDLE; VkResult r = (vkCreateGraphicsPipelines)(d, cache, n, i, a, o); { std::lock_guard<std::mutex> lock(trackedMutex); for (uint32_t j = 0; j < n; ++j) if (o[j]) { tracked[d].Pipeline.insert(o[j]); if (owner) owner->Pipeline.insert(o[j]); } } return r; }
+VkResult trackedCreateGraphicsPipelines(VkDevice d, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo* i, const VkAllocationCallbacks* a, VkPipeline* o) { for (uint32_t j = 0; j < n; ++j) o[j] = VK_NULL_HANDLE; VkResult r = (vkCreateGraphicsPipelines)(d, cache, n, i, a, o); { std::lock_guard<std::mutex> lock(trackedMutex); for (uint32_t j = 0; j < n; ++j) if (o[j]) { if (activeRouteTrace) {
+      const auto& p = i[j];
+      const auto* blend = p.pColorBlendState;
+      const auto* depth = p.pDepthStencilState;
+      activeRouteTrace->add("pipeline", 1, "pass=%p subpass=%u blend=%u depthTest=%u depthWrite=%u compare=%u",
+        (void*)(uintptr_t)p.renderPass, p.subpass, blend && blend->attachmentCount ? blend->pAttachments[0].blendEnable : 0,
+        depth ? depth->depthTestEnable : 0, depth ? depth->depthWriteEnable : 0, depth ? depth->depthCompareOp : 0);
+    }
+    tracked[d].Pipeline.insert(o[j]); if (owner) owner->Pipeline.insert(o[j]); } } return r; }
 namespace {
 void destroyAll(VkDevice d, const Tracked& t) {
   for (auto h : t.CommandPool) (vkDestroyCommandPool)(d, h, nullptr);

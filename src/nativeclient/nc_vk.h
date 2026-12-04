@@ -145,6 +145,15 @@ class ResourceSet {
   void release(VkDevice device);   // the device must be idle
   const std::unique_ptr<Tracked> held;
 };
+// Render-thread diagnostics. Frame 1 is the first accepted gameplay present.
+struct RouteTrace {
+  struct Event { size_t frame; std::string kind, detail; unsigned count; };
+  size_t nextFrame = 1;
+  std::vector<Event> events;
+  void add(const char* kind, unsigned count, const char* format, ...);
+};
+extern thread_local RouteTrace* activeRouteTrace;
+VkResult routeAllocateDescriptorSets(const char* caller, VkDevice device, const VkDescriptorSetAllocateInfo* info, VkDescriptorSet* sets);
 class ResourceScope {
  public:
   explicit ResourceScope(ResourceSet* set);   // null: nothing is noted (someone else's objects made inside an owner's call)
@@ -161,6 +170,7 @@ class ResourceScope {
 #define vkCreateShaderModule(...) nc::trackedCreateShaderModule(__VA_ARGS__)
 #define vkCreateDescriptorSetLayout(...) nc::trackedCreateDescriptorSetLayout(__VA_ARGS__)
 #define vkCreatePipelineLayout(...) nc::trackedCreatePipelineLayout(__VA_ARGS__)
+#define vkAllocateDescriptorSets(...) nc::routeAllocateDescriptorSets(__func__, __VA_ARGS__)
 #define vkCreateDescriptorPool(...) nc::trackedCreateDescriptorPool(__VA_ARGS__)
 #define vkCreateRenderPass(...) nc::trackedCreateRenderPass(__VA_ARGS__)
 #define vkCreateCommandPool(...) nc::trackedCreateCommandPool(__VA_ARGS__)

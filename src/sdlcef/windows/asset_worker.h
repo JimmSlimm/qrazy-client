@@ -181,7 +181,14 @@ class Assets {
     return Error("Unknown asset operation");
   }
 };
-struct AssetJob {int id;unsigned epoch;std::string op,response;CefRefPtr<CefListValue> args;};
+inline CefRefPtr<CefDictionaryValue> ReplyEnvelope(int id, CefRefPtr<CefDictionaryValue> result) {
+  auto reply=CefDictionaryValue::Create();
+  reply->SetString("type","reply");
+  reply->SetInt("id",id);
+  reply->SetDictionary("value",result);
+  return reply;
+}
+struct AssetJob {int id;unsigned epoch;std::string op;CefString response;CefRefPtr<CefListValue> args;};
 class AssetWorker {
   Assets assets_;std::thread thread_;std::mutex mutex_;std::condition_variable wake_;
   std::deque<AssetJob> queue_,replies_;bool stopping_=false;size_t pending_=0;
@@ -189,7 +196,14 @@ class AssetWorker {
   std::atomic<unsigned> epoch{0};
   ~AssetWorker(){Stop();}
   std::filesystem::path PathOf(const std::string& kind,const std::string& key){return assets_.PathOf(kind,key);}
-  bool Start(const std::filesystem::path& profile){if(!assets_.Initialize(profile))return false;thread_=std::thread([this]{for(;;){AssetJob job;{std::unique_lock<std::mutex> lock(mutex_);wake_.wait(lock,[&]{return stopping_||!queue_.empty();});if(stopping_)break;job=std::move(queue_.front());queue_.pop_front();}if(job.op=="reset"||job.epoch==epoch.load())job.response=Serialize(job.op=="model-read"?ModelRead(job.args):job.op=="config-read"||job.op=="config-write"?Config(job.op,job.args):assets_.Call(job.op,job.args));{std::lock_guard<std::mutex> lock(mutex_);--pending_;if(job.id&&!job.response.empty())replies_.push_back(std::move(job));}}assets_.Reset();});return true;}
+  bool Start(const std::filesystem::path& profile){if(!assets_.Initialize(profile))return false;thread_=std::thread([this]{for(;;){AssetJob job;{std::unique_lock<std::mutex> lock(mutex_);wake_.wait(lock,[&]{return stopping_||!queue_.empty();});if(stopping_)break;job=std::move(queue_.front());queue_.pop_front();}if(job.op=="reset"||job.epoch==epoch.load()){
+      auto result=job.op=="model-read"?ModelRead(job.args):job.op=="config-read"||job.op=="config-write"?Config(job.op,job.args):assets_.Call(job.op,job.args);
+      if(job.id){
+        auto value=CefValue::Create();
+        value->SetDictionary(ReplyEnvelope(job.id,result));
+        job.response=CefWriteJSON(value,JSON_WRITER_DEFAULT);
+      }
+    }{std::lock_guard<std::mutex> lock(mutex_);--pending_;if(job.id&&!job.response.empty())replies_.push_back(std::move(job));}}assets_.Reset();});return true;}
   bool Submit(int id,const std::string& op,CefRefPtr<CefListValue> args){std::lock_guard<std::mutex> lock(mutex_);if(!thread_.joinable()||stopping_||pending_>=16)return false;++pending_;queue_.push_back({id,epoch.load(),op,{},args->Copy()});wake_.notify_one();return true;}
   void Reset(){++epoch;std::lock_guard<std::mutex> lock(mutex_);pending_-=queue_.size();queue_.clear();replies_.clear();if(thread_.joinable()&&!stopping_){++pending_;queue_.push_back({0,epoch.load(),"reset",{},nullptr});wake_.notify_one();}}
   std::deque<AssetJob> Take(){std::lock_guard<std::mutex> lock(mutex_);std::deque<AssetJob> result;result.swap(replies_);return result;}

@@ -11,6 +11,8 @@ struct QcMinimapOut;
 extern "C" {
 #endif
 int rc_version(void);
+const double* rc_batch_origins(void);   /* a prepared world: 3 doubles per batch, the floating origin its vertices are stored relative to (0 on a normal map; a static batch far from the map origin has one, render-core/floating_origin.hpp); null without a world */
+const double* rc_batch_positions_local(void);   /* 3 doubles per vertex of the batch pool (rc_batch_sizes(1)), each relative to its batch's origin; null when no batch has an origin: then read rc_batch_vertices. Upload these, draw with the origin in the model (the draw blocks carry it) */
 void rc_reset(void);
 void* rc_alloc(int bytes);
 void rc_mark(void);

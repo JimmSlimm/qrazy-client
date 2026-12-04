@@ -224,7 +224,8 @@ bool loadImage(const FileSource& fs, const std::string& nameIn, std::vector<uint
   return false;
 }
 
-Image makeTexture(const Context& c, const uint8_t* rgba, int w, int h, bool flipRows, bool srgb) {
+Image makeTexture(const Context& c, const uint8_t* rgba, int w, int h, bool flipRows, bool srgb, const char* caller) {
+  if (activeRouteTrace) activeRouteTrace->add("texture-upload", 1, "%s size=%dx%d", caller, w, h);
   uint32_t mips = 1; for (int m = std::max(w, h); m > 1; m >>= 1) ++mips;
   Buf st = makeBuf(c, (size_t)w * h * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
   for (int y = 0; y < h; ++y) memcpy(st.ptr + (size_t)y * w * 4, rgba + (size_t)(flipRows ? h - 1 - y : y) * w * 4, (size_t)w * 4);

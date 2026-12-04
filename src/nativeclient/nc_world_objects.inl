@@ -47,6 +47,7 @@ static void objInitShadows(World::Impl& w);
 static void objInitGhostPath(World::Impl& w);
 static int objAddNode(World::Impl& w, int model, double radius, int materialClass = 1, uint32_t layer = 1);
 static void objInit(World::Impl& w) {
+  if (activeRouteTrace) activeRouteTrace->add("objInit", 1, "dynamic object initialization");
   auto o = std::make_unique<World::Impl::Obj>();
   for (int i = 0, n = rc_variant_const_count(); i < n; ++i) o->C[rc_variant_const_name(i)] = rc_variant_const_value(i);
   rc_scene_reset();
@@ -111,7 +112,7 @@ static int objLitProgram(World::Impl& w, uint32_t facts) { return objProgram(w, 
 // fit = true: centred on the bounds and scaled so the largest side is `size` (pickups); false: the record's own coordinates, as the core placed them (the runway, the view weapon rig).
 // xf (may be null): turn about y, scale, then translation x y z (the fit of a contributed weapon file: rc_fit_weapon), applied to the baked vertices and normals
 // part (with rotorName): 0 the whole record, 1 everything but the named rotor node and what hangs below it, 2 only that rotor, its vertices relative to the rotor node's origin (pivotOut); a rotor is a child node the host spins.
-static int objModelFromRecord(World::Impl& w, const std::string& id, const std::string& glbRel, double size, bool fit, bool gun = false, const double* xf = nullptr, int part = 0, const char* rotorName = nullptr, double* pivotOut = nullptr, const char* meshName = nullptr, const double* tint = nullptr, int meshIndex = -1, const uint8_t* recIn = nullptr, std::string_view iconMaterial = {}, int attachmentFlags = -1, bool replaceTint = false, bool forceBasic = false, int nodeOnly = -1) {
+static int objModelFromRecord(World::Impl& w, const std::string& id, const std::string& glbRel, double size, bool fit, bool gun = false, const double* xf = nullptr, int part = 0, const char* rotorName = nullptr, double* pivotOut = nullptr, const char* meshName = nullptr, const double* tint = nullptr, int meshIndex = -1, const uint8_t* recIn = nullptr, std::string_view iconMaterial = {}, int attachmentFlags = -1, bool replaceTint = false, bool forceBasic = false, int nodeOnly = -1, int reusableBeamMesh = -1) {
   World::Impl::Obj& o = *w.obj;
   const uint8_t* rec = recIn ? recIn : rc_model_ptr(); const uint32_t nNodes = rd32(rec + 12), nMeshes = rd32(rec + 16), nMaterials = rd32(rec + 20), nImages = rd32(rec + 24), blobBytes = rd32(rec + 28), total = rd32(rec + 32);
   const uint8_t* blob = rec + total - blobBytes; const uint8_t* mshs = rec + 40 + 280 * nNodes; const uint8_t* mats = mshs + 48 * nMeshes; const uint32_t matStride = rd32(rec + 4) >= 2 ? 104 : 88;   /* Header.version 2 adds metalness and roughness to the 88-byte material (rc_layout(27)) */
@@ -195,11 +196,23 @@ static int objModelFromRecord(World::Impl& w, const std::string& id, const std::
     for (size_t v = 0; v < nv; ++v) { size_t at = v * floats; for (auto& a : P.inputs) { for (int c = 0; c < a.second; ++c) { float x = 0;
       if (a.first == "position") x = pos[v * 3 + c]; else if (a.first == "normal") x = nrm[v * 3 + c]; else if (a.first == "uv") x = uv[v * 2 + c]; else if (a.first == "color") x = c < 3 ? col[v * 3 + c] : 1.f;
       vb[at + c] = x; } at += (size_t)a.second; } }
+    // A rail shot changes its endpoints, but its core mesh keeps the same material and layout.
+    if (reusableBeamMesh >= 0) {
+      ObjModel& old = o.models[reusableBeamMesh];
+      if (variants.size() != 1 || raws.size() != 1 || old.prog != program ||
+          old.vb.size < vb.size()*sizeof(float) || old.ib.size < idx.size()*sizeof(uint32_t)) return -1;
+      memcpy(old.vb.ptr, vb.data(), vb.size()*sizeof(float));
+      memcpy(old.ib.ptr, idx.data(), idx.size()*sizeof(uint32_t));
+      old.parts[0].count = (uint32_t)idx.size();
+      if (old.opacityPtr) *old.opacityPtr = (float)raws[0].opacity;
+      return reusableBeamMesh;
+    }
+    if (activeRouteTrace) activeRouteTrace->add("object-geometry-upload", 1, "%s vertexBytes=%zu indexBytes=%zu", id.c_str(), vb.size()*4, idx.size()*4);
     Buf b = makeBuf(w.c, vb.size() * 4, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT); memcpy(b.ptr, vb.data(), vb.size() * 4);
     if (program == m.prog) m.vb = b; else m.altVb.push_back(b);
   }
   m.ib = makeBuf(w.c, idx.size() * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT); memcpy(m.ib.ptr, idx.data(), idx.size() * 4);
-  for (auto& r : raws) { GeoPart g; g.first = r.first; g.count = r.count; memcpy(g.color, r.color, 24); g.rough = r.rough; g.metal = r.metal; g.opacity = r.opacity; if (tint) for (int c = 0; c < 3; ++c) g.color[c] = replaceTint ? tint[c] : g.color[c] * tint[c]; if (!r.rgba.empty()) { g.tex = makeTexture(w.c, r.rgba.data(), r.iw, r.ih, false, true);   /* a record's images are sRGB colour, raw or decoded (model-loader.js colorSpace 'srgb') */ g.hasTex = true; g.flat = r.flat; g.clamp = r.icon; }
+  for (auto& r : raws) { GeoPart g; g.first = r.first; g.count = r.count; memcpy(g.color, r.color, 24); g.rough = r.rough; g.metal = r.metal; g.opacity = r.opacity; if (tint) for (int c = 0; c < 3; ++c) g.color[c] = replaceTint ? tint[c] : g.color[c] * tint[c]; if (!r.rgba.empty()) { g.tex = makeTexture(w.c, r.rgba.data(), r.iw, r.ih, false, true, id.c_str());   /* a record's images are sRGB colour, raw or decoded (model-loader.js colorSpace 'srgb') */ g.hasTex = true; g.flat = r.flat; g.clamp = r.icon; }
     const int p = progOf[m.parts.size()]; if (p != m.prog) { g.prog = p; g.vb = (uint32_t)(std::find(variants.begin(), variants.end(), p) - variants.begin()); } m.parts.push_back(std::move(g)); }
   // one descriptor set + material block per part (the values never change): the colour is the flattened colour of the glTF material, the map its texture or white
   for (const GeoPart& part : m.parts) {
@@ -357,21 +370,22 @@ static void objWriteBasicVertices(const Prog& P, float* vb, const float* pos, co
     vb[at + c] = x; } at += (size_t)a.second; } }
 }
 
-static int objBasicModel(World::Impl& w, const std::vector<float>& pos, const std::vector<float>& uv, const std::vector<uint32_t>& idx, const uint8_t* rgba, int tw, int th, const double diffuse[3], double opacity, bool transparent, const Image* spriteTexture = nullptr) {
+static int objBasicModel(World::Impl& w, const std::vector<float>& pos, const std::vector<float>& uv, const std::vector<uint32_t>& idx, const uint8_t* rgba, int tw, int th, const double diffuse[3], double opacity, bool transparent, const Image* spriteTexture = nullptr, const Image* surfaceTexture = nullptr, const char* caller = __builtin_FUNCTION()) {
+  if (activeRouteTrace) activeRouteTrace->add("object-geometry-upload", 1, "%s vertices=%zu indices=%zu", caller, pos.size()/3, idx.size());
   World::Impl::Obj& o = *w.obj; ObjModel m; m.size = 1; m.transparent = transparent; const size_t nv = pos.size() / 3;
-  const uint32_t facts = ((rgba || spriteTexture) ? o.C["FACT_MAP"] : 0u) |
+  const uint32_t facts = ((rgba || spriteTexture || surfaceTexture) ? o.C["FACT_MAP"] : 0u) |
     (transparent ? 0u : o.C["FACT_OPAQUE"]) | (spriteTexture ? o.C["FACT_ATTENUATION"] : 0u);
   m.prog = objProgram(w, spriteTexture ? "FAMILY_SPRITE" : "FAMILY_BASIC", facts, 0, 0, w.fogMode); const Prog& P = w.progs[m.prog];
   m.vb = makeBuf(w.c, nv * P.stride, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
   objWriteBasicVertices(P, reinterpret_cast<float*>(m.vb.ptr), pos.data(), uv.empty() ? nullptr : uv.data(), nv);
   m.ib = makeBuf(w.c, idx.size() * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT); memcpy(m.ib.ptr, idx.data(), idx.size() * 4);
-  GeoPart g; g.first = 0; g.count = (uint32_t)idx.size(); if (rgba) { g.tex = makeTexture(w.c, rgba, tw, th, false); g.hasTex = true; } m.parts.push_back(std::move(g));
+  GeoPart g; g.first = 0; g.count = (uint32_t)idx.size(); if (rgba) { g.tex = makeTexture(w.c, rgba, tw, th, false, false, caller); g.hasTex = true; } m.parts.push_back(std::move(g));
   const GeoPart& part = m.parts[0];
   const size_t matOff = w.matBump; w.matBump += 512; const size_t stageOff = w.matBump; w.matBump += 256; if (w.matBump > w.matBuf.size) fatal("material buffer full");
   VkDescriptorSet set; VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; ai.descriptorPool = w.pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &P.set2; NC_CK(vkAllocateDescriptorSets(w.c.dev, &ai, &set)); m.sets.push_back(set);
   std::vector<VkWriteDescriptorSet> ws; VkDescriptorBufferInfo bi[2] = {{w.matBuf.buf, matOff, 512}, {w.matBuf.buf, stageOff, 256}}; std::vector<VkDescriptorImageInfo> ii; ii.reserve(64);
   for (uint32_t b = 0; b < 2; ++b) { VkWriteDescriptorSet wr = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; wr.dstSet = set; wr.dstBinding = b; wr.descriptorCount = 1; wr.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; wr.pBufferInfo = &bi[b]; ws.push_back(wr); }
-  for (auto& u : P.slots) { if (u.block != BLK_SAMPLER) continue; const size_t first = ii.size(); const Image& tex = spriteTexture ? *spriteTexture : part.hasTex ? part.tex : o.checker; for (uint32_t k = 0; k < (u.count ? u.count : 1); ++k) ii.push_back({spriteTexture ? w.sampClamp : w.samp, tex.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+  for (auto& u : P.slots) { if (u.block != BLK_SAMPLER) continue; const size_t first = ii.size(); const Image& tex = spriteTexture ? *spriteTexture : surfaceTexture ? *surfaceTexture : part.hasTex ? part.tex : o.checker; for (uint32_t k = 0; k < (u.count ? u.count : 1); ++k) ii.push_back({spriteTexture ? w.sampClamp : w.samp, tex.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
     VkWriteDescriptorSet wr = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; wr.dstSet = set; wr.dstBinding = u.binding; wr.descriptorCount = u.count ? u.count : 1; wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; wr.pImageInfo = &ii[first]; ws.push_back(wr); }
   vkUpdateDescriptorSets(w.c.dev, (uint32_t)ws.size(), ws.data(), 0, nullptr);
   uint8_t* mb = w.matBuf.ptr + matOff; memset(mb, 0, 512); memset(w.matBuf.ptr + stageOff, 0, 256);
@@ -393,6 +407,7 @@ static void objInitShadows(World::Impl& w) {
   const Prog& P = w.progs[prog]; const size_t floats = P.stride / 4; std::vector<float> vb(4 * floats, 0.f);
   const float pos[4][3] = {{-.5f, .5f, 0}, {.5f, .5f, 0}, {-.5f, -.5f, 0}, {.5f, -.5f, 0}}, uv[4][2] = {{0, 1}, {1, 1}, {0, 0}, {1, 0}}; const uint32_t idx[6] = {0, 2, 1, 2, 3, 1};   // x, y in -0.5..0.5, uv 0..1, v along +y
   for (size_t v = 0; v < 4; ++v) { size_t at = v * floats; for (auto& a : P.inputs) { for (int c = 0; c < a.second; ++c) vb[at + c] = a.first == "position" ? pos[v][c] : a.first == "uv" ? uv[v][c] : 0.f; at += (size_t)a.second; } }
+  if (activeRouteTrace) activeRouteTrace->add("object-geometry-upload", 1, "%s quad", __func__);
   ObjModel quad; quad.transparent = true; quad.prog = prog; quad.vb = makeBuf(w.c, vb.size() * 4, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT); memcpy(quad.vb.ptr, vb.data(), vb.size() * 4);
   quad.ib = makeBuf(w.c, sizeof idx, VK_BUFFER_USAGE_INDEX_BUFFER_BIT); memcpy(quad.ib.ptr, idx, sizeof idx);
   GeoPart g; g.count = 6; quad.parts.push_back(std::move(g));

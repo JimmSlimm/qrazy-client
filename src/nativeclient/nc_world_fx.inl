@@ -101,13 +101,6 @@ static void fxMarkImpl(World::Impl& w, int style, const double pos[3], const dou
   auto& ring = fx.marks[style];
   FxState::Slot& s = ring[fx.next[style]];
   fx.next[style] = (fx.next[style] + 1) % ring.size();
-  if (s.model < 0) {
-    const auto tex = radialTexture(st.stops);
-    const double white[3] = {1, 1, 1};
-    s.model = objBasicModel(w, std::vector<float>(vertices * 3), {}, std::vector<uint32_t>(maxIndices),
-                            tex.data(), 128, 128, white, 1, true);
-    s.node = objAddNode(w, s.model, 2, st.additive ? 4 : 3);
-  }
   if (s.node < 0) return;
   ObjModel& model = w.obj->models[s.model];
   auto* indices = reinterpret_cast<uint32_t*>(model.ib.ptr);
@@ -222,12 +215,6 @@ static void sprayPoses(World::Impl& w, const uint8_t* poses, int nPoses) {
 
 static void fxSparksImpl(World::Impl& w, const double pos[3], const double n[3]) {
   FxState& fx = fxOf(w);
-  if (fx.sparkModel < 0) {
-    const std::vector<uint8_t> tex = radialTexture({{0, {255, 255, 220, 1}}, {.3f, {255, 200, 80, .9f}}, {.7f, {255, 110, 20, .3f}}, {1, {0, 0, 0, 0}}});
-    const std::vector<float> pos4 = {-1, 1, 0, 1, 1, 0, -1, -1, 0, 1, -1, 0}, uv4 = {0, 0, 1, 0, 0, 1, 1, 1}; const std::vector<uint32_t> idx = {0, 1, 2, 2, 1, 3}; const double white[3] = {1, 1, 1};
-    fx.sparkModel = objBasicModel(w, pos4, uv4, idx, tex.data(), 128, 128, white, 1.0, true);
-    for (auto& sp : fx.sparks) { sp.node = objAddNode(w, fx.sparkModel, 2.0, 5); fxNodeHide(w, sp.node); }   // one shared model and material: sparks do not fade by opacity, they shrink
-  }
   const double len = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]); const double nn[3] = {len > 0 ? n[0] / len : 0, len > 0 ? n[1] / len : 1, len > 0 ? n[2] / len : 0};
   for (int k = 0; k < 3; ++k) {   // SPARKS_PER_HIT 3, marks.js addSparks
     FxState::Spark& p = fx.sparks[fx.sparkNext]; fx.sparkNext = (fx.sparkNext + 1) % fx.sparks.size(); const double sp = 60 + fx.rnd() * 120;
@@ -237,15 +224,14 @@ static void fxSparksImpl(World::Impl& w, const double pos[3], const double n[3])
 }
 
 static void fxBlastImpl(World::Impl& w, int weapon, const double pos[3], double radius, const double* normal, bool ghost) {   // ghost: another player's blast, grey and fainter (demo-viewer.js makeBlastMesh)
-  FxState& fx = fxOf(w); FxState::Blast& b = fx.blasts[fx.blastNext]; const size_t slot = fx.blastNext; fx.blastNext = (fx.blastNext + 1) % fx.blasts.size(); const double away[3] = {0, -1e5, 0};
+  FxState& fx = fxOf(w); FxState::Blast& b = fx.blasts[fx.blastNext]; fx.blastNext = (fx.blastNext + 1) % fx.blasts.size(); const double away[3] = {0, -1e5, 0};
   if (b.snode >= 0) fxNode(w, b.snode, away, nullptr, 1, 1, 1, false); if (b.node >= 0) fxNode(w, b.node, away, nullptr, 1, 1, 1, false);
   const bool plasma = weapon == 8, bfg = weapon == 9; const uint32_t hex = plasma ? 0x66c8ff : ghost ? 0xb8bcc4 : bfg ? 0x7dff4d : 0xffa040; b.ghost = ghost;
   if (plasma) {   // main.js spawnBlast: the plasma splash (plasma-splash.js), the core's plane and pose; it faces the surface normal, else the camera
-    if (b.smodel < 0) { b.smodel = objAddCoreModel(w, 15, false, 0, nullptr, nullptr, "splash", nullptr, (int)slot + 101); if (b.smodel >= 0) { b.snode = objAddNode(w, b.smodel, 2.0, 5); fxNodeHide(w, b.snode); } }
-    if (b.smodel >= 0) { b.splash = true; b.life = .12; b.age = 0; b.on = true; b.hasNormal = normal != nullptr; for (int c = 0; c < 3; ++c) { b.at[c] = pos[c]; b.normal[c] = normal ? normal[c] : 0; } return; }
+    if (b.smodel >= 0 && b.snode >= 0) { b.splash = true; b.life = .12; b.age = 0; b.on = true; b.hasNormal = normal != nullptr; for (int c = 0; c < 3; ++c) { b.at[c] = pos[c]; b.normal[c] = normal ? normal[c] : 0; } return; }
   }
   b.splash = false;
-  if (b.model < 0) { b.model = objAddCoreModel(w, 12, false, 0, nullptr, nullptr, "blast", nullptr, (int)slot + 1); if (b.model < 0) return; b.node = objAddNode(w, b.model, 2.0, 2); }
+  if (b.model < 0 || b.node < 0) return;
   if (w.obj->models[(size_t)b.model].diffusePtr) for (int c = 0; c < 3; ++c) w.obj->models[(size_t)b.model].diffusePtr[c] = (float)srgbToLinear(((hex >> (16 - 8 * c)) & 255) / 255.0);
   b.life = .25; b.radius = radius * .6; b.age = 0; b.on = true; const double s = b.radius * .3; const double q[4] = {0, 0, 0, 1};
   fxNode(w, b.node, pos, q, s, s, s, true); if (w.obj->models[(size_t)b.model].opacityPtr) *w.obj->models[(size_t)b.model].opacityPtr = ghost ? .35f : .8f;
@@ -267,19 +253,40 @@ static void fxProjectileEndImpl(World::Impl& w, int id) {
   FxState& fx = fxOf(w); auto it = fx.projs.find(id); if (it == fx.projs.end()) return; const double away[3] = {0, -1e5, 0}; fxNode(w, it->second.node, away, nullptr, 1, 1, 1, false); fx.freeProj[it->second.weapon].push_back(it->second.node); fx.projs.erase(it);
 }
 
-static void fxBeamEnd(World::Impl& w, FxState::Beam& b) {   // hide the beam's nodes; its models go back to the spare list (a new beam builds fresh ones: the points are baked)
+static void fxBeamEnd(World::Impl& w, FxState::Beam& b) {   // The slot keeps its mapped buffers and material sets for the next shot.
   const double away[3] = {0, -1e5, 0}; for (size_t k = 0; k < b.node.size(); ++k) fxNode(w, b.node[k], away, nullptr, 1, 1, 1, false); b.on = false;
 }
 static void fxBeamImpl(World::Impl& w, const double from[3], const double to[3]) {
   // the page (marks.js railBeam): the core's beam record, rc_beam_build(from, to): core / glow / halo tubes and the helix line, each its own material, faded by age (core and glow k^2, spiral k)
   FxState& fx = fxOf(w); FxState::Beam& b = fx.beams[fx.beamNext]; fx.beamNext = (fx.beamNext + 1) % fx.beams.size();
-  if (!b.node.empty()) { fxBeamEnd(w, b); for (size_t k = 0; k < b.node.size(); ++k) { rc_scene_destroy(w.obj->insts[(size_t)b.node[k]].node); w.obj->modelOfObjectId[(size_t)b.node[k]] = -1; objReleaseModel(w, b.model[k]); } b.node.clear(); b.model.clear(); b.base.clear(); b.spiral.clear(); }
+  fxBeamEnd(w, b);
   const int len = rc_beam_build(from[0], from[1], from[2], to[0], to[1], to[2]); if (len <= 0) return;
   const uint8_t* rp = rc_model_ptr(); const std::vector<uint8_t> rec(rp, rp + rd32(rp + 32)); const uint32_t nMeshes = rd32(rec.data() + 16), nNodes = rd32(rec.data() + 12), nMaterials = rd32(rec.data() + 20); const uint8_t* mshs = rec.data() + 40 + 280 * nNodes; const uint8_t* mats = mshs + 48 * nMeshes; const uint32_t matStride = rd32(rec.data() + 4) >= 2 ? 104 : 88; (void)nMaterials;
   const double zero[3] = {0, 0, 0};
   for (uint32_t k = 0; k < nMeshes; ++k) {
-    const int model = objModelFromRecord(w, "beam-" + std::to_string(fx.beamNext) + "-" + std::to_string(k) + "-" + std::to_string(w.obj->models.size()), "beam", 1.0, false, false, nullptr, 0, nullptr, nullptr, nullptr, nullptr, (int)k, rec.data()); if (model < 0) continue;
-    const int h = objAddNode(w, model, 1e5, 5); b.model.push_back(model); b.node.push_back(h); b.spiral.push_back(rd32(mats + matStride * rd32(mshs + 48 * k + 12) + 40) == 4);
+    const std::string id = "beam-" + std::to_string(fx.beamNext) + "-" + std::to_string(k);
+    const int previous = k < b.model.size() ? b.model[k] : -1;
+    const auto readMesh = [&](int reuse) {
+      return objModelFromRecord(w, id, "beam", 1.0, false, false, nullptr, 0, nullptr, nullptr,
+        nullptr, nullptr, (int)k, rec.data(), {}, -1, false, false, -1, reuse);
+    };
+    int model = readMesh(previous);
+    if (previous >= 0) {
+      if (model < 0) {
+        model = readMesh(-1);
+        if (model < 0) continue;
+        objReleaseModel(w, previous);
+        b.model[k] = model;
+        w.obj->insts[b.node[k]].model = model;
+        w.obj->modelOfObjectId[b.node[k]] = model;
+      }
+      fxNode(w, b.node[k], zero, nullptr, 1, 1, 1, true);
+      continue;
+    }
+    if (model < 0) break;
+    const int h = objAddNode(w, model, 1e5, 5);
+    if (h < 0) break;
+    b.model.push_back(model); b.node.push_back(h); b.spiral.push_back(rd32(mats + matStride * rd32(mshs + 48 * k + 12) + 40) == 4);
     const float* op = w.obj->models[(size_t)model].opacityPtr; b.base.push_back(op ? *op : 1.f); fxNode(w, h, zero, nullptr, 1, 1, 1, true);
   }
   b.age = 0; b.life = .6; b.on = true;
@@ -305,6 +312,51 @@ static void fxHookImpl(World::Impl& w, const double from[3], const double to[3],
 }
 static void fxHookEndImpl(World::Impl& w, int slot) {
   FxState& fx = fxOf(w); if (slot < 0 || slot >= (int)fx.hooks.size() || !fx.hooks[(size_t)slot].on) return; FxState::HookSet& hs = fx.hooks[(size_t)slot]; const double away[3] = {0, -1e5, 0}; fxNode(w, hs.head, away, nullptr, 1, 1, 1, false); for (int n : hs.links) fxNode(w, n, away, nullptr, 1, 1, 1, false); hs.on = false;
+}
+
+// Allocate effect pools on the gameplay device. Slots retain separate writable geometry and opacity.
+static void prepareWeaponEffects(World::Impl& w) {
+  FxState& fx = fxOf(w);
+  if (fx.sparkModel >= 0) return;
+  const double white[3] = {1, 1, 1};
+  const std::vector<float> positions(QC_MARK_CLIP_VERTICES * 3);
+  const std::vector<uint32_t> indices(QC_MARK_CLIP_DOUBLES - 1 - QC_MARK_CLIP_VERTICES * 5);
+  for (size_t style = 0; style < fx.styles.size(); ++style) {
+    const auto& spec = fx.styles[style];
+    const auto pixels = radialTexture(spec.stops);
+    const Image texture = makeTexture(w.c, pixels.data(), 128, 128, false);
+    for (auto& slot : fx.marks[style]) {
+      slot.model = objBasicModel(w, positions, {}, indices, nullptr, 0, 0, white, 1, true, nullptr, &texture);
+      slot.node = objAddNode(w, slot.model, 2, spec.additive ? 4 : 3);
+      fxNodeHide(w, slot.node);
+    }
+  }
+  {
+    const std::vector<uint8_t> tex = radialTexture({{0, {255, 255, 220, 1}}, {.3f, {255, 200, 80, .9f}}, {.7f, {255, 110, 20, .3f}}, {1, {0, 0, 0, 0}}});
+    const std::vector<float> pos4 = {-1, 1, 0, 1, 1, 0, -1, -1, 0, 1, -1, 0}, uv4 = {0, 0, 1, 0, 0, 1, 1, 1}; const std::vector<uint32_t> idx = {0, 1, 2, 2, 1, 3};
+    fx.sparkModel = objBasicModel(w, pos4, uv4, idx, tex.data(), 128, 128, white, 1.0, true);
+    for (auto& sp : fx.sparks) { sp.node = objAddNode(w, fx.sparkModel, 2.0, 5); fxNodeHide(w, sp.node); }   // one shared model and material: sparks do not fade by opacity, they shrink
+  }
+  for (size_t i = 0; i < fx.blasts.size(); ++i) {
+    auto& blast = fx.blasts[i];
+    blast.model = objAddCoreModel(w, 12, false, 0, nullptr, nullptr, "blast", nullptr, (int)i + 1);
+    blast.smodel = objAddCoreModel(w, 15, false, 0, nullptr, nullptr, "splash", nullptr, (int)i + 101);
+    if (blast.model >= 0) blast.node = objAddNode(w, blast.model, 2, 2);
+    if (blast.smodel >= 0) blast.snode = objAddNode(w, blast.smodel, 2, 5);
+    fxNodeHide(w, blast.node);
+    fxNodeHide(w, blast.snode);
+  }
+  const double origin[3] = {}, end[3] = {8192, 0, 0};
+  for (int weapon : {4, 5, 8, 9}) {
+    fxProjectileImpl(w, 0, weapon, origin, end, true);
+    fxProjectileEndImpl(w, 0);
+  }
+  fxHookImpl(w, origin, end, 0, false, 0);
+  fxHookEndImpl(w, 0);
+  for (auto& beam : fx.beams) {
+    fxBeamImpl(w, origin, end);
+    fxBeamEnd(w, beam);
+  }
 }
 
 static void fxUpdateImpl(World::Impl& w, double dt, const CameraIn& cam) {

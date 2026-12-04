@@ -156,6 +156,7 @@ struct World::Impl {
     auto it = texCache.find(key); if (it != texCache.end()) return it->second;
     TexturePixels pixels{key.first};
     if (pixels.load(*fs, mip, picmip)) {
+      if (activeRouteTrace) activeRouteTrace->add("map-texture", 1, "%s", key.first.c_str());
       ++st.texturesLoaded;
       return texCache[key] = pixels.upload(c);
     }
@@ -323,7 +324,12 @@ VkPipeline World::Impl::pipelineFor(uint32_t progId, const ObjectState& s) {
   VkDynamicState dyn[4] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_BLEND_CONSTANTS}; VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO}; dy.dynamicStateCount = 4; dy.pDynamicStates = dyn;
   VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO}; gi.stageCount = 2; gi.pStages = st2; gi.pVertexInputState = &vi; gi.pInputAssemblyState = &ia; gi.pViewportState = &vp; gi.pRasterizationState = &rs;
   gi.pMultisampleState = &ms; gi.pDepthStencilState = &ds; gi.pColorBlendState = &cb; gi.pDynamicState = &dy; gi.layout = P.layout; gi.renderPass = passSamples == VK_SAMPLE_COUNT_1_BIT ? rpScreen : rpScene;
-  VkPipeline pipe; NC_CK(vkCreateGraphicsPipelines(c.dev, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe)); ++st.pipelines; pipes[key] = {pipe, s}; return pipe;
+  VkPipeline pipe; NC_CK(vkCreateGraphicsPipelines(c.dev, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe)); ++st.pipelines;
+  if (activeRouteTrace) activeRouteTrace->add("world-pipeline", 1,
+    "program=%u key=%u samples=%u flags=%u blendMode=%u src=%u dst=%u depthFunc=%u",
+    progId, (unsigned)s.pipelineKey, (unsigned)passSamples, (unsigned)s.flags,
+    (unsigned)s.blendMode, (unsigned)s.blendSrc, (unsigned)s.blendDst, (unsigned)s.depthFunc);
+  pipes[key] = {pipe, s}; return pipe;
 }
 
 void World::setSceneSamples(VkRenderPass scenePass, VkSampleCountFlagBits samples) { ResourceScope own(&m->owned);
@@ -381,6 +387,20 @@ double World::farPlane() const { return std::max(rc_camera_clips()[1], m->mapFar
 
 void World::warmPipelines() { ResourceScope own(&m->owned);
   Impl& w = *m; w.passSamples = VK_SAMPLE_COUNT_1_BIT;   // the minimap's
+  if (w.obj) {
+    prepareWeaponEffects(w);
+    const int32_t* materials = (const int32_t*)rc_scene_array(A_MATERIAL);
+    for (const auto& inst : w.obj->insts) {
+      if (inst.model < 0 || inst.node < 0) continue;
+      ObjectState state;
+      const auto* materialState = rc_scene_material_state(materials[inst.node]);
+      if (!materialState) continue;
+      memcpy(&state, materialState, sizeof state);
+      const auto& model = w.obj->models[inst.model];
+      for (const auto& part : model.parts)
+        w.pipelineFor((uint32_t)(part.prog < 0 ? model.prog : part.prog), state);
+    }
+  }
   Camera cam{};
   cam.view[0] = cam.view[5] = cam.view[10] = cam.view[15] = 1;
   cam.proj[0] = cam.proj[5] = cam.proj[10] = 1e-9;
@@ -472,7 +492,7 @@ static void gpuBase(World::Impl& w, const Context& ctx) {
   const uint8_t whitePx[4] = {255, 255, 255, 255}, greyPx[4] = {128, 128, 128, 255}; w.white = makeTexture(ctx, whitePx, 1, 1, false); w.grey = makeTexture(ctx, greyPx, 1, 1, false);
 }
 
-bool World::load(const Context& ctx, const FileSource& fsrc, const std::string& bspRel, const std::string& scriptsFile, const std::string& filesList, VkRenderPass screenPass, const std::string& fixesJson) { ResourceScope own(&m->owned);
+bool World::load(const Context& ctx, const FileSource& fsrc, const std::string& bspRel, const std::string& scriptsFile, const std::string& filesList, VkRenderPass screenPass, const std::string& fixesJson, std::vector<uint8_t>* retainedBsp, int* mapArchive) { ResourceScope own(&m->owned);
   Impl& w = *m; const auto t0 = std::chrono::steady_clock::now(); w.c = ctx; w.fs = &fsrc; w.rpScreen = screenPass;
   const auto prog = [&](const char* stage, double f) { if (onProgress) { ResourceScope hosts(nullptr); onProgress(stage, f); } };
   prog("geometry", 0.02);
@@ -548,7 +568,10 @@ bool World::load(const Context& ctx, const FileSource& fsrc, const std::string& 
   gpuBase(w, ctx);
   // ---- geometry: the core's 14 doubles per vertex narrowed to floats (pos3 uv2 lm2 normal3 rgba4), indices as uint32
   w.vbuf = makeBuf(ctx, (size_t)nv * 56, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT); w.ibuf = makeBuf(ctx, (size_t)ni * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
-  { const double* v = rc_batch_vertices(); float* o = (float*)w.vbuf.ptr; for (size_t i = 0; i < (size_t)nv * 14; ++i) o[i] = (float)v[i]; memcpy(w.ibuf.ptr, rc_batch_indices(), (size_t)ni * 4); }
+  { const double* v = rc_batch_vertices(); float* o = (float*)w.vbuf.ptr; for (size_t i = 0; i < (size_t)nv * 14; ++i) o[i] = (float)v[i];
+    // far maps: batches are stored relative to a floating origin (the draw blocks' model matrix carries it), so positions come from the local array
+    if (const double* lp = rc_batch_positions_local()) for (size_t i = 0; i < (size_t)nv; ++i) { o[i * 14] = (float)lp[i * 3]; o[i * 14 + 1] = (float)lp[i * 3 + 1]; o[i * 14 + 2] = (float)lp[i * 3 + 2]; }
+    memcpy(w.ibuf.ptr, rc_batch_indices(), (size_t)ni * 4); }
   for (int i = 0; i < rc_page_count(); ++i) w.lmPages.push_back(makeTexture(ctx, rc_page_data(i), rc_page_width(i), rc_page_height(i), false));
 
   // ---- mirror / portal targets: one square image per registered surface, in the layout a sampler expects until the first pass renders into it
@@ -597,6 +620,8 @@ bool World::load(const Context& ctx, const FileSource& fsrc, const std::string& 
   for (uint32_t i = 0; i < w.mats.size(); ++i) if (w.mats[i].programId != NO_PROGRAM && w.mats[i].programId < w.progs.size() && !(w.mats[i].flags & MF_HIDDEN)) { prog("textures", 0.4 + 0.55 * (double)i / (double)std::max<size_t>(1, w.mats.size())); w.prepareMaterial(i); }
   prog("objects", 0.95);
   objInit(w);
+  if (retainedBsp) retainedBsp->swap(bsp);
+  if (mapArchive) *mapArchive = selectedArchive;
   w.st.loadSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   logf("world ready in %.1f s: %d programs, %d materials, %d textures (%d missing)", w.st.loadSeconds, w.st.programs, w.st.materials, w.st.texturesLoaded, w.st.texturesMissing);
   return true;

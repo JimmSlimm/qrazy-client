@@ -1,6 +1,19 @@
 {
   "releases": [
     {
+      "version": "0.7.3",
+      "date": "2026-12-04",
+      "added": [],
+      "changed": [
+        "Native matches: Maps load a little faster, with weapon effects prepared during the load and cached map data passed to the page sooner."
+      ],
+      "fixed": [
+        "Native matches: JOIN GAME from spectator no longer leaves the new run tainted.",
+        "Native matches: Walls and decals far from the map centre on huge maps like moko-ala no longer flicker.",
+        "Native matches: The console now shows all its lines at once instead of filling in while scrolling."
+      ]
+    },
+    {
       "version": "0.7.2",
       "date": "2026-12-03",
       "added": [],

@@ -1,4 +1,5 @@
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <iomanip>
 #include <sstream>
@@ -433,7 +434,21 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
 
   // ---- the map (optional: without --root the loop just clears)
   nc::PostPass post; uint32_t pathRevision = 0;
+  const bool traceMapLoad = std::getenv("QRAZY_TRACE_MAP_LOAD") != nullptr;
+  const auto markLoad = [&](const char* stage) {
+    if (traceMapLoad) nc::logf("map-load bsp=%s stage=%s qpc=%lld frequency=%lld", optBsp.c_str(), stage,
+      (long long)nc::qpcNow(), (long long)nc::qpcFrequency());
+  };
+  if (traceMapLoad) {
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    nc::logf("map-load clock epoch_us=%lld qpc=%lld frequency=%lld",
+      (long long)std::chrono::duration_cast<std::chrono::microseconds>(now).count(),
+      (long long)nc::qpcNow(), (long long)nc::qpcFrequency());
+  }
+  markLoad("archive-mount-start");
   nc::FileSource fs; fs.root = optRoot;
+  std::vector<uint8_t> simBsp;
+  int audioMapArchive = -1;
   nc::World world; bool haveWorld = false; double eye[3] = {0, 100, 0}, yaw0 = 0, pitch = 0, fov = g_set->fov;
   for (const auto& [pk, tier] : optPk3) { std::string p = pk; uint64_t off = 0; const size_t at = pk.rfind('@'); if (at != std::string::npos && at + 1 < pk.size() && pk.find_first_not_of("0123456789", at + 1) == std::string::npos) { p = pk.substr(0, at); off = strtoull(pk.c_str() + at + 1, nullptr, 10); }   // "file@offset": an archive inside a larger file
     std::string err; if (!fs.mountZip(p, &err, off, tier)) nc::fatal("%s", err.c_str()); nc::logf("mounted %s", p.c_str()); }
@@ -442,6 +457,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     fs.mountFile(spec.substr(0, eq), spec.substr(eq + 1, at - eq - 1), strtoull(spec.c_str() + at + 1, nullptr, 10), strtoull(spec.c_str() + plus + 1, nullptr, 10));
   }
   if (!g_assetsDir.empty()) { optFonts = g_assetsDir + "/fonts"; optHudAssets = g_assetsDir + "/hud"; }   // the client's own copies, next to the program
+  markLoad("archives-mounted");
   nc::Hud hud; bool haveHud = false;
   if (optSim && !optNoHud) { haveHud = hud.init(c, rp, optFonts, optHudAssets); if (haveHud) hud.clearAllElements(); }   // the core's element table outlives a match (one process, one core): a new match starts empty (the page's new recorder resends every live element, but never clears the stale ones, e.g. the vote line)
   if (haveHud) g_hudPtr = &hud;
@@ -481,7 +497,12 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   };
   if (haveHud) {   // the page's pixel ratio is in its settings message that may already be waiting (the main loop applies it later): the loading text must have the right size
     std::string j; { std::lock_guard<std::mutex> g(g_pageMu); j = g_settingsJson; } nc::J r; if (!j.empty() && nc::parseJson(j, r) && r.t == nc::J::Obj) { const nc::J* ho = r.get("host"); const double dpr = ho ? ho->num("dpr", 0) : 0; if (dpr > 0) hud.setUiScale((float)dpr); } }
-  world.onProgress = [&](const char* stage, double f) { if (host) hub.service(); showLoading("Loading " + loadName + ": " + stage, f, false); };
+  std::string lastLoadStage;
+  world.onProgress = [&](const char* stage, double f) {
+    if (traceMapLoad && lastLoadStage != stage) { markLoad(stage); lastLoadStage = stage; }
+    if (host) hub.service();
+    showLoading("Loading " + loadName + ": " + stage, f, false);
+  };
   if (!optRunway && !optRoot.empty()) showLoading("Loading " + loadName + "â¦", -1, true);
   if (optRunway) {   // the built-in runway: no map, the core builds its model (rc_model_build kind 16, the sim's own frame, identity placement)
     haveWorld = world.loadObjectsOnly(c, fs, rp); if (!haveWorld) nc::fatal("objects-only scene failed");
@@ -491,7 +512,9 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     { std::string j; { std::lock_guard<std::mutex> g(g_pageMu); j = g_settingsJson; } if (!j.empty()) coreSettings(j); }   // the message that arrived since the start: picmip and mapFx are read by the load
     world.setLoadOptions((int)g_set->picmip, g_set->mapFx != 0);
     world.setPhysics(!optPql);
-    haveWorld = world.load(c, fs, optBsp, optScripts, optFiles, rp, readText(optFixes));
+    markLoad("world-load-start");
+    haveWorld = world.load(c, fs, optBsp, optScripts, optFiles, rp, readText(optFixes), optSim ? &simBsp : nullptr, &audioMapArchive);
+    markLoad("world-load-return");
     if (!haveWorld) nc::fatal("map load failed");
     if (!world.spawn(eye, yaw0)) nc::logf("no spawn entity; camera at (0,100,0)");
     if (optHasPos) memcpy(eye, optPos, sizeof eye); if (optHasYaw) yaw0 = optYaw;
@@ -511,8 +534,12 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   const double mmCx = (bounds[0] + bounds[3]) / 2, mmCz = (bounds[2] + bounds[5]) / 2;
   const double mmSide = std::max(bounds[3] - bounds[0], bounds[5] - bounds[2]) * 1.08 + 100;
   const double mmMinY = bounds[1];
-  if (haveWorld && haveHud) world.warmPipelines();
-  if (haveWorld && g_set->antialias != 0) world.setSceneSamples(aaScenePass, aaSamples);   // during the load, not in the first frame
+  bool awaitingGameplayPresent = traceMapLoad, awaitingMovement = traceMapLoad;
+  int64_t previousGameplayPresent = 0;
+  nc::RouteTrace routeTrace;
+  struct ResetRouteTrace { ~ResetRouteTrace() { nc::activeRouteTrace = nullptr; } } resetRouteTrace;
+  std::vector<double> routeIntervals;
+  if (traceMapLoad) routeIntervals.reserve(32768);
   nc::FollowClock ghostClock; QcComposeOut compose{}; QcMinimapOut mmView{}; bool mmReset = true; static float mmGhost[QC_MINIMAP_TRACK_POINTS * 2];   // the world composition: the core decides, the client draws
   std::map<int, int> ownGun; struct CustomItem { int handle; double pos[3]; }; std::vector<CustomItem> customItems;   // /custommodel (ownGun: the built-in handle a custom one replaced), /custompickup
   int64_t followClockBoundary = 0, ghostClockReceived = 0;
@@ -538,8 +565,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   std::vector<int> raceFlagHandles;
   bool emptyClicked = false;   /* one fire_empty per trigger pull */
   double gunKick = 0;
-  std::vector<uint8_t> simBsp; std::string simFixes, simName;   // what the sim was loaded from: a respawn loads it again (the core has no reset call)
-  int audioMapArchive = -1;
+  std::string simFixes, simName;   // what the sim was loaded from: a respawn loads it again (the core has no reset call)
   nc::Sim sim; nc::PlayerView cur; std::vector<uint8_t> poseBytes; int nPoses = 0; bool poseDirty = true; bool moversNew = false; bool poseNowWanted = false; bool spawnAfterMode = false;   /* a mode reload spawned at the map spawn; the page's spawn slot follows it */ std::string heldEvents;   /* restart / page command: run events (JSON objects) waiting for the next state push */
   double simPushAt = -1e9; int pushTainted = -1, pushRun = -1;
   const auto loadSim = [&]() {
@@ -621,7 +647,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     simFixes = readText(optFixes);
     if (optRunway) { optMapName = "runway"; if (!loadSim()) nc::fatal("sim: %s", sim.error().c_str()); }
     else {
-    std::vector<uint8_t>& bsp = simBsp; if (!haveWorld || !fs.read(optBsp, bsp, &audioMapArchive)) nc::fatal("--sim needs --root and --bsp");
+    if (!haveWorld || simBsp.empty()) nc::fatal("--sim needs --root and --bsp");
     std::string name = optBsp.substr(optBsp.find_last_of('/') == std::string::npos ? 0 : optBsp.find_last_of('/') + 1); name = name.substr(0, name.find_last_of('.')); optMapName = name;
     simName = name; if (!loadSim()) nc::fatal("sim: %s", sim.error().c_str());
     }
@@ -665,6 +691,10 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   bool renderVql = !optPql;   // the physics version the render world shows: ours, or the first-person followed player's
   const auto buildTriggers = [&] { if (!haveWorld) return; world.buildTriggerOverlay(optSim ? simFixes : readText(optFixes), loadName, renderVql, optRunway); world.showTriggerOverlay(optShowTriggers || g_showTriggers); };
   buildTriggers();
+  markLoad("pipeline-warm-start");
+  if (haveWorld) world.warmPipelines();
+  if (haveWorld && g_set->antialias != 0) world.setSceneSamples(aaScenePass, aaSamples);   // during the load, not in the first frame
+  markLoad("pipeline-warm-return");
   if (haveHud && (haveWorld && !optRunway)) { world.onProgress = nullptr; showLoading("Loading " + loadName + ": starting", 0.98, true); hud.endLoading(); }
   nc::Audio audio; bool haveAudio = false;
   if (sessionAudio && !optNoSound) { haveAudio = audio.init(&fs, audioMapArchive); }
@@ -1197,7 +1227,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         if (!sharedMatch) g_input.reset(nc::inputSeconds(nc::qpcNow()));
         nc::logf("%s: %.1f ms, at (%.1f %.1f %.1f)", why, double(nc::qpcNow() - r0) * 1000.0 / (double)freq, cur.pos[0], cur.pos[1], cur.pos[2]);
       };
-      auto restartSim = [&](const char* why) {
+      auto restartSim = [&](const char* why, bool keepFly = false) {   // keepFly: only the spectator's own restart key re-enters free fly; the page's respawn (JOIN GAME) must not taint the new run
         const int64_t r0 = nc::qpcNow();
         if (sharedMatch) {
           if (nc::matchOp(QC_MATCH_RESET, nc::inputSeconds(r0)) != 1) return;
@@ -1205,7 +1235,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           if (sim.frozen()) return;
           sim.restart();
         }
-        if (followN == 0) sim.setNoclip(true);
+        if (keepFly && followN == 0) sim.setNoclip(true);
         afterRespawn(why, r0);
       };
       for (const PageMessage& message : ops) {
@@ -1232,7 +1262,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
               g_input.yaw = r.state[29]; g_input.pitch = r.state[30]; g_input.resetForPlacement(nc::inputSeconds(nc::qpcNow())); cameraReset = true; }
           }
           nc::logf("cmd %d -> bits %d", cmd, r.bits); if (g_pageJs) g_pageJs(commandScript(cmd, r).c_str());
-          if (cmd == 10 && spawnAfterMode) { spawnAfterMode = false; if (r.state && ((int)r.state[0] & 128)) restartSim("custom spawn after mode reload"); }   // PR_SPAWNSLOT with PRF_SPAWN
+          if (cmd == 10 && spawnAfterMode) { spawnAfterMode = false; if (r.state && ((int)r.state[0] & 128)) restartSim("custom spawn after mode reload", true); }   // PR_SPAWNSLOT with PRF_SPAWN
         }
         else if (op == "giveitem") { const std::string nm = j.str("name"); if (!sim.giveItem(nm, j.num("count", 0), j.num("capSeconds", 0))) nc::logf("giveitem %s: refused", nm.c_str()); }
         else if (op == "stat") sim.setStat((int)j.num("id", 0), j.num("v", 0));   // not sent by the page yet: health 0, armor 1, flight fuel 2
@@ -1323,7 +1353,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         const std::string_view name = qc_ses_action_name(int(action.action));
         if (name.empty() || (g_pagePaused && name != "softPause" && name != "menu" && !(sharedMatch && name == "restart"))) continue;
         if (name == "restart") {
-          if (followN <= 0) restartSim("respawn (key)");
+          if (followN <= 0) restartSim("respawn (key)", true);
           else if (g_simOut) {   // spectator POV: the page owns the follow, so it leaves for free fly (jump) and then does its own restart (spawn, practice aids off)
             pageActions += pageActions.empty() ? "{\"inputActions\":[" : ",";
             const std::string code = g_input.domCode(action.code);
@@ -1374,8 +1404,20 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       soundMute(!g_input.menuRequested && !g_pagePaused);
       const double now = nc::inputSeconds(nc::qpcNow());
       if (active && captureAttack) qc_ses_key(captureAttack, 1, now);
+      const double teleportBefore = traceMapLoad && sim.out() ? sim.out()[33] : 0;
       const int ran = qc_ses_advance(now);
       if (ran > 0) {
+        if (awaitingMovement && active && !g_pagePaused && !g_input.typing.load() && followN < 0 &&
+            !sim.frozen() && (qc_ses_held_mask() & 15)) {
+          markLoad("first-active-tick-with-direction-held");
+          awaitingMovement = false;
+        }
+        if (traceMapLoad && sim.out() && sim.out()[33] != teleportBefore) {
+          const auto landed = sim.player();
+          nc::logf("map-load tick teleport qpc=%lld serial=%.0f->%.0f from=%.1f,%.1f,%.1f to=%.1f,%.1f,%.1f",
+            (long long)nc::qpcNow(), teleportBefore, sim.out()[33], cur.pos[0], cur.pos[1], cur.pos[2],
+            landed.pos[0], landed.pos[1], landed.pos[2]);
+        }
         ticksRun += ran;
         g_runs.takeResult();
         cur = sim.player();
@@ -1422,6 +1464,9 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       evs.clear();
       sim.drainEvents(evs);
       for (const nc::Sim::Event& e : evs) {
+        if (nc::activeRouteTrace && (e.type == QC_EV_FIRE || e.type == QC_EV_EXPLOSION ||
+            e.type == QC_EV_IMPACT || e.type == QC_EV_WEAPON_PICKUP || e.type == QC_EV_PICKUP))
+          routeTrace.add("simulation-event", 1, "type=%d weapon=%d id=%d", e.type, e.weapon, e.id);
         if (e.type == QC_EV_SHOT) { gunKick = 1; const auto g = gunHandle.find(e.weapon); if (followN < 0 && g != gunHandle.end()) world.viewGunFired(g->second); }
         if (haveNet && followN < 0) {
           if (e.type == QC_EV_FIRE) {
@@ -1794,7 +1839,20 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     NC_CK(vkQueueSubmit(c.queue, 1, &sub, fence));
     VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR}; pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &sc.done[idx]; pi.swapchainCount = 1; pi.pSwapchains = &sc.sc; pi.pImageIndices = &idx;
     VkResult pr = vkQueuePresentKHR(c.queue, &pi);
-    if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) ++g_presents;
+    if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) {
+      ++g_presents;
+      if (traceMapLoad && haveWorld) {
+        const int64_t now = nc::qpcNow();
+        if (previousGameplayPresent) routeIntervals.push_back((now - previousGameplayPresent) * 1000.0 / freq);
+        previousGameplayPresent = now;
+        ++routeTrace.nextFrame;
+        nc::activeRouteTrace = &routeTrace;
+      }
+      if (awaitingGameplayPresent && haveWorld) {
+        markLoad("first-gameplay-present-accepted");
+        awaitingGameplayPresent = false;
+      }
+    }
     if (resizeStarted && (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR)) {
       nc::logf("resize: first Vulkan present accepted after %.1f ms", 1000.0 * (nc::qpcNow() - resizeStarted) / freq);
       resizeStarted = 0;
@@ -1866,6 +1924,24 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   vkDeviceWaitIdle(c.dev); if (shotPending) writePngBgra(optShot, shotBuf.ptr, shotW, shotH);
   nc::destroyMatchGraphics(c, sc); gpuGuard.done = true;   // release all match resources before the next match
   platShutdown(plat);
+  nc::activeRouteTrace = nullptr;
+  if (!routeIntervals.empty()) {
+    auto sorted = routeIntervals;
+    std::sort(sorted.begin(), sorted.end());
+    const auto percentile = [&](size_t p) { return sorted[(sorted.size()*p+99)/100-1]; };
+    const double median = percentile(50);
+    nc::logf("map-load intervals n=%zu p50_ms=%.3f p95_ms=%.3f p99_ms=%.3f max_ms=%.3f",
+      sorted.size(), median, percentile(95), percentile(99), sorted.back());
+    for (size_t i = 0; i < routeIntervals.size(); ++i)
+      nc::logf("map-load frame=%zu delta_ms=%.4f spike=%d", i+2, routeIntervals[i], routeIntervals[i] > 2*median);
+  }
+  std::map<std::string, size_t> lateCounts;
+  for (const auto& event : routeTrace.events) {
+    lateCounts[event.kind] += event.count;
+    nc::logf("map-load frame=%zu kind=%s count=%u %s", event.frame, event.kind.c_str(), event.count, event.detail.c_str());
+  }
+  for (const auto& count : lateCounts)
+    nc::logf("map-load late kind=%s count=%zu", count.first.c_str(), count.second);
   nc::logf("exit after %ld frames", frames);
   return 0;
 }

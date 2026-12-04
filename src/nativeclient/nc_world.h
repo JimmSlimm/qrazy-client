@@ -35,7 +35,7 @@ class World {
   World();
   ~World();
   // Loads one map from the files in `fs`. bsp = path of the .bsp inside fs; scriptsFile / filesList = the merged shader script text and the newline list of archive files (host-prepared for now).
-  bool load(const Context& c, const FileSource& fs, const std::string& bsp, const std::string& scriptsFile, const std::string& filesList, VkRenderPass screenPass, const std::string& fixesJson = std::string());
+  bool load(const Context& c, const FileSource& fs, const std::string& bsp, const std::string& scriptsFile, const std::string& filesList, VkRenderPass screenPass, const std::string& fixesJson = std::string(), std::vector<uint8_t>* retainedBsp = nullptr, int* mapArchive = nullptr);
   // No map: only objects (the runway, a view weapon). Sets up the GPU side without a BSP; frames are planned from the core's resident scene (rc_scene_frame).
   bool loadObjectsOnly(const Context& c, const FileSource& fs, VkRenderPass screenPass);
   // One of the core's own models (rc_model_build kind, e.g. 16 the runway) in the record's own coordinates; returns a handle for setObject, -1 on failure. radius: a sphere around the origin that holds it (culling).
