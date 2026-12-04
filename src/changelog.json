@@ -1,6 +1,15 @@
 {
   "releases": [
     {
+      "version": "0.7.4",
+      "date": "2026-12-04",
+      "added": [],
+      "changed": [],
+      "fixed": [
+        "Native matches: Maps that use external lightmap images, like hgb-j4n-vs-roman, no longer have black or misplaced lighting."
+      ]
+    },
+    {
       "version": "0.7.3",
       "date": "2026-12-04",
       "added": [],

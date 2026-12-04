@@ -114,8 +114,8 @@ struct TexturePixels {
     return true;
   }
 
-  Image upload(const Context& c) const {
-    return makeTexture(c, rgba.data(), size[0], size[1], true, !getenv("QRAZY_NC_LINEARTEX"));
+  Image upload(const Context& c, bool lightmap = false) const {   // lightmap: external lm_NNNN images are linear light and top-down rows (the lightmap uv is not v-flipped), like the BSP pages
+    return makeTexture(c, rgba.data(), size[0], size[1], !lightmap, !lightmap && !getenv("QRAZY_NC_LINEARTEX"));
   }
 };
 
@@ -158,7 +158,7 @@ struct World::Impl {
     if (pixels.load(*fs, mip, picmip)) {
       if (activeRouteTrace) activeRouteTrace->add("map-texture", 1, "%s", key.first.c_str());
       ++st.texturesLoaded;
-      return texCache[key] = pixels.upload(c);
+      return texCache[key] = pixels.upload(c, !mip || key.first.find("/lm_") != std::string::npos);   // external lightmaps (maps/<map>/lm_NNNN) are linear light, also when a shader names them as a plain stage image
     }
     ++st.texturesMissing; if (st.texturesMissing <= 12) logf("missing texture: %s", key.first.c_str());
     return texCache[key] = grey;
