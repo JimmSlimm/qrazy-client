@@ -190,7 +190,18 @@ class App final : public CefApp, public CefRenderProcessHandler {
     if (it == bindings.end() || !it->second.context->IsValid()) return true;
     auto& binding = it->second;
     binding.context->Enter();
-    binding.dispatch->ExecuteFunction(nullptr, {CefV8Value::CreateString(message->GetArgumentList()->GetString(0))});
+    auto args = message->GetArgumentList();
+    CefV8ValueList values{CefV8Value::CreateString(args->GetString(0))};
+    if (args->GetSize() == 2 && args->GetType(1) == VTYPE_BINARY) {
+      auto bytes = args->GetBinary(1);
+      const size_t size = bytes->GetSize();
+      auto store = size && size <= 1048576 ? CefV8BackingStore::Create(size) : nullptr;
+      if (store && bytes->GetData(store->Data(), size, 0) == size) {
+        auto buffer = CefV8Value::CreateArrayBufferFromBackingStore(store);
+        if (buffer) values.push_back(buffer);
+      }
+    }
+    binding.dispatch->ExecuteFunction(nullptr, values);
     binding.context->Exit(); return true;
   }
  private:

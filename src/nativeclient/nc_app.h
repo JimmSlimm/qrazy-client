@@ -15,6 +15,7 @@ bool appTextInputWanted();                // a text box is open: the host runs S
 #endif
 
 void appSetAssetsDir(const std::string& dir);   // the folder with fonts/ and hud/ (the client's own files); standalone uses the dev paths
+void appSetMenuFrame(void (*callback)(const uint8_t*, int, int));
 void appSetMenuRequest(void (*f)());                                // embedded: called (on the render thread) when the player presses Esc; the host shows the page's menu
 void appSetTabCallback(void (*f)(bool down));                      // embedded: Tab went down / up in the native view; the host passes it to the page, which reports the information board
 void appSetBoard(const std::string& json);                          // embedded: the page's information board message (any thread): {"held":bool,"snap":{...}}

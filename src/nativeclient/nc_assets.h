@@ -38,7 +38,22 @@ std::string lowerStr(std::string s);
 bool loadImage(const FileSource& fs, const std::string& name, std::vector<uint8_t>& rgba, int& w, int& h);
 bool decodeEncodedImage(const uint8_t* data, size_t len, std::vector<uint8_t>& rgba, int& w, int& h);   // PNG / JPEG in memory
 
+// Bound temporary staging memory while warming a map. Flush before drawing its images.
+class TextureUploadBatch {
+ public:
+  explicit TextureUploadBatch(const Context& context) : context_(context) {}
+  TextureUploadBatch(const TextureUploadBatch&) = delete;
+  ~TextureUploadBatch() { flush(); }
+  void add(Image image, Buf staging, uint32_t mips);
+  void flush();
+ private:
+  const Context& context_;
+  struct Upload { Image image; Buf staging; uint32_t mips; };
+  std::vector<Upload> pending_;
+  size_t bytes_ = 0;
+};
+
 // RGBA8 UNORM texture with a full mip chain made by blits. flipRows: the game's textures are stored bottom-up for GL.
-Image makeTexture(const Context& c, const uint8_t* rgba, int w, int h, bool flipRows, bool srgb = false, const char* caller = __builtin_FUNCTION());   // srgb: the texels are sRGB-encoded colour (the map's images, as the frame packet says) and are sampled to linear; false: linear data (lightmap pages, the HUD)
+Image makeTexture(const Context& c, const uint8_t* rgba, int w, int h, bool flipRows, bool srgb = false, const char* caller = __builtin_FUNCTION(), TextureUploadBatch* batch = nullptr);   // srgb: the texels are sRGB-encoded colour (the map's images, as the frame packet says) and are sampled to linear; false: linear data (lightmap pages, the HUD)
 
 }  // namespace nc

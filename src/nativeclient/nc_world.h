@@ -53,7 +53,7 @@ class World {
   int addPlate(const uint8_t* rgba, int w, int h);   // a unit quad facing +z with this straight-alpha image
   void setNodePose(int handle, const double pos[3], const double quat[4], const double scale[3], bool visible);
   int addRaceFlag();
-  void setRaceFlag(int handle, const double pos[3], int kind, bool taken, bool expected);
+  void setRaceFlag(int handle, const double pos[3], int kind, bool taken, bool expected, double markerScale = 1.0);
   void setOpacity(int handle, double opacity);   // of the handle's model
   int addViewWeaponGlb(const std::vector<uint8_t>& glb, double scale);   // /custommodel: fitted by rc_fit_standard(scale)
   int addObjectGlb(const std::vector<uint8_t>& glb, double size, uint32_t glow);   // /custompickup
@@ -128,7 +128,8 @@ class World {
 
   // Fit the pickup to size, or create its marker. setObject places the resulting handle each frame.
   int addPickup(uint32_t weapon, const std::string& glbRel, const char* icons, double size,
-                uint32_t marker, uint32_t glow, double radius, double stretch);
+                uint32_t marker, uint32_t glow, double radius, double stretch, int iconCell = -1);   // iconCell: the HUD icon sheet cell (a weapon in bar order) drawn on an ammo box, -1 the plain crate mark
+  void setIconSheet(std::vector<uint8_t> rgba, int w, int h);   // hud-icons.png (32 px cells, white silhouettes), for the ammo box icons
   // The !showtriggers overlay (rc_trigger_overlay): built hidden for the loaded map (the same fixes text, map name and physics the sim is loaded with) or the runway; call again after a physics mode change
   // (the old one is freed). Label images are uploaded here. showTriggerOverlay shows or hides it (the page's settings.showTriggers).
   bool buildTriggerOverlay(const std::string& fixes, const std::string& name, bool vql, bool runway);

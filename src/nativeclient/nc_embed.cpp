@@ -95,6 +95,7 @@ void tc_core_prepare(const char* cacheDir, bool fetch, bool staging) {
   if (fetch) nc::startCoreUpdate(g_coreCache, staging, QC_INTERFACE_VERSION);
 }
 void tc_core_wait() { nc::waitCoreUpdate(); }
+void tc_set_menu_frame(void (*callback)(const uint8_t*, int, int)) { appSetMenuFrame(callback); }
 void tc_set_menu_request(void (*f)()) { appSetMenuRequest(f); }
 void tc_set_tab(void (*f)(bool)) { appSetTabCallback(f); }
 void tc_tab_json(const char* json) { appSetBoard(json ? json : ""); }

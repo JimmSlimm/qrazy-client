@@ -112,6 +112,53 @@ static int objLitProgram(World::Impl& w, uint32_t facts) { return objProgram(w, 
 // fit = true: centred on the bounds and scaled so the largest side is `size` (pickups); false: the record's own coordinates, as the core placed them (the runway, the view weapon rig).
 // xf (may be null): turn about y, scale, then translation x y z (the fit of a contributed weapon file: rc_fit_weapon), applied to the baked vertices and normals
 // part (with rotorName): 0 the whole record, 1 everything but the named rotor node and what hangs below it, 2 only that rotor, its vertices relative to the rotor node's origin (pivotOut); a rotor is a child node the host spins.
+// The ammo box icon (ammo-icons.js): a dark rounded 128 px square with the weapon's white HUD silhouette in its bar colour; no cell (-1) draws the plain crate mark.
+static std::vector<uint8_t> g_iconSheet; static int g_iconSheetW = 0, g_iconSheetH = 0, g_iconCell = -1;
+void World::setIconSheet(std::vector<uint8_t> rgba, int w, int h) { g_iconSheet = std::move(rgba); g_iconSheetW = w; g_iconSheetH = h; }
+static void objMakeAmmoIcon(int cell, std::vector<uint8_t>& out, int& iw, int& ih) {
+  static const uint8_t COL[9][3] = {{0x4d,0xa3,0xff},{0xf5,0xd7,0x6e},{0xff,0xb4,0x5a},{0x6f,0xdc,0x72},{0xff,0x6b,0x5a},{0x3d,0xff,0xb0},{0xb2,0x8c,0xff},{0x7d,0xff,0x4d},{0xc4,0xb4,0x80}};
+  static const uint8_t GEN[3] = {0xc8,0xc8,0xc8};
+  const int N = 128, pad = 18, rad = 18; iw = ih = N; out.assign((size_t)N * N * 4, 0);
+  const uint8_t* col = cell >= 0 && cell < 9 ? COL[cell] : GEN;
+  const bool sheet = cell >= 0 && cell < 9 && (cell + 1) * 32 <= g_iconSheetW && g_iconSheetH >= 32 && g_iconSheet.size() >= (size_t)g_iconSheetW * g_iconSheetH * 4;
+  for (int y = 0; y < N; ++y) for (int x = 0; x < N; ++x) {
+    uint8_t* p = &out[((size_t)y * N + x) * 4];
+    const int cx = x < rad ? rad - x : x >= N - rad ? x - (N - 1 - rad) : 0, cy = y < rad ? rad - y : y >= N - rad ? y - (N - 1 - rad) : 0;
+    if (cx * cx + cy * cy > rad * rad) continue;   // outside the rounded corner: transparent
+    float a = 0;
+    const float u = (x - pad + 0.5f) / (N - 2 * pad), v = (y - pad + 0.5f) / (N - 2 * pad);
+    if (u >= 0 && u < 1 && v >= 0 && v < 1) {
+      if (sheet) {   // bilinear sample of the cell's alpha
+        const float sx = std::min(std::max(u * 32 - 0.5f, 0.f), 31.f), sy = std::min(std::max(v * 32 - 0.5f, 0.f), 31.f); const int x0 = (int)sx, y0 = (int)sy, x1 = std::min(x0 + 1, 31), y1 = std::min(y0 + 1, 31); const float fx = sx - x0, fy = sy - y0;
+        const auto A = [&](int xx, int yy) { return g_iconSheet[((size_t)yy * g_iconSheetW + cell * 32 + xx) * 4 + 3] / 255.f; };
+        a = (A(x0, y0) * (1 - fx) + A(x1, y0) * fx) * (1 - fy) + (A(x0, y1) * (1 - fx) + A(x1, y1) * fx) * fy;
+      } else {   // the crate mark: an outlined box with two bands (viewBox 24: rect 5..19, bands at 10 and 14)
+        const float X = u * 24, Y = v * 24; const bool inBox = X >= 5 && X <= 19 && Y >= 5 && Y <= 19, inner = X >= 6 && X <= 18 && Y >= 6 && Y <= 18;
+        a = (inBox && (!inner || fabsf(Y - 10) < 0.75f || fabsf(Y - 14) < 0.75f)) ? 1.f : 0.f;
+      }
+    }
+    p[0] = (uint8_t)(0x16 * (1 - a) + col[0] * a + 0.5f); p[1] = (uint8_t)(0x18 * (1 - a) + col[1] * a + 0.5f); p[2] = (uint8_t)(0x1c * (1 - a) + col[2] * a + 0.5f); p[3] = 255;
+  }
+}
+// Gives each flat plane (a connected set of triangles) of the icon parts its own 0..1 UV square, upright seen from outside: image up is world +Y on a side plane and -Z on a top / bottom plane (ammo-icons.js remapIconUVs).
+static void objRemapIconUVs(const std::vector<float>& pos, const std::vector<float>& nrm, const std::vector<uint32_t>& idx, uint32_t first, uint32_t count, std::vector<float>& uv) {
+  std::map<uint32_t, uint32_t> parent; const auto find = [&](uint32_t i) { if (!parent.count(i)) parent[i] = i; while (parent[i] != i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+  for (uint32_t t = first; t + 2 < first + count; t += 3) { const uint32_t a = find(idx[t]); for (int k = 1; k < 3; ++k) parent[find(idx[t + k])] = a; }
+  std::map<uint32_t, std::vector<uint32_t>> planes; for (const auto& kv : std::map<uint32_t, uint32_t>(parent)) planes[find(kv.first)].push_back(kv.first);
+  for (auto& pl : planes) {
+    const std::vector<uint32_t>& vs = pl.second; const uint32_t f = vs[0]; double n[3] = {nrm[f * 3], nrm[f * 3 + 1], nrm[f * 3 + 2]};
+    if (n[0] == 0 && n[1] == 0 && n[2] == 0) for (uint32_t t = first; t + 2 < first + count; t += 3) {   // no vertex normals: the face normal of a triangle on this plane
+      if (find(idx[t]) != pl.first) continue; const float* A = &pos[idx[t] * 3]; const float* B = &pos[idx[t + 1] * 3]; const float* C = &pos[idx[t + 2] * 3];
+      const double e1[3] = {B[0]-A[0], B[1]-A[1], B[2]-A[2]}, e2[3] = {C[0]-A[0], C[1]-A[1], C[2]-A[2]}; n[0] = e1[1]*e2[2]-e1[2]*e2[1]; n[1] = e1[2]*e2[0]-e1[0]*e2[2]; n[2] = e1[0]*e2[1]-e1[1]*e2[0]; break; }
+    const double len = sqrt(n[0]*n[0] + n[1]*n[1] + n[2]*n[2]); if (len > 0) for (double& c : n) c /= len; else n[1] = 1;
+    const bool side = fabs(n[1]) < 0.7; const double up[3] = {0, side ? 1.0 : 0.0, side ? 0.0 : -1.0}, rt[3] = {up[1]*n[2]-up[2]*n[1], up[2]*n[0]-up[0]*n[2], up[0]*n[1]-up[1]*n[0]};
+    double smin = 1e30, smax = -1e30, tmin = 1e30, tmax = -1e30; std::vector<std::pair<double, double>> st; st.reserve(vs.size());
+    for (uint32_t v : vs) { const float* P = &pos[v * 3]; const double s = P[0]*rt[0] + P[1]*rt[1] + P[2]*rt[2], t = P[0]*up[0] + P[1]*up[1] + P[2]*up[2]; st.push_back({s, t}); smin = std::min(smin, s); smax = std::max(smax, s); tmin = std::min(tmin, t); tmax = std::max(tmax, t); }
+    const double ds = smax - smin > 0 ? smax - smin : 1, dt = tmax - tmin > 0 ? tmax - tmin : 1;
+    for (size_t i = 0; i < vs.size(); ++i) { uv[vs[i] * 2] = (float)((st[i].first - smin) / ds); uv[vs[i] * 2 + 1] = (float)(1 - (st[i].second - tmin) / dt); }
+  }
+}
+
 static int objModelFromRecord(World::Impl& w, const std::string& id, const std::string& glbRel, double size, bool fit, bool gun = false, const double* xf = nullptr, int part = 0, const char* rotorName = nullptr, double* pivotOut = nullptr, const char* meshName = nullptr, const double* tint = nullptr, int meshIndex = -1, const uint8_t* recIn = nullptr, std::string_view iconMaterial = {}, int attachmentFlags = -1, bool replaceTint = false, bool forceBasic = false, int nodeOnly = -1, int reusableBeamMesh = -1) {
   World::Impl::Obj& o = *w.obj;
   const uint8_t* rec = recIn ? recIn : rc_model_ptr(); const uint32_t nNodes = rd32(rec + 12), nMeshes = rd32(rec + 16), nMaterials = rd32(rec + 20), nImages = rd32(rec + 24), blobBytes = rd32(rec + 28), total = rd32(rec + 32);
@@ -154,6 +201,7 @@ static int objModelFromRecord(World::Impl& w, const std::string& id, const std::
     if (getenv("QRAZY_NC_DEBUGMODEL")) logf("  part %u: %u indices, colour %.6g %.6g %.6g, normals %d", k, r.count, r.color[0], r.color[1], r.color[2], (int)hn); raws.push_back(std::move(r));
   }
   if (idx.empty() || (!iconMaterial.empty() && !haveIcon)) return -1;
+  for (Raw& r : raws) if (r.icon && !r.rgba.empty()) { objMakeAmmoIcon(g_iconCell, r.rgba, r.iw, r.ih); r.raw = true; objRemapIconUVs(pos, nrm, idx, r.first, r.count, uv); }
   // fit: centre the bounds, largest side = size
   const size_t nv = pos.size() / 3;
   if (part == 2) for (size_t v = 0; v < nv; ++v) for (int c = 0; c < 3; ++c) pos[v * 3 + c] -= (float)pivot[c];

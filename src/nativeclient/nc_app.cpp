@@ -93,6 +93,8 @@ static bool g_pagePaused = false;   // the page's real pause (the /pause hold, "
 static bool optBench = false;   // --bench: percentiles of the frame interval, CPU and GPU time at exit
 static std::string optShot; static int optShotFrame = 30;
 static void (*g_menuRequest)() = nullptr;
+static void (*g_menuFrame)(const uint8_t*, int, int) = nullptr;
+void appSetMenuFrame(void (*callback)(const uint8_t*, int, int)) { g_menuFrame = callback; }
 // One sim event as the state push lists it, appended to a comma-separated list.
 static void appendEventJson(std::string& js, const nc::Sim::Event& e) {
   char b[420]; snprintf(b, sizeof b, "%s{\"type\":%d,\"weapon\":%d,\"id\":%d,\"surface\":%d,\"radius\":%.3f,\"pos\":[%.3f,%.3f,%.3f],\"dir\":[%.6f,%.6f,%.6f],\"to\":[%.3f,%.3f,%.3f],\"vel\":[%.3f,%.3f,%.3f]}", js.empty() ? "" : ",", e.type, e.weapon, e.id, e.surface, e.radius, e.pos[0], e.pos[1], e.pos[2], e.dir[0], e.dir[1], e.dir[2], e.to[0], e.to[1], e.to[2], e.vel[0], e.vel[1], e.vel[2]); js += b;
@@ -613,8 +615,12 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       auto& handles = pickupHandles[spot.classname];
       size_t& next = used[spot.classname];
       if (next == handles.size()) {
+        static bool iconSheetTried = false;
+        if (!iconSheetTried) { iconSheetTried = true; nc::FileSource hudFs; hudFs.root = optHudAssets; std::vector<uint8_t> sheet; int sw = 0, sh = 0; if (nc::loadImage(hudFs, "hud-icons.png", sheet, sw, sh)) world.setIconSheet(std::move(sheet), sw, sh); else nc::logf("hud-icons.png not found in %s: ammo box icons will be plain", optHudAssets.c_str()); }
+        static const std::map<std::string, int> ammoCell = {{"ammo_bullets", 1}, {"ammo_shells", 2}, {"ammo_grenades", 3}, {"ammo_rockets", 4}, {"ammo_slugs", 5}, {"ammo_cells", 6}, {"ammo_bfg", 7}};   // the weapon's bar icon (hud-status.js BAR_WEAPONS order); the other ammo gets the crate mark
+        const auto cell = ammoCell.find(spot.classname);
         const int handle = world.addPickup(row.weapon, modelFile(row.model), row.icons, row.size,
-                                           row.marker, row.glow, row.radius, row.stretch);
+                                           row.marker, row.glow, row.radius, row.stretch, cell == ammoCell.end() ? -1 : cell->second);
         if (handle < 0) continue;
         handles.push_back(handle);
       }
@@ -951,6 +957,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   const int64_t freq = nc::qpcFrequency(), t0 = nc::qpcNow();
   int64_t last = t0, ticksRun = 0;
   bool wasHidden = false; double hiddenPushAt = 0;
+  bool captureMenuFrame = false;
   nc::Buf shotBuf; int shotW = 0, shotH = 0; bool shotPending = false;
   if (sharedMatch || legacyAfterShared) {
     if (nc::matchOp(QC_MATCH_START, nc::inputSeconds(t0)) < 0) nc::fatal("sim: match start refused");
@@ -1118,7 +1125,12 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     g_input.paused = optSim && g_pagePaused;
     { const bool tp = g_input.typing.load(), free = g_input.mouseFree(); static bool prevFree = false; if (free != prevFree) { prevFree = free; syncCapture(); nc::logf("mouse %s (typing %d [chat %d, console %d], page cursor flag %d, captured %d)", free ? "free" : "taken", (int)tp, (int)chatOpen, (int)consoleOpen, (int)g_input.cursor.load(), (int)g_input.captured()); }   // a text box open: the mouse is free; closed: the view takes it back
       if (tp) g_input.typingRepeat(nc::qpcNow() * 1000000 / nc::qpcFrequency()); }
-    if (host && g_input.menuRequested) { g_input.menuRequested = false; g_input.quitRequested = false; if (g_menuRequest) g_menuRequest(); }   // embedded: Esc asks the host for the menu
+    if (host && g_input.menuRequested) {
+      g_input.menuRequested = false;
+      g_input.quitRequested = false;
+      captureMenuFrame = g_menuFrame && hostVisible->load() && haveWorld && g_w >= 2 && g_h >= 2;
+      if (!captureMenuFrame && g_menuRequest) g_menuRequest();
+    }   // embedded: Esc asks the host for the menu
     if (g_quit) break;
     if (host) {
       if (sharedMatch && !g_hudReady) {
@@ -1254,6 +1266,10 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
             in[7] = followPose.yaw; in[8] = followPose.pitch;
             QcPeerInfo info{};
             cmdText = qc_peer_info(followPose.slot, &info) && info.number == followN ? info.name : "player";
+          }
+          if (cmd == 5 && followN <= 0) {   // a normal save keeps the view at this moment, mouse not yet ticked included (the core's own angles are the last tick's)
+            QcInputView v{}; qc_ses_view_input(nc::inputSeconds(nc::qpcNow()), &v);
+            in[9] = v.yaw; in[10] = v.pitch; in[11] = 1;
           }
           const double serial = sim.out()[33]; const nc::Sim::CommandReply r = sim.command(cmd, in, cmdText);
           if (r.bits & 1) {   // the sim changed; its cues and events are drained with this frame's, as after a tick
@@ -1528,7 +1544,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           raceFlags.resize((size_t)count);
           if (!count || nc::raceFlags(raceFlags.data(), count) == count) {
             while (raceFlagHandles.size() < raceFlags.size()) { const int h = world.addRaceFlag(); if (h < 0) break; raceFlagHandles.push_back(h); }
-            for (size_t i = 0; i < raceFlags.size() && i < raceFlagHandles.size(); ++i) { const auto& f = raceFlags[i]; world.setRaceFlag(raceFlagHandles[i], f.origin, f.kind, f.taken != 0, f.expected != 0); }
+            for (size_t i = 0; i < raceFlags.size() && i < raceFlagHandles.size(); ++i) { const auto& f = raceFlags[i]; const double dx = f.origin[0] - camera.eye[0], dy = f.origin[1] + 150 - camera.eye[1], dz = f.origin[2] - camera.eye[2];
+              world.setRaceFlag(raceFlagHandles[i], f.origin, f.kind, f.taken != 0, f.expected == 1, std::max(1.0, sqrt(dx*dx + dy*dy + dz*dz) / 700.0)); }
           }
         }
       }
@@ -1822,13 +1839,14 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO}; rb.renderPass = rp; rb.framebuffer = sc.fbs[idx]; rb.renderArea = {{0, 0}, {(uint32_t)sc.w, (uint32_t)sc.h}}; rb.clearValueCount = 2; rb.pClearValues = cv;
       vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE); vkCmdEndRenderPass(cb);
     }
-    if (!optShot.empty() && frames == optShotFrame) {   // copy the finished image out of the swapchain (it is in PRESENT_SRC after the screen pass)
+    const bool captureShot = !optShot.empty() && frames == optShotFrame;
+    if (captureShot || captureMenuFrame) {   // copy the finished image out of the swapchain (it is in PRESENT_SRC after the screen pass)
       shotW = sc.w; shotH = sc.h; shotBuf = nc::makeBuf(c, (size_t)shotW * shotH * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
       nc::imageBarrier(cb, sc.images[idx], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
       VkBufferImageCopy bc = {}; bc.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; bc.imageExtent = {(uint32_t)shotW, (uint32_t)shotH, 1};
       vkCmdCopyImageToBuffer(cb, sc.images[idx], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, shotBuf.buf, 1, &bc);
       nc::imageBarrier(cb, sc.images[idx], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_READ_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-      shotPending = true;
+      shotPending = captureShot;
     }
     vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, 1); qValid = true;
     vkEndCommandBuffer(cb);
@@ -1852,6 +1870,17 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         markLoad("first-gameplay-present-accepted");
         awaitingGameplayPresent = false;
       }
+    }
+    if (captureMenuFrame) {
+      captureMenuFrame = false;
+      NC_CK(vkWaitForFences(c.dev, 1, &fence, VK_TRUE, UINT64_MAX));
+      if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) g_menuFrame(shotBuf.ptr, shotW, shotH);
+      if (shotPending) writePngBgra(optShot, shotBuf.ptr, shotW, shotH);
+      shotPending = false;
+      vkDestroyBuffer(c.dev, shotBuf.buf, nullptr);
+      vkFreeMemory(c.dev, shotBuf.mem, nullptr);
+      shotBuf = {};
+      if (g_menuRequest) g_menuRequest();
     }
     if (resizeStarted && (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR)) {
       nc::logf("resize: first Vulkan present accepted after %.1f ms", 1000.0 * (nc::qpcNow() - resizeStarted) / freq);

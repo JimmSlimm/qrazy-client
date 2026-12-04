@@ -122,7 +122,7 @@ class Assets {
   std::filesystem::path PathOf(const std::string& kind,const std::string& key){return Key(kind,key)?Filename(kind,key):std::filesystem::path();}
   bool Initialize(const std::filesystem::path& profile){directory_=profile/"desktop-assets";std::error_code error;if(!NoReparse(directory_))return false;std::filesystem::create_directories(directory_,error);return !error&&NoReparse(directory_);}
   void Reset(){transfers_.clear();}
-  CefRefPtr<CefDictionaryValue> Call(const std::string& op,CefRefPtr<CefListValue> args) {
+  CefRefPtr<CefDictionaryValue> Call(const std::string& op,CefRefPtr<CefListValue> args, CefRefPtr<CefBinaryValue>* chunkOut=nullptr) {
     if(op=="reset"){Reset();return Success();}
     if(!args)return Error("Invalid asset request");
     if(op=="has"||op=="openRead") {
@@ -158,7 +158,10 @@ class Assets {
       if(!t.file.Read(bytes.data(),static_cast<DWORD>(bytes.size()))||!t.hash.Add(bytes.data(),bytes.size())){transfers_.erase(found);return Error("Asset read failed");}
       t.offset+=bytes.size();bool done=t.offset==t.size;
       if(done&&t.hash.Finish()!=t.expected){transfers_.erase(found);return Error("Asset checksum mismatch; download it again");}
-      auto data=CefDictionaryValue::Create();data->SetString("base64",CefBase64Encode(bytes.data(),bytes.size()));data->SetBool("done",done);if(done)transfers_.erase(found);return Success(Value(data));
+      auto data=CefDictionaryValue::Create();
+      if(chunkOut) *chunkOut=CefBinaryValue::Create(bytes.data(),bytes.size());
+      else data->SetString("base64",CefBase64Encode(bytes.data(),bytes.size()));
+      data->SetBool("done",done);if(done)transfers_.erase(found);return Success(Value(data));
     }
     if(op=="writeChunk") {
       if(args->GetSize()!=2||args->GetType(1)!=VTYPE_STRING||args->GetString(1).length()>1400000){transfers_.erase(found);return Error("Invalid chunk");}
@@ -188,7 +191,7 @@ inline CefRefPtr<CefDictionaryValue> ReplyEnvelope(int id, CefRefPtr<CefDictiona
   reply->SetDictionary("value",result);
   return reply;
 }
-struct AssetJob {int id;unsigned epoch;std::string op;CefString response;CefRefPtr<CefListValue> args;};
+struct AssetJob {int id;unsigned epoch;std::string op;CefString response;CefRefPtr<CefListValue> args;CefRefPtr<CefBinaryValue> binary;};
 class AssetWorker {
   Assets assets_;std::thread thread_;std::mutex mutex_;std::condition_variable wake_;
   std::deque<AssetJob> queue_,replies_;bool stopping_=false;size_t pending_=0;
@@ -197,7 +200,7 @@ class AssetWorker {
   ~AssetWorker(){Stop();}
   std::filesystem::path PathOf(const std::string& kind,const std::string& key){return assets_.PathOf(kind,key);}
   bool Start(const std::filesystem::path& profile){if(!assets_.Initialize(profile))return false;thread_=std::thread([this]{for(;;){AssetJob job;{std::unique_lock<std::mutex> lock(mutex_);wake_.wait(lock,[&]{return stopping_||!queue_.empty();});if(stopping_)break;job=std::move(queue_.front());queue_.pop_front();}if(job.op=="reset"||job.epoch==epoch.load()){
-      auto result=job.op=="model-read"?ModelRead(job.args):job.op=="config-read"||job.op=="config-write"?Config(job.op,job.args):assets_.Call(job.op,job.args);
+      auto result=job.op=="model-read"?ModelRead(job.args):job.op=="config-read"||job.op=="config-write"?Config(job.op,job.args):job.op=="readBinary"?assets_.Call("readChunk",job.args,&job.binary):assets_.Call(job.op,job.args);
       if(job.id){
         auto value=CefValue::Create();
         value->SetDictionary(ReplyEnvelope(job.id,result));

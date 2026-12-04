@@ -230,12 +230,9 @@
     has: (kind,key) => assetCall('has',[kind,key]),
     openRead: (kind,key) => assetCall('openRead',[kind,key]),
     async readChunk(token) {
-      const value=await assetCall('readChunk',[token]);
-      if(Uint8Array.fromBase64)return {bytes:Uint8Array.fromBase64(value.base64),done:value.done};
-      const text=atob(value.base64), bytes=new Uint8Array(text.length);
-      // Avoid string iteration and a callback for every byte of cached assets.
-      for(let i=0;i<text.length;i++)bytes[i]=text.charCodeAt(i);
-      return {bytes,done:value.done};
+      const value=await assetCall('readBinary',[token]);
+      if (!(value.buffer instanceof ArrayBuffer)) throw new Error('Missing asset chunk');
+      return {bytes:new Uint8Array(value.buffer),done:value.done};
     },
     closeRead: token => assetCall('closeRead',[token]),
     beginWrite: descriptor => assetCall('beginWrite',[descriptor]),
@@ -684,7 +681,7 @@
   }
   // Element blur bubbles through capture listeners; it is not window focus loss.
   window.addEventListener('blur', event => { if(event.target===window)release(); });
-  return function dispatch(json) {
+  return function dispatch(json, buffer) {
     const message = JSON.parse(json);
     if(message.type==='presentation-rate'){
       if(Number.isFinite(message.fps)&&message.fps>=0&&Number.isFinite(message.intervalMs)&&message.intervalMs>0&&Number.isInteger(message.presents)&&message.presents>=0){
@@ -694,7 +691,9 @@
       return;
     }
     if(message.type==='render-settings'){emit(vsyncListeners,message.vsync);emit(maxFpsListeners,message.maxFps);return;}
-    if (message.type === 'reply') { const fn = pending.get(message.id); pending.delete(message.id); fn?.(message.value); }
+    if (message.type === 'reply') {
+      if (buffer && message.value.ok) message.value.data.buffer = buffer;
+      const fn = pending.get(message.id); pending.delete(message.id); fn?.(message.value); }
     else if (message.type === 'state') {
       // release() already invalidated and notified synchronously. Its host
       // acknowledgement must not cancel a newer console/menu capture request.

@@ -114,8 +114,8 @@ struct TexturePixels {
     return true;
   }
 
-  Image upload(const Context& c, bool lightmap = false) const {   // lightmap: external lm_NNNN images are linear light and top-down rows (the lightmap uv is not v-flipped), like the BSP pages
-    return makeTexture(c, rgba.data(), size[0], size[1], !lightmap, !lightmap && !getenv("QRAZY_NC_LINEARTEX"));
+  Image upload(const Context& c, bool lightmap = false, TextureUploadBatch* batch = nullptr) const {   // lightmap: external lm_NNNN images are linear light and top-down rows (the lightmap uv is not v-flipped), like the BSP pages
+    return makeTexture(c, rgba.data(), size[0], size[1], !lightmap, !lightmap && !getenv("QRAZY_NC_LINEARTEX"), __func__, batch);
   }
 };
 
@@ -151,14 +151,14 @@ struct World::Impl {
   std::vector<TexturePixels> picmipUploads;
   size_t uploadedPicmip = 0;
 
-  const Image& texByName(const std::string& nameIn, bool mip = true) {   // mip: r_picmip applies (not to baked lightmaps)
+  const Image& texByName(const std::string& nameIn, bool mip = true, TextureUploadBatch* batch = nullptr) {   // mip: r_picmip applies (not to baked lightmaps)
     const auto key = std::make_pair(lower(nameIn), mip);
     auto it = texCache.find(key); if (it != texCache.end()) return it->second;
     TexturePixels pixels{key.first};
     if (pixels.load(*fs, mip, picmip)) {
       if (activeRouteTrace) activeRouteTrace->add("map-texture", 1, "%s", key.first.c_str());
       ++st.texturesLoaded;
-      return texCache[key] = pixels.upload(c, !mip || key.first.find("/lm_") != std::string::npos);   // external lightmaps (maps/<map>/lm_NNNN) are linear light, also when a shader names them as a plain stage image
+      return texCache[key] = pixels.upload(c, !mip || key.first.find("/lm_") != std::string::npos, batch);   // external lightmaps (maps/<map>/lm_NNNN) are linear light, also when a shader names them as a plain stage image
     }
     ++st.texturesMissing; if (st.texturesMissing <= 12) logf("missing texture: %s", key.first.c_str());
     return texCache[key] = grey;
@@ -171,8 +171,8 @@ struct World::Impl {
   }
 
   void buildProgram(Prog& P, const Program& p, const UniformSlot* slots, const uint8_t* b, int idx, bool isWorld = true);
-  void prepareMaterial(uint32_t id);
-  void writeMaterialDescriptors(uint32_t id);
+  void prepareMaterial(uint32_t id, TextureUploadBatch* batch = nullptr);
+  void writeMaterialDescriptors(uint32_t id, TextureUploadBatch* batch = nullptr);
   void fillMaterial(uint32_t id, const double* stageFrames, const PlanPass* portalPass);
   VkPipeline pipelineFor(uint32_t progId, const ObjectState& s);
   void grab(Grabbed& list, bool packet);
@@ -231,16 +231,16 @@ void World::Impl::buildProgram(Prog& P, const Program& p, const UniformSlot* slo
   NC_CK(vkCreatePipelineLayout(c.dev, &pl, nullptr, &P.layout)); P.ok = true;
 }
 
-void World::Impl::prepareMaterial(uint32_t id) {
+void World::Impl::prepareMaterial(uint32_t id, TextureUploadBatch* batch) {
   MatGpu& g = matGpu[id]; if (g.ready) return; g.ready = true; const Material& m = mats[id]; if (m.programId == NO_PROGRAM || !progs[m.programId].ok) return; const Prog& P = progs[m.programId];
   g.diffuse = diffuseNameOf(m);
   const size_t stageBytes = ((std::max<size_t>(P.stageVec4 * 16, 16) + 255) / 256) * 256;
   g.matOff = matBump; matBump += 512; g.stageOff = matBump; matBump += stageBytes; if (matBump > matBuf.size) fatal("material buffer full (%zu of %zu)", matBump, matBuf.size);
   VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; ai.descriptorPool = pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &P.set2; NC_CK(vkAllocateDescriptorSets(c.dev, &ai, &g.set));
-  writeMaterialDescriptors(id);
+  writeMaterialDescriptors(id, batch);
 }
 
-void World::Impl::writeMaterialDescriptors(uint32_t id) {
+void World::Impl::writeMaterialDescriptors(uint32_t id, TextureUploadBatch* batch) {
   const MatGpu& g = matGpu[id]; const Material& m = mats[id]; const Prog& P = progs[m.programId];
   std::vector<VkWriteDescriptorSet> ws; VkDescriptorBufferInfo bi[2] = {{matBuf.buf, g.matOff, 512}, {matBuf.buf, g.stageOff, std::max<size_t>(P.stageVec4 * 16, 16)}}; std::vector<std::vector<VkDescriptorImageInfo>> ii; ii.reserve(P.slots.size() + 1);
   for (uint32_t b = 0; b < 2; ++b) { VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; w.dstSet = g.set; w.dstBinding = b; w.descriptorCount = 1; w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; w.pBufferInfo = &bi[b]; ws.push_back(w); }
@@ -249,23 +249,23 @@ void World::Impl::writeMaterialDescriptors(uint32_t id) {
     const Image* img = &white; VkSampler smp = samp; std::vector<const Image*> frames;
     if (u.source == US_LIGHTMAP || u.source == US_SKY_FACE) smp = sampClamp;
     switch (u.source) {
-      case US_DIFFUSE: if (!g.diffuse.empty()) img = &texByName(g.diffuse); break;
+      case US_DIFFUSE: if (!g.diffuse.empty()) img = &texByName(g.diffuse, true, batch); break;
       case US_LIGHTMAP:
         if (getenv("QRAZY_NC_NOLM")) break;   // diagnostic: every lightmap is white
         if (m.lightmapMode == LM_PAGE) { const int page = batchRec[(size_t)id * batchW + 14]; if (page >= 0 && page < (int)lmPages.size()) img = &lmPages[page]; }
-        else if (m.lightmapMode == LM_BAKED && m.bakedLightmapLen) img = &texByName(blobStr(m.bakedLightmapOffset, m.bakedLightmapLen), false);
+        else if (m.lightmapMode == LM_BAKED && m.bakedLightmapLen) img = &texByName(blobStr(m.bakedLightmapOffset, m.bakedLightmapLen), false, batch);
         break;
       case US_STAGE_FRAMES: {
         const uint32_t si = m.firstStage + u.arg; if (u.arg >= m.stageCount || si >= stages.size()) break; const Stage& s = stages[si];
         if (s.flags & SF_CLAMP) smp = sampClamp;
         if (s.frameCount > 1) {   // animmap: frameCount names of (uint32 length, bytes); the shader picks the frame from the stage table
           size_t at = s.frameOffset;
-          for (uint32_t f = 0; f < s.frameCount && at + 4 <= blob.size(); ++f) { uint32_t len; memcpy(&len, blob.data() + at, 4); at += 4; if (at + len > blob.size()) break; frames.push_back(&texByName(blobStr((uint32_t)at, len))); at += len; }
-        } else if (s.imageLen) img = &texByName(blobStr(s.imageOffset, s.imageLen));
+          for (uint32_t f = 0; f < s.frameCount && at + 4 <= blob.size(); ++f) { uint32_t len; memcpy(&len, blob.data() + at, 4); at += 4; if (at + len > blob.size()) break; frames.push_back(&texByName(blobStr((uint32_t)at, len), true, batch)); at += len; }
+        } else if (s.imageLen) img = &texByName(blobStr(s.imageOffset, s.imageLen), true, batch);
         break; }
       case US_PORTAL_TARGET: if (g.surface >= 0 && g.surface < (int)targets.size()) img = &targets[g.surface].color; smp = sampClamp; break;
-      case US_ENV_IMAGE: if (m.envLen) img = &texByName(blobStr(m.envOffset, m.envLen)); break;
-      case US_SKY_FACE: { static const char* fx[6] = {"_rt", "_bk", "_lf", "_ft", "_up", "_dn"}; if (m.diffuseLen) img = &texByName(blobStr(m.diffuseOffset, m.diffuseLen) + fx[u.arg % 6]); break; }
+      case US_ENV_IMAGE: if (m.envLen) img = &texByName(blobStr(m.envOffset, m.envLen), true, batch); break;
+      case US_SKY_FACE: { static const char* fx[6] = {"_rt", "_bk", "_lf", "_ft", "_up", "_dn"}; if (m.diffuseLen) img = &texByName(blobStr(m.diffuseOffset, m.diffuseLen) + fx[u.arg % 6], true, batch); break; }
       default: img = &grey; break;
     }
     ii.emplace_back(); for (uint32_t k = 0; k < (u.count ? u.count : 1); ++k) { const Image* im = frames.empty() ? img : frames[std::min<size_t>(k, frames.size() - 1)]; ii.back().push_back({smp, im->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}); }
@@ -572,7 +572,8 @@ bool World::load(const Context& ctx, const FileSource& fsrc, const std::string& 
     // far maps: batches are stored relative to a floating origin (the draw blocks' model matrix carries it), so positions come from the local array
     if (const double* lp = rc_batch_positions_local()) for (size_t i = 0; i < (size_t)nv; ++i) { o[i * 14] = (float)lp[i * 3]; o[i * 14 + 1] = (float)lp[i * 3 + 1]; o[i * 14 + 2] = (float)lp[i * 3 + 2]; }
     memcpy(w.ibuf.ptr, rc_batch_indices(), (size_t)ni * 4); }
-  for (int i = 0; i < rc_page_count(); ++i) w.lmPages.push_back(makeTexture(ctx, rc_page_data(i), rc_page_width(i), rc_page_height(i), false));
+  TextureUploadBatch uploads(ctx);
+  for (int i = 0; i < rc_page_count(); ++i) w.lmPages.push_back(makeTexture(ctx, rc_page_data(i), rc_page_width(i), rc_page_height(i), false, false, __func__, &uploads));
 
   // ---- mirror / portal targets: one square image per registered surface, in the layout a sampler expects until the first pass renders into it
   {
@@ -617,7 +618,8 @@ bool World::load(const Context& ctx, const FileSource& fsrc, const std::string& 
   size_t need = 0; for (auto& mt : w.mats) { if (mt.programId == NO_PROGRAM || mt.programId >= w.progs.size()) continue; need += 512 + ((std::max<size_t>(w.progs[mt.programId].stageVec4 * 16, 16) + 255) / 256) * 256; }
   w.matBuf = makeBuf(ctx, need + (1u << 20), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
   // every material's descriptors and textures at load, so nothing is read from disk while playing
-  for (uint32_t i = 0; i < w.mats.size(); ++i) if (w.mats[i].programId != NO_PROGRAM && w.mats[i].programId < w.progs.size() && !(w.mats[i].flags & MF_HIDDEN)) { prog("textures", 0.4 + 0.55 * (double)i / (double)std::max<size_t>(1, w.mats.size())); w.prepareMaterial(i); }
+  for (uint32_t i = 0; i < w.mats.size(); ++i) if (w.mats[i].programId != NO_PROGRAM && w.mats[i].programId < w.progs.size() && !(w.mats[i].flags & MF_HIDDEN)) { prog("textures", 0.4 + 0.55 * (double)i / (double)std::max<size_t>(1, w.mats.size())); w.prepareMaterial(i, &uploads); }
+  uploads.flush();
   prog("objects", 0.95);
   objInit(w);
   if (retainedBsp) retainedBsp->swap(bsp);
@@ -907,11 +909,12 @@ int World::addRaceFlag() { ResourceScope own(&m->owned);
   const int marker = objAddNode(w, o.raceModels[4], 180, 11); if (marker >= 0) { o.raceWaypoints[h] = marker; ((int32_t*)rc_scene_array(A_RENDER_ORDER))[o.insts[marker].node] = 999; }
   return h;
 }
-void World::setRaceFlag(int handle, const double pos[3], int kind, bool taken, bool expected) { ResourceScope own(&m->owned);
-  Impl& w = *m; if (!w.obj || handle < 0 || handle >= (int)w.obj->insts.size()) return; auto& o = *w.obj;
-  const int model = o.raceModels[taken ? 3 : std::clamp(kind, 0, 2)]; o.insts[handle].model = model; o.modelOfObjectId[handle] = model;
-  const double quat[4] = {0, 0, 0, 1}, scale[3] = {1, 1, 1}; setNodePose(handle, pos, quat, scale, true);
-  auto it = o.raceWaypoints.find(handle); if (it != o.raceWaypoints.end()) setNodePose(it->second, pos, quat, scale, expected);
+void World::setRaceFlag(int handle, const double pos[3], int kind, bool taken, bool expected, double markerScale) { ResourceScope own(&m->owned);
+  Impl& w = *m; if (!w.obj || handle < 0 || handle >= (int)w.obj->insts.size()) return; auto& o = *w.obj; (void)taken;
+  const int k = std::clamp(kind, 0, 2);   // start green, finish red; a checkpoint is blue only while it is the expected one, gray otherwise
+  const int model = o.raceModels[k == 1 ? (expected ? 1 : 3) : k]; o.insts[handle].model = model; o.modelOfObjectId[handle] = model;
+  const double quat[4] = {0, 0, 0, 1}, scale[3] = {1, 1, 1}, mscale[3] = {markerScale, markerScale, markerScale}; setNodePose(handle, pos, quat, scale, true);
+  auto it = o.raceWaypoints.find(handle); if (it != o.raceWaypoints.end()) { const double mp[3] = {pos[0], pos[1] + 150 * (1 - markerScale), pos[2]}; setNodePose(it->second, mp, quat, mscale, expected); }
 }
 static bool objParseGlb(const std::vector<uint8_t>& glb) { if (glb.empty()) return false; rc_frame_begin(); const uint8_t* cp = putCore(glb); if (rc_model_parse_glb(cp, (int)glb.size()) < 0) { logf("custom model: %s", rc_model_error()); return false; } return true; }
 int World::addViewWeaponGlb(const std::vector<uint8_t>& glb, double scale) { ResourceScope own(&m->owned);
@@ -1229,13 +1232,14 @@ void World::showTriggerOverlay(bool on) { ResourceScope own(&m->owned);
 }
 
 int World::addPickup(uint32_t weapon, const std::string& glbRel, const char* icons, double size,
-                     uint32_t marker, uint32_t glow, double radius, double stretch) { ResourceScope own(&m->owned);
+                     uint32_t marker, uint32_t glow, double radius, double stretch, int iconCell) { ResourceScope own(&m->owned);
   Impl& w = *m;
   if (!w.obj) return -1;
+  g_iconCell = iconCell;
   auto& cache = w.obj->modelByFile;
   if (weapon || !glbRel.empty()) {
     const std::string name = std::to_string(weapon);
-    const std::string id = (weapon ? "pickup-weapon:" + name : "pickup-file:" + glbRel + ":" + icons)
+    const std::string id = (weapon ? "pickup-weapon:" + name : "pickup-file:" + glbRel + ":" + icons + ":" + std::to_string(iconCell))
                            + "@" + std::to_string(size);
     auto found = cache.find(id);
     int model = found == cache.end() ? -1 : found->second;

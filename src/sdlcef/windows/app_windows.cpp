@@ -25,6 +25,7 @@
 #include "include/cef_cookie.h"
 #include "include/cef_request_context.h"
 #include "include/cef_parser.h"
+#include "include/cef_image.h"
 #include "include/cef_render_handler.h"
 #include "include/cef_load_handler.h"
 #include "include/cef_download_handler.h"
@@ -56,7 +57,34 @@ void tc_start(HWND hwnd,const char* cmdline);void tc_set_visible(bool visible);v
 /* Native client (dev builds, CMake QRAZY_NATIVE_CLIENT_DIR): the page tells the host when a match starts or ends (qrazyNativeMatch, bridge_binding.h); the host starts or stops the native view. The token never touches the command line. */
 void tc_set_frame_cap(int fps);
 bool tc_take_error(char* buf,size_t n);void tc_set_menu_request(void (*f)());static std::atomic<bool> native_menu_requested{false};static void NativeMenuRequest(){native_menu_requested=true;}
-void tc_core_prepare(const char* cacheDir,bool fetch,bool staging);void tc_core_wait();void tc_set_tab(void (*f)(bool));bool tc_get_pose(double* out14);bool tc_pose_script(std::string& js);bool tc_take_started();bool tc_hud_feed();bool tc_audio_feed();void tc_hud_ready();std::string tc_error_code();bool tc_take_pose_request();static std::string NativeMenuScript(){char b[400];double p[14];if(tc_get_pose(p))std::snprintf(b,sizeof b,"window.__qtcOn=false;window.dispatchEvent(new CustomEvent('qrazy-native-menu',{detail:{x:%.3f,y:%.3f,z:%.3f,yaw:%.6f,pitch:%.6f}}))",p[0],p[1],p[2],p[3],p[4]);else std::snprintf(b,sizeof b,"window.__qtcOn=false;window.dispatchEvent(new Event('qrazy-native-menu'))");return b;}   /* the Esc event carries where the player is: the page's menu background can look from there */
+void tc_set_menu_frame(void (*callback)(const uint8_t*, int, int));
+static std::mutex menu_frame_mutex;
+static std::string menu_frame_url;
+static void NativeMenuFrame(const uint8_t* pixels, int width, int height) {
+  auto image = CefImage::CreateImage();
+  std::string url;
+  if (image && image->AddBitmap(1, width, height, CEF_COLOR_TYPE_BGRA_8888,
+                                CEF_ALPHA_TYPE_OPAQUE, pixels, size_t(width) * height * 4)) {
+    int w, h;
+    auto jpeg = image->GetAsJPEG(1, 80, w, h);
+    if (jpeg) {
+      std::vector<uint8_t> bytes(jpeg->GetSize());
+      if (!bytes.empty() && jpeg->GetData(bytes.data(), bytes.size(), 0) == bytes.size())
+        url = "data:image/jpeg;base64," + CefBase64Encode(bytes.data(), bytes.size()).ToString();
+    }
+  }
+  std::lock_guard<std::mutex> frameLock(menu_frame_mutex);
+  menu_frame_url = std::move(url);
+}
+void tc_core_prepare(const char* cacheDir,bool fetch,bool staging);void tc_core_wait();void tc_set_tab(void (*f)(bool));bool tc_get_pose(double* out14);bool tc_pose_script(std::string& js);bool tc_take_started();bool tc_hud_feed();bool tc_audio_feed();void tc_hud_ready();std::string tc_error_code();bool tc_take_pose_request();static std::string NativeMenuScript(const std::string& backdrop = {}) {
+  char pose[256] = {};
+  double p[14];
+  if (tc_get_pose(p)) std::snprintf(pose, sizeof pose, "x:%.3f,y:%.3f,z:%.3f,yaw:%.6f,pitch:%.6f", p[0],p[1],p[2],p[3],p[4]);
+  if (!*pose && backdrop.empty()) return "window.__qtcOn=false;window.dispatchEvent(new Event('qrazy-native-menu'))";
+  std::string detail = pose;
+  if (!backdrop.empty()) detail += std::string(*pose ? "," : "") + "backdropUrl:'" + backdrop + "'";
+  return "window.__qtcOn=false;window.dispatchEvent(new CustomEvent('qrazy-native-menu',{detail:{" + detail + "}}))";
+}
 void tc_set_sim_out(void (*f)(const char*));static std::mutex native_sim_mutex;static std::vector<std::string> native_sim;static void NativeSimOut(const char* json){std::lock_guard<std::mutex> lock(native_sim_mutex);if(native_sim.size()<64)native_sim.push_back(json);}   /* sim events for the page's HUD texts, queued from the render thread */
 void tc_log(const char* message);
 static void SendNativeShortcut(CefRefPtr<CefBrowserHost> host,bool tab,bool down){
@@ -652,14 +680,15 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
     if(ToMain([self=CefRefPtr<Client>(this),bounds]{self->OnImeCompositionRangeChanged(nullptr,CefRange(),bounds);}))return;
     if(bounds.empty())return;auto r=bounds.back();float scale=CefScale();SDL_Rect area{static_cast<int>(r.x*scale),static_cast<int>(r.y*scale),static_cast<int>(r.width*scale),static_cast<int>(r.height*scale)};SDL_SetTextInputArea(window,&area,area.w);
   }
-  void SendSerialized(const CefString& json) {
-    auto deliver=[self=CefRefPtr<Client>(this),json]{
+  void SendSerialized(const CefString& json,CefRefPtr<CefBinaryValue> binary=nullptr) {
+    auto deliver=[self=CefRefPtr<Client>(this),json,binary]{
       auto current=mt_loop?self->ui_browser:self->browser;
       if(!current)return;
       auto frame=current->GetMainFrame();
       if(!frame||!Trusted(frame->GetURL()))return;
       auto message=CefProcessMessage::Create("qrazy-event-v1");
       message->GetArgumentList()->SetString(0,json);
+      if(binary)message->GetArgumentList()->SetBinary(1,binary);
       frame->SendProcessMessage(PID_RENDERER,message);
     };
     if(mt_loop)OnUi(std::move(deliver));else deliver();
@@ -847,7 +876,7 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
       auto event=Dict();event->SetString("type","render-settings");event->SetDictionary("vsync",render_preferences.VSyncState());event->SetDictionary("maxFps",render_preferences.MaxFpsState());Send(event);return true;
     }
     if(op=="assets") {
-      static const std::map<std::string,size_t> operations={{"has",2},{"openRead",2},{"readChunk",1},{"closeRead",1},{"beginWrite",1},{"writeChunk",2},{"finishWrite",1},{"abortWrite",1}};
+      static const std::map<std::string,size_t> operations={{"has",2},{"openRead",2},{"readChunk",1},{"readBinary",1},{"closeRead",1},{"beginWrite",1},{"writeChunk",2},{"finishWrite",1},{"abortWrite",1}};
       if(!d||d->GetType("op")!=VTYPE_STRING||d->GetType("args")!=VTYPE_LIST)return true;
       std::string operation=d->GetString("op");auto list=d->GetList("args");auto it=operations.find(operation);
       if(it==operations.end()||list->GetSize()!=it->second)return true;
@@ -1173,7 +1202,7 @@ int Run(HINSTANCE instance,void* sandbox) {
         }
         client->Reply(job.id,reply);
       }
-      for(auto& job:asset_worker.Take())if(job.epoch==asset_worker.epoch.load())client->SendSerialized(job.response);
+      for(auto& job:asset_worker.Take())if(job.epoch==asset_worker.epoch.load())client->SendSerialized(job.response,job.binary);
       std::deque<DialogResult> selected;{std::lock_guard<std::mutex> guard(dialog_mutex);selected.swap(dialog_results);}
       for(auto& choice:selected) {
         if(closing||choice.epoch!=asset_worker.epoch.load())continue;
@@ -1254,7 +1283,16 @@ int Run(HINSTANCE instance,void* sandbox) {
         {static Uint64 pose_sent=0;const Uint64 now=SDL_GetTicksNS();   /* the player's position and view angles for the page (its /viewpos), 10 Hz: window.qrazyNativePose({x,y,z (feet), vx,vy,vz, yaw,pitch (radians), ex,ey,ez (eye), ground, crouched, weapon, movers}) */
          if(tc_on&&(tc_take_pose_request()||now-pose_sent>=100000000ull)){pose_sent=now;std::string js;if(tc_pose_script(js))client->Host([s=std::move(js)](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(s,"qrazy-native-pose",0);});}}
         if(!tc_started)tc_hub_service();
-        if(native_menu_requested.exchange(false)&&tc_on){tc_log("menu requested by the native view");tc_on=false;tc_view_on=false;tc_set_visible(false);client->Host([](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(NativeMenuScript(),"qrazy-tc-view",0);});}   /* Esc in the native view: the page shows its menu */
+        if(native_menu_requested.exchange(false)) {
+          std::string backdrop;
+          { std::lock_guard<std::mutex> frameLock(menu_frame_mutex); backdrop.swap(menu_frame_url); }
+          if (tc_on) {
+            tc_on=false; tc_view_on=false; tc_set_visible(false);
+            client->Host([script=NativeMenuScript(backdrop)](CefRefPtr<CefBrowserHost> host) {
+              host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(script,"qrazy-tc-view",0);
+            });
+          }
+        }
         {std::vector<std::string> requests;{std::lock_guard<std::mutex> native_lock(native_mutex);requests.swap(native_requests);}
          static std::vector<std::string> held_sim_ops;   /* sim ops (mode, respawn, taint...) the page sent while the menu had the match suspended: applied on resume, in order */
          for(const std::string& request:requests)if(!request.empty()){
@@ -1270,7 +1308,7 @@ int Run(HINSTANCE instance,void* sandbox) {
           LARGE_INTEGER counter; QueryPerformanceCounter(&counter);
           tc_log(("map-load stage=native-handoff qpc="+std::to_string(counter.QuadPart)).c_str());
         }
-        held_sim_ops.clear();if(tc_started){tc_set_visible(false);tc_stop();tc_started=false;}native_running_cmd=match.cmdline;{const size_t at=match.cmdline.find("--bsp \"");tc_log(((at==std::string::npos?std::string("match start: runway"):"match start: bsp "+match.cmdline.substr(at+7,match.cmdline.find('"',at+7)-at-7))+(match.cmdline.find(" --hud-feed")!=std::string::npos?", page offers hudFeed":", legacy page")).c_str());}tc_set_menu_request(NativeMenuRequest);tc_set_tab(NativeTab);tc_set_sim_out(NativeSimOut);tc_set_js_out(NativeJsOut);{std::string pacing=render_preferences.vsync?std::string(" --pm fifo"):" --pm immediate --cap "+std::to_string(render_preferences.max_fps);native_match_state=1;tc_start(EnsureNativeView(hwnd),(match.cmdline+pacing).c_str());}   /* the player's own VSync / Max FPS settings pace the native view too */tc_started=true;tc_on=true;tc_view_on=true;tc_set_visible(true);client->Host([](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->GetMainFrame()->ExecuteJavaScript("window.__qtcOn=true","qrazy-tc-view",0);});}
+        held_sim_ops.clear();if(tc_started){tc_set_visible(false);tc_stop();tc_started=false;}native_running_cmd=match.cmdline;{const size_t at=match.cmdline.find("--bsp \"");tc_log(((at==std::string::npos?std::string("match start: runway"):"match start: bsp "+match.cmdline.substr(at+7,match.cmdline.find('"',at+7)-at-7))+(match.cmdline.find(" --hud-feed")!=std::string::npos?", page offers hudFeed":", legacy page")).c_str());}tc_set_menu_frame(NativeMenuFrame);tc_set_menu_request(NativeMenuRequest);tc_set_tab(NativeTab);tc_set_sim_out(NativeSimOut);tc_set_js_out(NativeJsOut);{std::string pacing=render_preferences.vsync?std::string(" --pm fifo"):" --pm immediate --cap "+std::to_string(render_preferences.max_fps);native_match_state=1;tc_start(EnsureNativeView(hwnd),(match.cmdline+pacing).c_str());}   /* the player's own VSync / Max FPS settings pace the native view too */tc_started=true;tc_on=true;tc_view_on=true;tc_set_visible(true);client->Host([](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->GetMainFrame()->ExecuteJavaScript("window.__qtcOn=true","qrazy-tc-view",0);});}
          }}
 #endif
         const bool card=client->recovering||client->server_retry.active;

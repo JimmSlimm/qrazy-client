@@ -224,27 +224,57 @@ bool loadImage(const FileSource& fs, const std::string& nameIn, std::vector<uint
   return false;
 }
 
-Image makeTexture(const Context& c, const uint8_t* rgba, int w, int h, bool flipRows, bool srgb, const char* caller) {
+static void recordTextureUpload(VkCommandBuffer cb, const Image& im, const Buf& st, uint32_t mips) {
+  const int w = im.w, h = im.h;
+  imageBarrier(cb, im.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, mips);
+  VkBufferImageCopy bc = {}; bc.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; bc.imageExtent = {(uint32_t)w, (uint32_t)h, 1};
+  vkCmdCopyBufferToImage(cb, st.buf, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bc);
+  int mw = w, mh = h;
+  for (uint32_t i = 1; i < mips; ++i) {
+    imageBarrier(cb, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, i - 1, 1);
+    VkImageBlit bl = {}; bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 0, 1}; bl.srcOffsets[1] = {mw, mh, 1}; mw = std::max(1, mw / 2); mh = std::max(1, mh / 2);
+    bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, 0, 1}; bl.dstOffsets[1] = {mw, mh, 1};
+    vkCmdBlitImage(cb, im.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+  }
+  if (mips > 1) imageBarrier(cb, im.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, mips - 1);
+  imageBarrier(cb, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, mips - 1, 1);
+}
+
+void TextureUploadBatch::add(Image image, Buf staging, uint32_t mips) {
+  constexpr size_t budget = 16u << 20;
+  if (bytes_ + staging.size > budget) flush();
+  pending_.push_back({image, staging, mips});
+  bytes_ += staging.size;
+  if (bytes_ >= budget || pending_.size() >= 32) flush();
+}
+
+void TextureUploadBatch::flush() {
+  if (pending_.empty()) return;
+  oneShot(context_, [&](VkCommandBuffer cb) {
+    for (const auto& upload : pending_)
+      recordTextureUpload(cb, upload.image, upload.staging, upload.mips);
+  });
+  for (const auto& upload : pending_) {
+    vkDestroyBuffer(context_.dev, upload.staging.buf, nullptr);
+    vkFreeMemory(context_.dev, upload.staging.mem, nullptr);
+  }
+  pending_.clear();
+  bytes_ = 0;
+}
+
+Image makeTexture(const Context& c, const uint8_t* rgba, int w, int h, bool flipRows, bool srgb, const char* caller, TextureUploadBatch* batch) {
   if (activeRouteTrace) activeRouteTrace->add("texture-upload", 1, "%s size=%dx%d", caller, w, h);
   uint32_t mips = 1; for (int m = std::max(w, h); m > 1; m >>= 1) ++mips;
   Buf st = makeBuf(c, (size_t)w * h * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
   for (int y = 0; y < h; ++y) memcpy(st.ptr + (size_t)y * w * 4, rgba + (size_t)(flipRows ? h - 1 - y : y) * w * 4, (size_t)w * 4);
   Image im = makeImage(c, w, h, srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, mips, VK_IMAGE_ASPECT_COLOR_BIT);
-  oneShot(c, [&](VkCommandBuffer cb) {
-    imageBarrier(cb, im.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, mips);
-    VkBufferImageCopy bc = {}; bc.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; bc.imageExtent = {(uint32_t)w, (uint32_t)h, 1};
-    vkCmdCopyBufferToImage(cb, st.buf, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bc);
-    int mw = w, mh = h;
-    for (uint32_t i = 1; i < mips; ++i) {
-      imageBarrier(cb, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, i - 1, 1);
-      VkImageBlit bl = {}; bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 0, 1}; bl.srcOffsets[1] = {mw, mh, 1}; mw = std::max(1, mw / 2); mh = std::max(1, mh / 2);
-      bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, 0, 1}; bl.dstOffsets[1] = {mw, mh, 1};
-      vkCmdBlitImage(cb, im.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
-    }
-    if (mips > 1) imageBarrier(cb, im.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, mips - 1);
-    imageBarrier(cb, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, mips - 1, 1);
-  });
-  vkDestroyBuffer(c.dev, st.buf, nullptr); vkFreeMemory(c.dev, st.mem, nullptr);
+  if (batch) {
+    batch->add(im, st, mips);
+  } else {
+    oneShot(c, [&](VkCommandBuffer cb) { recordTextureUpload(cb, im, st, mips); });
+    vkDestroyBuffer(c.dev, st.buf, nullptr);
+    vkFreeMemory(c.dev, st.mem, nullptr);
+  }
   return im;
 }
 
