@@ -1,10 +1,10 @@
 'use strict';
-// The Electron update schema cannot authorize these paths. This independent
+// The runtime update schema cannot authorize these paths. This independent
 // envelope is verified with the explicitly bundled SDL/CEF public trust key.
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
 const release=require('./production-release.cjs');
 const controls=['node.exe','node-license.txt','production-runtime.cjs','production-release.cjs','release-public.pem','current.json',
-  'distribution.cjs','transition-install.cjs','transition-peer.cjs','legacy-release.cjs','legacy-config.cjs'];
+  'distribution.cjs'];
 const fail=()=>Error('Full distribution authentication failed');
 function decode(value) {
   if(typeof value!=='string'||value.length>4*1024**2||! /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value))throw fail();

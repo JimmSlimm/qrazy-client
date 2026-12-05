@@ -1,12 +1,12 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-function buildHandoffBroker() {
-  if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('The handoff addon requires Windows x64.');
+function buildInstallLock() {
+  if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('The installation lock addon requires Windows x64.');
   const output = path.join(__dirname, 'bin');
-  const source = path.join(__dirname, 'handoff-broker.cpp');
-  const addon = path.join(output, 'qrazy-handoff.node');
-  const inputs = [source, __filename, ...['handoff_broker.h','handoff_receiver.h','handoff_image.h','handoff_pipe.h'].map(name => path.join(__dirname,'../sdlcef/windows',name))];
+  const source = path.join(__dirname, 'install-lock.cpp');
+  const addon = path.join(output, 'qrazy-install-lock.node');
+  const inputs = [source, __filename];
   if (fs.existsSync(addon) && fs.statSync(addon).mtimeMs >= Math.max(...inputs.map(file => fs.statSync(file).mtimeMs))) return addon;
   const vswhere = path.join(process.env['ProgramFiles(x86)'] || 'C:\Program Files (x86)', 'Microsoft Visual Studio/Installer/vswhere.exe');
   let installation;
@@ -18,10 +18,10 @@ function buildHandoffBroker() {
   fs.writeFileSync(batch, `@echo off
 call "${setup}" >nul
 if errorlevel 1 exit /b 1
-cl /nologo /std:c++17 /EHsc /O2 /MT /W4 /LD "${source}" /Fo"${path.join(output, 'handoff-broker.cpp.obj')}" /Fe"${addon}" /link user32.lib
+cl /nologo /std:c++17 /EHsc /O2 /MT /W4 /LD "${source}" /Fo"${path.join(output, 'install-lock.cpp.obj')}" /Fe"${addon}" /link user32.lib
 `);
   execFileSync(process.env.ComSpec || 'cmd.exe', ['/d', '/c', '.\\compile.cmd'], { cwd: output, stdio: 'inherit', windowsHide: true });
   return addon;
 }
-module.exports = { buildHandoffBroker };
-if (require.main === module) buildHandoffBroker();
+module.exports = { buildInstallLock };
+if (require.main === module) buildInstallLock();

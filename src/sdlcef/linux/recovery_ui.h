@@ -13,14 +13,16 @@ void RecoveryCard(const char* title,const char* action,bool confirmation=false) 
   int w,h;SDL_GetWindowSizeInPixels(window,&w,&h);glBindFramebuffer(GL_FRAMEBUFFER,0);glViewport(0,0,w,h);
   glDisable(GL_BLEND);glDisable(GL_SCISSOR_TEST);glClearColor(.025f,.045f,.085f,1);glClear(GL_COLOR_BUFFER_BIT);
   glEnable(GL_SCISSOR_TEST);
-  auto text=[&](const char* str,int y,int scale){int len=strlen(str),x=std::max(12,(w-len*6*scale)/2);
+  auto text=[&](const char* str,int center,int y,int scale){int len=static_cast<int>(strlen(str)),x=std::max(12,center-len*3*scale);
     for(int i=0;str[i];++i){const char* found=strchr(alphabet,str[i]);uint64_t bits=found?glyphs[found-alphabet]:0;
       for(int row=0;row<5;++row)for(int col=0;col<5;++col)if((bits>>(row*8+col))&1){glScissor(x+i*6*scale+col*scale,h-y-(row+1)*scale,scale,scale);glClear(GL_COLOR_BUFFER_BIT);}}};
-  glClearColor(.98f,.75f,.14f,1);text(title,h/2-55,std::max(2,std::min(4,w/150)));
-  glClearColor(.85f,.9f,1,1);text(action,h/2+15,std::max(2,std::min(3,w/220)));
-  text(confirmation?"ESC CANCEL - ENTER INSTALL":"ALT-F4 TO CLOSE",h/2+65,2);
-  int lw,lh;SDL_GetWindowSize(window,&lw,&lh);
-  auto button=[&](int x,int width){glClearColor(.18f,.24f,.33f,1);glScissor(x*w/lw,h-(lh/2+125)*h/lh,width*w/lw,40*h/lh);glClear(GL_COLOR_BUFFER_BIT);};
-  if(confirmation){button(lw/2-250,240);button(lw/2+10,240);}else button(lw/2-130,260);
-  glClearColor(.98f,.75f,.14f,1);text(confirmation?"CANCEL          CLOSE AND INSTALL":"RETRY NOW",(lh/2+98)*h/lh,2);glDisable(GL_SCISSOR_TEST);
+  glClearColor(.98f,.75f,.14f,1);text(title,w/2,h/2-55,std::max(2,std::min(4,w/150)));
+  glClearColor(.85f,.9f,1,1);text(action,w/2,h/2+15,std::max(2,std::min(3,w/220)));
+  text(confirmation?"ESC CANCEL - ENTER INSTALL":"ALT-F4 TO CLOSE",w/2,h/2+65,2);
+  int lw=0,lh=0;SDL_GetWindowSize(window,&lw,&lh);
+  if(lw<=0||lh<=0){glDisable(GL_SCISSOR_TEST);return;}
+  auto button=[&](int x,int width,const char* label){glClearColor(.18f,.24f,.33f,1);glScissor(x*w/lw,h-(lh/2+125)*h/lh,width*w/lw,40*h/lh);glClear(GL_COLOR_BUFFER_BIT);
+    glClearColor(.98f,.75f,.14f,1);text(label,(x+width/2)*w/lw,(lh/2+98)*h/lh,2);};
+  if(confirmation){button(lw/2-250,240,"CANCEL");button(lw/2+10,240,"CLOSE AND INSTALL");}else button(lw/2-130,260,"RETRY NOW");
+  glDisable(GL_SCISSOR_TEST);
 }

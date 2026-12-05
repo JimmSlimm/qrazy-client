@@ -24,6 +24,7 @@
 #include "include/cef_client.h"
 #include "include/cef_cookie.h"
 #include "include/cef_request_context.h"
+#include "include/cef_urlrequest.h"
 #include "include/cef_parser.h"
 #include "include/cef_image.h"
 #include "include/cef_render_handler.h"
@@ -40,7 +41,6 @@
 #include "../desktop_policy.h"
 #include "asset_worker.h"
 #include "updater_worker.h"
-#include "handoff_startup.h"
 #include "server_retry.h"
 #include "client_destination.h"
 #include "../date_binding.h"
@@ -229,10 +229,10 @@ RenderPreferences render_preferences;
 #include "net_diag.h"
 // Opt-in windowed mode: CEF owns a child HWND that presents and receives input itself. The SDL window then only hosts it and the native status cards.
 bool native_window=false,startup_vsync=true;std::atomic<bool> pointer_locked{false}; /* pointer_locked: the page reports Chromium pointer lock (native mode only) */
-/* Multi-threaded CEF message loop (native window only, not during the login handoff): CEF's UI thread is then separate from this (SDL) thread, so raw input
+/* Multi-threaded CEF message loop (native window only): CEF's UI thread is then separate from this (SDL) thread, so raw input
    is handled without waiting for this loop. Every CEF browser call from this thread is posted to CEF's UI thread (OnUi), and every CEF callback that touches
    SDL or loop state is posted back here (ToMain, run by SDL_PollEvent). Neither direction ever waits for the other, so they cannot deadlock.
-   With mt_loop false (offscreen backup, handoff) both helpers run the code inline and behave exactly as the single-threaded client did. */
+   With mt_loop false (offscreen backup) both helpers run the code inline and behave exactly as the single-threaded client did. */
 bool mt_loop=false;
 template<class F> class UiTask final : public CefTask {
  public:explicit UiTask(F f):f_(std::move(f)){}
@@ -414,7 +414,6 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
   Texture view,popup;
   CefRect popup_rect;
   bool popup_visible=false,popup_ready=false,dirty=false,composing=false,fatal=false;
-  std::atomic<bool> handoff_waiting{false};
   /* Browser handles: `browser` belongs to the SDL thread, `ui_browser` to CEF's UI thread (both are the same thread unless mt_loop). */
   CefRefPtr<CefBrowser> ui_browser;
   std::atomic<HWND> child_hwnd{nullptr};
@@ -716,16 +715,16 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
     if(ToMain([self=CefRefPtr<Client>(this),retryable]{self->Fail(retryable);}))return;
     Reset("failure");FailLoad();if(retryable)server_retry.Failure(SDL_GetTicks());else server_retry.Stop();SDL_SetWindowTitle(window,client_title.c_str());dirty=true;
   }
-  void Retry(){if(!browser||closing||fatal||handoff_waiting||!server_retry.Attempt(SDL_GetTicks()))return;Reset("retry");BeginLoad();load_started=SDL_GetTicks();OnBrowser([](CefRefPtr<CefBrowser> b){b->GetMainFrame()->LoadURL(kOrigin);});}
+  void Retry(){if(!browser||closing||fatal||!server_retry.Attempt(SDL_GetTicks()))return;Reset("retry");BeginLoad();load_started=SDL_GetTicks();OnBrowser([](CefRefPtr<CefBrowser> b){b->GetMainFrame()->LoadURL(kOrigin);});}
   void TickRetry(){
-    if(!browser||closing||fatal||handoff_waiting)return;
+    if(!browser||closing||fatal)return;
     const auto now=SDL_GetTicks();
     if(server_retry.Expire(now)){OnBrowser([](CefRefPtr<CefBrowser> b){b->StopLoad();});Reset("retry-expired");FailLoad();dirty=true;return;}
     if(loading&&now-load_started>=QrazyWindows::ServerConnectTimeoutMs){OnBrowser([](CefRefPtr<CefBrowser> b){b->StopLoad();});Fail(true);}
     if(server_retry.Due(now))Retry();
   }
   bool RetryButton(float x,float y){
-    if((!recovering&&!server_retry.active)||closing||fatal||handoff_waiting||!Focused())return false;
+    if((!recovering&&!server_retry.active)||closing||fatal||!Focused())return false;
     int w=0,h=0,pw=0,ph=0;SDL_GetWindowSize(window,&w,&h);SDL_GetRenderOutputSize(renderer,&pw,&ph);
     if(w<=0||h<=0)return false;x*=static_cast<float>(pw)/w;y*=static_cast<float>(ph)/h;
     if(x<40||x>260||y<200||y>248)return false;
@@ -734,7 +733,6 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
   bool OnBeforeBrowse(CefRefPtr<CefBrowser>,CefRefPtr<CefFrame> frame,CefRefPtr<CefRequest> request,bool gesture,bool) override {
     /* Native mode: history traversal (Alt+Left/Right, mouse side buttons, gestures) is never wanted; reloads and our own loads are not affected. */
     if(native_window&&frame->IsMain()&&(request->GetTransitionType()&TT_FORWARD_BACK_FLAG))return true;
-    if(handoff_waiting)return !frame->IsMain()||request->GetURL()!="about:blank";
     if(!frame->IsMain())return false;
     if(!Trusted(request->GetURL())){OpenWebLink(frame,request->GetURL(),gesture);return true;}
     if(ToMain([self=CefRefPtr<Client>(this)]{self->Reset("navigation");self->BeginLoad();self->load_started=SDL_GetTicks();}))return false;
@@ -937,7 +935,7 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
       result->SetBool("ok",ok);result->SetInt("generation",++generation);
     }else if(op=="quit"){QuitLog("close: qrazyDesktop.quit op");Release("quit");closing=true;}
     else if(op=="refresh-game") {
-      bool ok=browser&&!closing&&!fatal&&!handoff_waiting&&!loading&&Focused();
+      bool ok=browser&&!closing&&!fatal&&!loading&&Focused();
       result->SetBool("ok",ok);
       if(ok){server_retry.Stop();Reset("refresh");BeginLoad();load_started=SDL_GetTicks();server_retry.Start(load_started);server_retry.Attempt(load_started);OnBrowser([](CefRefPtr<CefBrowser> b){b->ReloadIgnoreCache();});}
     }
@@ -1036,9 +1034,7 @@ int Run(HINSTANCE instance,void* sandbox) {
 #endif
   NetDiag::Start(profile);
   render_preferences.Load(profile);native_window=render_preferences.native_window;startup_vsync=render_preferences.vsync;
-  { /* CEF's own UI thread, so raw input never waits for this loop. Not for the offscreen backup, and not for the login handoff, whose gate must run on CEF's UI thread inside this loop. */
-    std::error_code handoff_probe;mt_loop=native_window&&!std::filesystem::exists(base/L".qrazy-transition",handoff_probe);
-  }
+  mt_loop=native_window;
 #ifdef QRAZY_NATIVE_CLIENT
 #ifdef QRAZY_STAGE0
   const auto nativeFixDir=profile/"native-match";
@@ -1106,14 +1102,10 @@ int Run(HINSTANCE instance,void* sandbox) {
   int result=0;
   {
     auto request_context=CefRequestContext::GetGlobalContext();
-    const bool transitioning=std::filesystem::exists(base/L".qrazy-transition");
-    Handoff::StartupPeer peer;Handoff::PreGameGate gate;bool handoff_started=false,handoff_acknowledged=false;
-    if(transitioning&&!peer.Start(base))result=8;
     CefRefPtr<Client> client=new Client;
     DisplayBeginClock frame_clock;
     frame_clock.Configure(render_preferences.vsync,render_preferences.max_fps,render_rate);
     if(!native_window&&!frame_clock.Start(hwnd))result=5;
-    client->handoff_waiting=transitioning;
     if(!native_window&&(!client->view.Initialize(device)||!client->popup.Initialize(device)))result=5;
     CefWindowInfo info;auto mode=CefDictionaryValue::Create();
     mode->SetBool("localhostMode",localhost_mode);
@@ -1131,7 +1123,7 @@ int Run(HINSTANCE instance,void* sandbox) {
     mode->SetBool("nativeHub",tc_hub_ready());
 #endif
     CefBrowserSettings bs;bs.windowless_frame_rate=render_preferences.CefTarget(render_rate);bs.background_color=CefColorSetARGB(255,0,0,0);
-    if(result||!CefBrowserHost::CreateBrowser(info,client,transitioning?"about:blank":kOrigin,bs,mode,request_context)){
+    if(result||!CefBrowserHost::CreateBrowser(info,client,kOrigin,bs,mode,request_context)){
       /* No silent fallback to offscreen: a native-window failure has to be reported so it can be fixed. */
       if(!result&&native_window)SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"Qrazy","Qrazy could not create its game window (error 5).\n\nPlease report this in the Qrazy Discord and include your graphics card, graphics driver version and Windows version.",window);
       if(!result)result=5;
@@ -1180,17 +1172,6 @@ int Run(HINSTANCE instance,void* sandbox) {
       if(!mt_loop)CefDoMessageLoopWork();
       client->PresentationTick();
       client->TickRetry();
-      if(transitioning&&!handoff_acknowledged) {
-        std::array<char,43> code{};
-        if(!handoff_started&&peer.Take(code)){handoff_started=true;if(peer.Anonymous()){peer.Acknowledge();handoff_acknowledged=true;}else if(!gate.Start(code,request_context))result=8;}
-        if(handoff_started&&!peer.Anonymous())gate.Poll();
-        if(gate.Failed()||peer.Bad())result=8;
-        if(gate.Passed()&&!handoff_acknowledged){peer.Acknowledge();handoff_acknowledged=true;}
-      }
-      if(transitioning&&handoff_acknowledged&&client->browser) {
-        if(peer.Bad())result=8;
-        else if(peer.Done()&&client->handoff_waiting){client->handoff_waiting=false;client->browser->GetMainFrame()->LoadURL(kOrigin);}
-      }
       if(result&&client->browser){closing=true;}
       for(auto& job:updater_worker.Take()) {
         if(job.epoch!=asset_worker.epoch.load()||closing)continue;

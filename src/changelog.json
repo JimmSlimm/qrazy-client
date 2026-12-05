@@ -1,6 +1,19 @@
 {
   "releases": [
     {
+      "version": "0.7.6",
+      "date": "2026-12-05",
+      "added": [],
+      "changed": [
+        "Players still on the old Electron desktop client (v0.3.x) can no longer upgrade in place and need a fresh install."
+      ],
+      "fixed": [
+        "The Linux window title keeps the installed version after loading or reconnecting.",
+        "Linux update confirmation labels stay inside their buttons on scaled displays.",
+        "Linux retries when a later page load stalls, even after an earlier connection succeeded."
+      ]
+    },
+    {
       "version": "0.7.5",
       "date": "2026-12-04",
       "added": [],

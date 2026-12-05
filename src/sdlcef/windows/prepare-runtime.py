@@ -27,6 +27,6 @@ licenses=runtime/'licenses';licenses.mkdir()
 for item,name in ((a.cef_root/'LICENSE.txt','cef-license.txt'),(a.cef_root/'CREDITS.html','cef-credits.html'),(a.sdl_root/'LICENSE.txt','sdl3-license.txt'),(source.parents[2]/'LICENSE','project-license.txt')):
     shutil.copyfile(item,licenses/name)
 controls=a.out/'updater';controls.mkdir()
-for name in ('node.exe','node-license.txt','production-runtime.cjs','production-release.cjs','release-public.pem','distribution.cjs','transition-install.cjs','transition-peer.cjs','legacy-release.cjs','legacy-config.cjs'):
+for name in ('node.exe','node-license.txt','production-runtime.cjs','production-release.cjs','release-public.pem','distribution.cjs'):
     shutil.copyfile(a.controls/name,controls/name)
 print('Public runtime prepared for inventory/signing; no installation or client launch.')

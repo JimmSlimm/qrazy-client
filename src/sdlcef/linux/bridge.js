@@ -440,7 +440,7 @@
   }
   function desktopPanel() {
     if (!document.body || document.getElementById('qrazy-prototype-tools')) return;
-    // Match the existing Electron menu insertion point; no game data is read.
+    // Match the menu insertion point; no game data is read.
     const menu=document.getElementById('overlay');if(!menu)return;
     if(!document.getElementById('client-quit')) {
       const quit=document.createElement('button');quit.id='client-quit';quit.type='button';quit.textContent='QUIT';

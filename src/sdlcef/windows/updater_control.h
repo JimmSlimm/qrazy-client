@@ -4,6 +4,7 @@
 #include <bcrypt.h>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <array>
 #include <atomic>
@@ -27,18 +28,20 @@ struct Pins {
       while(ok){if(!ReadFile(f,b.data(),static_cast<DWORD>(b.size()),&n,nullptr)){ok=false;break;}if(!n)break;ok=BCryptHashData(hash,b.data(),n,0)>=0;}
       unsigned char digest[32]{};if(ok)ok=BCryptFinishHash(hash,digest,32,0)>=0;if(hash)BCryptDestroyHash(hash);BCryptCloseAlgorithmProvider(alg,0);
       std::string hex;for(auto value:digest){hex+="0123456789abcdef"[value>>4];hex+="0123456789abcdef"[value&15];}
-      if(!ok||hex!=item.sha256)return false;
+      // Runtime-only updates keep the installed native helper files.
+      bool installedHelper =
+        (std::wstring_view(item.name)==L"production-runtime.cjs" && hex=="261c3a7ce6d3c663190464e2ed31efeaa6a040fd1d38a6641b1b148e3a71e7bc") ||
+        (std::wstring_view(item.name)==L"production-release.cjs" && hex=="418423f1d0e388a03ed39b78665e129e7fb7cb93f60dd57c44673bf4ff57195a");
+      if(!ok||(hex!=item.sha256&&!installedHelper))return false;
     }return true;
   }
 };
 inline std::wstring Quote(const std::wstring& text){if(text.find(L'"')!=std::wstring::npos)return {};return L"\""+text+L"\"";}
-inline bool Helper(const std::filesystem::path& root,const std::wstring& operation,std::string& output,std::atomic<bool>* cancel=nullptr,const std::filesystem::path& controls_root={}) {
-  if(operation!=L"verify"&&operation!=L"check"&&operation!=L"state"&&operation!=L"update"&&operation!=L"prepare"&&operation!=L"install"&&operation!=L"transition-peer"&&operation!=L"transition-finish"&&operation!=L"transition-recovery")return false;
-  const auto controls=controls_root.empty()?root:controls_root;
-  if(controls!=root&&(operation!=L"transition-recovery"||controls!=root/L".qrazy-transition"/L"next"))return false;
-  Pins pins;if(!pins.Check(controls))return false;
+inline bool Helper(const std::filesystem::path& root,const std::wstring& operation,std::string& output,std::atomic<bool>* cancel=nullptr) {
+  if(operation!=L"verify"&&operation!=L"check"&&operation!=L"state"&&operation!=L"update"&&operation!=L"prepare"&&operation!=L"install")return false;
+  Pins pins;if(!pins.Check(root))return false;
   // Node flags and environment are controlled by native startup, never website data.
-  auto exe=controls/L"updater"/L"node.exe";auto script=operation==L"check"?root/L"runtime"/L"update-notice.cjs":operation==L"update"?root/L"runtime"/L"update-download.cjs":controls/L"updater"/L"production-runtime.cjs";
+  auto exe=root/L"updater"/L"node.exe";auto script=operation==L"check"?root/L"runtime"/L"update-notice.cjs":operation==L"update"?root/L"runtime"/L"update-download.cjs":root/L"updater"/L"production-runtime.cjs";
   std::wstring cmd=Quote(exe.wstring())+L" --use-bundled-ca --no-addons --no-global-search-paths "+Quote(script.wstring())+L" "+operation+L" "+Quote(root.wstring());
   SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE read=nullptr,write=nullptr;if(!CreatePipe(&read,&write,&sa,0))return false;
   SetHandleInformation(read,HANDLE_FLAG_INHERIT,0);

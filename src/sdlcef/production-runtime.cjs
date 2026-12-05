@@ -205,22 +205,12 @@ function compare(a,b){const aa=a.split('.').map(Number),bb=b.split('.').map(Numb
 module.exports={Runtime,fetch,urlCheck,extract,compare};
 if(require.main===module) (async()=>{
   const [op,root]=process.argv.slice(2);if(process.argv.length!==4)throw Error('Invalid updater invocation');
-  if(op==='transition-recovery') {
-    const key=bounded(path.join(__dirname,'release-public.pem'),65536);
-    const {files,pid}=require('./transition-peer.cjs').recovery(path.resolve(root),key);
-    process.stdout.write((pid?'RESIDENT\t'+pid:'RECOVERY')+'\n'+files.map(f=>f.path+'\t'+f.sha256).join('\n')+'\n');return;
-  }
   const runtime=new Runtime(root);let result;
   if(op==='verify')result={phase:'verified',...runtime.selected()};
   else if(op==='state')result=runtime.state();
   else if(op==='update')result=await runtime.update();
   else if(op==='prepare')result=runtime.prepare();
   else if(op==='install')result=runtime.install();
-  else if(op==='transition-peer')result=require('./transition-peer.cjs').peer(path.resolve(root),runtime.key);
-  else if(op==='transition-finish') {
-    const engine=new (require('./transition-install.cjs').TransitionInstall)(root,{key:runtime.key});
-    result=engine.finish(engine.record().fresh.identity);
-  }
   else throw Error('Unknown updater operation');
   process.stdout.write(JSON.stringify({ok:true,data:result}));
 })().catch(e=>{

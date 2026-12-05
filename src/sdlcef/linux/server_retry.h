@@ -18,6 +18,9 @@ struct ServerRetry {
   bool Expire(uint64_t now){if(!active||now<deadline)return false;active=pending=false;expired=true;return true;}
   bool Due(uint64_t now) const{return active&&!pending&&now<deadline&&now>=next;}
   bool Attempt(uint64_t now){if(!active)Start(now);if(now>=deadline)return false;pending=true;++attempt;return true;}
+  void BeginNavigation(uint64_t now,uint64_t& connect_started){
+    if(!pending&&Attempt(now))connect_started=now;
+  }
   unsigned Countdown(uint64_t now) const{return next>now?static_cast<unsigned>((next-now+999)/1000):0;}
 };
 }

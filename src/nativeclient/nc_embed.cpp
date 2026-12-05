@@ -8,13 +8,12 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
-#if !defined(NC_WINDOWS)
 #include <filesystem>
-#endif
 
 static std::mutex g_errMu; static std::string g_error, g_errorCode;   // why the native view stopped, for the host to show; the code is the page's refusal code (asset, bsp, core, unsupported)
 static void setError(const std::string& e, const char* code = nullptr) { std::lock_guard<std::mutex> g(g_errMu); if (!g_error.empty()) return; g_error = e; g_errorCode = code ? code : e.find("map load failed") == 0 || e.find("sim:") == 0 ? "bsp" : e.find("GPU") != std::string::npos || e.find("Vulkan") != std::string::npos ? "unsupported" : "core"; }
@@ -55,7 +54,25 @@ bool tc_prepare_core() {
 #else
   const char* library = "/libqrazy_core.so";
 #endif
-  if (!nc::loadCore({g_coreCache, dir + "/core"}, dir + library,
+  /* Dev override: a dev profile (folder name ends in "-dev") whose folder holds dev-core-path.txt loads that core file directly, ahead of the download cache, so a locally built core can be tested without publishing anything. Players' profiles never end in "-dev". */
+  std::string devCore;
+  {
+    const std::filesystem::path profile = std::filesystem::path(g_coreCache).parent_path();
+    const std::string profileName = profile.filename().string();
+    if (profileName.size() > 4 && profileName.compare(profileName.size() - 4, 4, "-dev") == 0) {
+      std::ifstream in(profile / "dev-core-path.txt");
+      std::string line;
+      if (in && std::getline(in, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
+        std::error_code ec;
+        if (!line.empty() && std::filesystem::is_regular_file(line, ec)) devCore = line;
+        else nc::logf("dev core override: file not found: %s", line.c_str());
+      }
+    }
+  }
+  const bool devOverride = !devCore.empty();
+  if (devOverride) nc::logf("dev core override: %s", devCore.c_str());
+  if (!nc::loadCore(devOverride ? std::vector<std::string>{} : std::vector<std::string>{g_coreCache, dir + "/core"}, devOverride ? devCore : dir + library,
                     QC_INTERFACE_VERSION, used, why)) {
     setError(why, "core");
     return false;

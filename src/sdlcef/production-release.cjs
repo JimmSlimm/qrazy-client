@@ -1,10 +1,6 @@
 // Production metadata primitives. No feed, channel, installation or launch defaults.
 'use strict';
-// Signed inventories describe physical archives, including Electron app.asar.
-// Electron's virtual fs presents that archive as a directory of size zero.
-let fs;
-try { fs = require('original-fs'); }
-catch (error) { if (error.code !== 'MODULE_NOT_FOUND') throw error; fs = require('node:fs'); }
+const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const schema = 'qrazy-sdlcef-release-v1';

@@ -5,10 +5,7 @@
 #include <aclapi.h>
 #include <sddl.h>
 #include "updater_control.h"
-#include "handoff_image.h"
 #include "client_destination.h"
-#include <sstream>
-#include <cstdlib>
 namespace {
 struct Lock {
   HANDLE handle=INVALID_HANDLE_VALUE;
@@ -24,38 +21,6 @@ bool SandboxRead(const std::filesystem::path& runtime) {
   if(ok){EXPLICIT_ACCESSW grants[2]{};for(int i=0;i<2;++i){grants[i].grfAccessPermissions=FILE_GENERIC_READ|FILE_GENERIC_EXECUTE;grants[i].grfAccessMode=GRANT_ACCESS;grants[i].grfInheritance=SUB_CONTAINERS_AND_OBJECTS_INHERIT;grants[i].Trustee.TrusteeForm=TRUSTEE_IS_SID;grants[i].Trustee.TrusteeType=TRUSTEE_IS_GROUP;grants[i].Trustee.ptstrName=static_cast<LPWSTR>(i?restricted:packages);}
     ok=SetEntriesInAclW(2,grants,old_acl,&new_acl)==ERROR_SUCCESS&&SetNamedSecurityInfoW(const_cast<LPWSTR>(runtime.c_str()),SE_FILE_OBJECT,DACL_SECURITY_INFORMATION,nullptr,nullptr,new_acl,nullptr)==ERROR_SUCCESS;
   }if(new_acl)LocalFree(new_acl);if(packages)LocalFree(packages);if(restricted)LocalFree(restricted);LocalFree(security);return ok;
-}
-int RecoverTransition(const std::filesystem::path& root) {
-  std::string output;
-  if(!Production::Helper(root,L"transition-recovery",output)) {
-    output.clear();if(!Production::Helper(root,L"transition-recovery",output,nullptr,root/L".qrazy-transition"/L"next"))return -1;
-  }
-  std::istringstream lines(output);std::string line;if(!std::getline(lines,line))return -1;
-  DWORD resident=0;
-  if(line.starts_with("RESIDENT\t")) {
-    auto pid=line.substr(9);if(pid.empty()||pid.size()>10||pid.find_first_not_of("0123456789")!=std::string::npos)return -1;
-    auto n=std::strtoul(pid.c_str(),nullptr,10);if(!n||n>0x7fffffff)return -1;resident=static_cast<DWORD>(n);
-  }else if(line!="RECOVERY")return -1;
-  std::vector<std::unique_ptr<Handoff::ImagePin>> pins;bool executable=false,asar=false,addon=false;
-  Handoff::ImagePin* broker=nullptr;
-  while(std::getline(lines,line)) {
-    auto tab=line.find('\t');if(tab==std::string::npos||pins.size()>=4096)return -1;
-    auto relative=line.substr(0,tab),hash=line.substr(tab+1);
-    if(relative.empty()||relative.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_. /-")!=std::string::npos)return -1;
-    std::filesystem::path p(relative);if(p.is_absolute())return -1;for(auto& part:p)if(part==L".."||part==L"."||part.empty())return -1;
-    auto pin=std::make_unique<Handoff::ImagePin>();if(!pin->Open(root/L".qrazy-transition"/L"auth"/p,hash))return -1;
-    executable|=relative=="runtime/electron.exe";asar|=relative=="runtime/resources/app.asar";addon|=relative=="runtime/resources/qrazy-handoff.node";
-    if(relative=="runtime/electron.exe")broker=pin.get();
-    pins.push_back(std::move(pin));
-  }
-  if(!executable||!asar||!addon)return -1;
-  if(resident){Handoff::Handle peer(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,resident));if(broker&&broker->Process(peer.value))return 0;}
-  auto exe=root/L".qrazy-transition"/L"auth"/L"runtime"/L"electron.exe";
-  std::wstring command=Production::Quote(exe.wstring())+L" "+Production::Quote(L"--qrazy-auth-recover="+root.wstring())+
-    L" --qrazy-recovery-parent="+std::to_wstring(GetCurrentProcessId());
-  STARTUPINFOW startup{};startup.cb=sizeof(startup);PROCESS_INFORMATION child{};
-  if(!CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,exe.parent_path().c_str(),&startup,&child))return -1;
-  CloseHandle(child.hThread);CloseHandle(child.hProcess);return 1;
 }
 }
 static void PreferHighPerformanceGpu(const std::wstring& executable) {
@@ -106,12 +71,6 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR command,int) {
   wchar_t name[32768];DWORD n=GetModuleFileNameW(nullptr,name,32768);if(!n||n>=32768)return 2;
   auto root=std::filesystem::path(name).parent_path();Production::CleanEnvironment();
   Lock installation;if(!installation.Open(root/L"install.lock"))return Failure(L"Qrazy is already running, or an update is in progress. Close it normally before trying again.");
-  if(std::filesystem::exists(root/L".qrazy-transition")) {
-    if(local)return Failure(L"Finish the pending client transition with a regular launch before using --localhost.");
-    int recovered=RecoverTransition(root);
-    if(recovered<0)return Failure(L"The transition could not be safely recovered. Keep this folder and both profiles intact. Replace the application files from an official full download if recovery remains unavailable.");
-    if(recovered>0){MessageBoxW(nullptr,L"Close this notice, then reopen Qrazy in a few seconds. The previous client will be restored and your profiles kept.",L"Qrazy recovery",MB_OK|MB_ICONINFORMATION);return 0;}
-  }
   auto profile=root/QrazyDestination::Profile(local);std::error_code error;std::filesystem::create_directories(profile,error);if(error||!Production::NoLinks(profile))return Failure(L"The Qrazy profile folder is unavailable.");
   std::string output;
   {Lock host,worker;if(!host.Open(profile/L"host.lock")||!worker.Open(profile/L"desktop-worker.lock"))return Failure(L"Close the running Qrazy client before starting this copy.");
@@ -139,6 +98,5 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR command,int) {
     }
     MessageBoxW(nullptr,L"Update installed. Open Qrazy manually.",L"Qrazy",MB_OK|MB_ICONINFORMATION);return 0;
   }
-  if(code==8)return Failure(L"Session transfer did not finish. Both profiles and the previous client are kept. Reopen Qrazy to recover the previous client and retry.");
   return static_cast<int>(code);
 }

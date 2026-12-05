@@ -234,6 +234,11 @@ void World::Impl::buildProgram(Prog& P, const Program& p, const UniformSlot* slo
 void World::Impl::prepareMaterial(uint32_t id, TextureUploadBatch* batch) {
   MatGpu& g = matGpu[id]; if (g.ready) return; g.ready = true; const Material& m = mats[id]; if (m.programId == NO_PROGRAM || !progs[m.programId].ok) return; const Prog& P = progs[m.programId];
   g.diffuse = diffuseNameOf(m);
+  { const std::string nm = lower(blobStr(m.nameOffset, m.nameLen));   // diagnostic: stages of the licht shaders (white-plane bug on qsnrun)
+    if (nm.find("licht") != std::string::npos) {
+      logf("diag material %s: stageCount %u lightmapMode %u diffuse '%s' alphaTestRef %.2f", nm.c_str(), (unsigned)m.stageCount, (unsigned)m.lightmapMode, g.diffuse.c_str(), (double)m.alphaTestRef);
+      for (uint32_t k = 0; k < m.stageCount && m.firstStage + k < stages.size(); ++k) { const Stage& s = stages[m.firstStage + k];
+        logf("diag   stage %u: image '%s' frameCount %u flags 0x%x alphaFunc %u tcGen %u", (unsigned)k, s.imageLen ? blobStr(s.imageOffset, s.imageLen).c_str() : "", (unsigned)s.frameCount, (unsigned)s.flags, (unsigned)s.alphaFunc, (unsigned)s.tcGen); } } }
   const size_t stageBytes = ((std::max<size_t>(P.stageVec4 * 16, 16) + 255) / 256) * 256;
   g.matOff = matBump; matBump += 512; g.stageOff = matBump; matBump += stageBytes; if (matBump > matBuf.size) fatal("material buffer full (%zu of %zu)", matBump, matBuf.size);
   VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; ai.descriptorPool = pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &P.set2; NC_CK(vkAllocateDescriptorSets(c.dev, &ai, &g.set));

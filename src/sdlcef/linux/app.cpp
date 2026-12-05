@@ -508,7 +508,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     // A completed navigation ends connection recovery. Leaving its timer active
     // interrupts an already connected game when the five-minute window expires.
     server_retry.Stop();
-    SDL_SetWindowTitle(window,"Qrazy SDL3 + CEF");
+    SDL_SetWindowTitle(window,installed_title.c_str());
     if(browser){
       // Retry can replace the renderer without an SDL focus event. Refresh CEF's
       // focus from the actual window so capture does not depend on Alt+Tab.
@@ -590,7 +590,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     browser->GetHost()->SetWindowlessFrameRate(pacing.active ? pacing.Target(render_rate) : render_rate);
     if (hidden_check) browser->GetHost()->SetAudioMuted(true);
     else browser->GetHost()->SetFocus(SDL_GetKeyboardFocus() == window);
-    server_retry.Start(SDL_GetTicks());server_retry.Attempt(SDL_GetTicks());connect_started=SDL_GetTicks();
+    server_retry.BeginNavigation(SDL_GetTicks(),connect_started);
     std::fprintf(stderr, "QRAZY browser-created renderer-sandbox requested=true GPU-sandbox disabled=true\n");
   }
   void OnBeforeClose(CefRefPtr<CefBrowser>) override { Release("close"); browser = nullptr; closed = true; }
@@ -618,6 +618,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
       native_view.Stop(window);
 #endif
       Release("navigation");desktop_worker.Reset();selection.clear();popup_visible=false;BeginLoad();
+      server_retry.BeginNavigation(SDL_GetTicks(),connect_started);
       if(browser){browser->GetHost()->ImeCancelComposition();browser->GetHost()->SetAudioMuted(true);}composing=false;
       return false;
     }

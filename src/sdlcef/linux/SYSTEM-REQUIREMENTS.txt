@@ -30,8 +30,7 @@ Shader/disk-cache workarounds from the retained Linux implementation remain.
 Extract into a NEW directory, never over an existing/running installation.
 Run sh launch.sh from a terminal. The launcher verifies the pinned helpers and
 complete signed runtime before opening. Profiles/assets are private and created
-in profile-sdlcef-linux beside the runtime; preserve this folder. Diagnostic and
-Electron profiles are not imported. Copying or moving an open profile is unsafe.
+in profile-sdlcef-linux beside the runtime; preserve this folder.
 Storage: 16 GiB asset limit including metadata/temp/reservations and a 1 GiB free
 reserve. Updates require downloaded ZIP plus a full staged runtime plus reserve.
 

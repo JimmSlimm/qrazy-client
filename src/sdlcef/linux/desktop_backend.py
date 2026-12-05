@@ -1,6 +1,6 @@
 """Isolated desktop worker. Fixed JSON operations only; never exposes paths or a shell.
 
-QAS1 layout and limits match the Electron AssetStore. Stdlib Python is a declared
+QAS1 asset storage format. Stdlib Python is a declared
 Linux prerequisite. Only the unsandboxed browser host can start this worker.
 """
 import base64, hashlib, json, os, pathlib, re, stat, struct, sys, uuid
