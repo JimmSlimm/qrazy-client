@@ -23,6 +23,7 @@ class Input {
   void attach(HWND hwnd);                      // registers raw input for the mouse (a normal window)
   // Embedded in a host window: raw mouse AND keyboard are delivered to this thread's own message-only window `msgWnd`, even when the host window has the focus. `gate` says when they count (host visible and focused).
   void attachRaw(HWND msgWnd, HWND host, std::function<bool()> gate);   // host: the window whose client area the cursor is confined to while captured
+  void ensureRaw();   // re-registers the raw mouse / keyboard when another registration in the process (the page's pointer lock) removed ours
   // Window messages. Returns true when the message was consumed. The event time is the QPC time at which the message was handled.
   bool handle(UINT msg, WPARAM w, LPARAM l);
 #else

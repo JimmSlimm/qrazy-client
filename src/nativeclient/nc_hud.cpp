@@ -58,6 +58,7 @@ struct Hud::Impl {
   std::string pausedHint;
   std::string timerStatus; double conHeight = 0.5, conOpacity = 0.9, conScale = 1.0;
   TextHudLayout hudLayout;
+  int devW = 0, devH = 0;   // the target's size in device px (set by record)
   std::vector<HudDraw> draws; const uint8_t* cur = nullptr; uint32_t curBytes = 0; uint32_t serial = 0; bool haveSerial = false; uint32_t nVerts = 0;
 
   void registerTexture(uint32_t id, const Image& im, bool nearest);
@@ -468,12 +469,28 @@ void Hud::Impl::buildVertices(const uint8_t* wire) {
   auto add = [&](float x, float y, float w, float hh, float u0, float v0, float u1, float v1, uint32_t color, uint32_t tex, uint32_t blend) {
     const HudVertex q[6] = {ndc(x, y, u0, v0, color), ndc(x + w, y, u1, v0, color), ndc(x + w, y + hh, u1, v1, color), ndc(x, y, u0, v0, color), ndc(x + w, y + hh, u1, v1, color), ndc(x, y + hh, u0, v1, color)}; emit(q, 6, tex, blend);
   };
+  int chT = 0;   // the crosshair bar thickness in device px (set by each bar, read by the dot): a port of snapAxis in qlrace2 render-core/text/hud-executor.mjs, the reference
+  struct Snap { int lo, hi; };
+  auto rnd = [](float q) { return (int)floorf(q + .5f); };   // JS Math.round: half up
+  auto snapAxis = [&](float lo, float hi, float cl, int C, int par, int T, bool across) -> Snap {
+    const float e1 = lo - cl, e2 = hi - cl;
+    if (across || (e1 < -0.001f && e2 > 0.001f)) { int n = std::max(1, rnd((hi - lo) * S)); if (par >= 0 && (n & 1) != par) n = n > 1 ? n - 1 : n + 1; const int odd = n & 1, hh = (n - odd) / 2; return {C - hh, C + hh + odd}; }
+    const int sg = e1 >= -0.001f ? 1 : -1; const float nearE = sg > 0 ? e1 : -e2, farE = sg > 0 ? e2 : -e1; const int o = C + ((sg > 0 && (T & 1)) ? 1 : 0);
+    const int nn = rnd(nearE * S); int ff = rnd(farE * S); if (ff <= nn) ff = nn + 1;
+    return sg > 0 ? Snap{o + nn, o + ff} : Snap{o - ff, o - nn};
+  };
   for (uint32_t oi = 0; oi < h->itemCount; ++oi) {   // emission order is the z-order (the layer numbers are the engine's grouping, hud_list.hpp)
     const hud::Item& m = it[oi];
     const uint32_t blend = m.flags & 255u;
     switch (m.kind) {
       case hud::K_RECT:
-        if (S != 1.f) { const float x0 = floorf(m.x * S + .5f), y0 = floorf(m.y * S + .5f); add(x0 / S, y0 / S, std::max(1.f, floorf(m.w * S + .5f)) / S, std::max(1.f, floorf(m.h * S + .5f)) / S, .5f, .5f, .5f, .5f, m.color, 0, blend); }   // whole device pixels, at least 1
+        if (S != 1.f && hud::layerOf(m) == 0 && !(m.flags & 4096u)) {   // the crosshair: every edge placed from the device centre pixel, so it is centred for any size, thickness and scale
+          const float lw = m.w, lh = m.h;
+          if (lw < lh) chT = std::max(1, rnd(lw * S)); else if (lh < lw) chT = std::max(1, rnd(lh * S));
+          const int par = lw == lh ? (chT > 0 ? (chT & 1) : -1) : (lw < lh ? -1 : (chT & 1)), parY = lw == lh ? par : (lh < lw ? -1 : (chT & 1));
+          const Snap sx0 = snapAxis(m.x, m.x + lw, (float)(h->fbWidth >> 1), devW >> 1, par, chT, lw < lh), sy0 = snapAxis(m.y, m.y + lh, (float)(h->fbHeight >> 1), devH >> 1, parY, chT, lh < lw);
+          add(sx0.lo / S, sy0.lo / S, (sx0.hi - sx0.lo) / S, (sy0.hi - sy0.lo) / S, .5f, .5f, .5f, .5f, m.color, 0, blend);
+        } else if (S != 1.f) { const float x0 = floorf(m.x * S + .5f), y0 = floorf(m.y * S + .5f); add(x0 / S, y0 / S, std::max(1.f, floorf(m.w * S + .5f)) / S, std::max(1.f, floorf(m.h * S + .5f)) / S, .5f, .5f, .5f, .5f, m.color, 0, blend); }   // whole device pixels, at least 1
         else add(m.x, m.y, m.w, m.h, .5f, .5f, .5f, .5f, m.color, 0, blend);
         break;
       case hud::K_QUAD: add(m.x, m.y, m.w, m.h, m.u0, m.v0, m.u1, m.v1, m.color, m.tex, blend); break;
@@ -592,7 +609,7 @@ void Hud::endLoading() { text_hud_el_clear(21); }
 
 void Hud::record(VkCommandBuffer cb, int W, int H) {
   Impl& h = *m; if (!h.ok || !h.cur) return; const hud::Header* hd = (const hud::Header*)h.cur;
-  if (!h.haveSerial || hd->serial != h.serial || (hd->flags & hud::F_RESET)) { h.buildVertices(h.cur); h.serial = hd->serial; h.haveSerial = true; }   // serial unchanged: the vertices of the last frame are reused
+  if (!h.haveSerial || h.devW != W || h.devH != H || hd->serial != h.serial || (hd->flags & hud::F_RESET)) { h.devW = W; h.devH = H; h.buildVertices(h.cur); h.serial = hd->serial; h.haveSerial = true; }   // serial unchanged: the vertices of the last frame are reused
   VkDeviceSize zero = 0; vkCmdBindVertexBuffers(cb, 0, 1, &h.vb.buf, &zero); uint32_t curBlend = 99; uint32_t curTex = 0xffffffffu; VkViewport vp = {0, 0, (float)W, (float)H, 0, 1}; vkCmdSetViewport(cb, 0, 1, &vp);
   const float kx = (float)W / (float)hd->fbWidth, ky = (float)H / (float)hd->fbHeight;   // the clip boxes are in the list's pixels; the target may be another size
   for (const HudDraw& d : h.draws) {

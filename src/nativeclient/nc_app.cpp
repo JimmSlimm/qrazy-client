@@ -548,6 +548,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   const bool traceFollowHud = std::getenv("QRAZY_TRACE_FOLLOW_HUD") != nullptr;
   int tracedCoreKeys = -2, tracedHudKeys = -1, tracedTemplate = -1;
   double followShotSeen = -1e9; int followShotKey = -1;   // spectator POV: the followed player's last shot already given to the gun animation (per player and weapon)
+  bool followLostSent = false;   // the page was told (reason 'core') that the accepted follow is gone
   int followN = -1; QcPeerPose followPose; bool haveFollow = false;   // op follow: -1 playing, 0 free fly, > 0 the followed player's number
   std::string trailRun; double trailRunTime = 0, trailRunAt = 0; bool trailRunPaused = false;
   std::string watchedKeysSender;
@@ -829,6 +830,9 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   int64_t pumpEnd = 0;
   const auto pump = [&] {
     g_input.pollFocus();
+#if defined(NC_WINDOWS)
+    if (!host || hostVisible->load()) g_input.ensureRaw();   // only while the native view is the shown one: the page owns the raw mouse while its own view (route viewer) is up
+#endif
     if (g_input.focused()) syncCapture();
     platPump(host);
     if (latency.active()) pumpEnd = nc::qpcNow();
@@ -918,10 +922,11 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       }
       if (followN > 0 && haveFollow) {
         QcPeerPose pose{};
-        if (!qc_peer_pose(followN, &pose)) {
-          if (sessionAudio) nc::soundEvent(QC_SOUND_FOLLOW_END);
-          haveFollow = false;
-        }
+        const bool got = qc_peer_pose(followN, &pose) != 0;
+        if (!got || (pose.flags & 4)) {   // target left or went loading again (a paused / lagging target keeps its pose and is not lost)
+          if (!followLostSent && g_pageJs) { followLostSent = true; g_pageJs(("if(window.qrazyNativeFollow)window.qrazyNativeFollow({n:" + std::to_string(followN) + ",ok:false,reason:'core'})").c_str()); }
+          if (!got) { if (sessionAudio) nc::soundEvent(QC_SOUND_FOLLOW_END); haveFollow = false; }
+        } else followLostSent = false;
       }
       if (!host) hub.fact(QC_NET_PAUSE, g_pagePaused || suspended);
     } else if (host) {
@@ -1289,8 +1294,21 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         else if (op == "closeText") { const uint32_t tb = nc::tf::state(); nc::tf::close(6); textSync(tb); }   // the page closes the box (menu opened, a map load)
         else if (op == "ghost") ghost.set(j);
         else if (op == "follow") { const int n = (int)j.num("n", -1);
+          if (n > 0 && n != followN) {   // no POV of a player who is unspawned, loading or downloading the map (no visible pose yet)
+            QcPeerPose target{};
+            const bool have = qc_peer_pose(n, &target) != 0;
+            if (!have || (target.flags & 4) || !(target.flags & 1)) {
+              const char* why = !have ? "nopose" : (target.flags & 4) ? "loading" : "hidden";
+              nc::logf("follow %d refused: %s", n, why);
+              if (g_pageJs) g_pageJs(("if(window.qrazyNativeFollow)window.qrazyNativeFollow({n:" + std::to_string(n) + ",ok:false,reason:'" + why + "'})").c_str());
+              continue;
+            }
+          }
           if (sharedMatch) {
-            if (nc::matchOp(QC_MATCH_FOLLOW, n) < 0) continue;
+            if (nc::matchOp(QC_MATCH_FOLLOW, n) < 0) {
+              if (n > 0 && g_pageJs) g_pageJs(("if(window.qrazyNativeFollow)window.qrazyNativeFollow({n:" + std::to_string(n) + ",ok:false,reason:'core'})").c_str());
+              continue;
+            }
           } else {
             if (n == 0) { if (followN > 0 && haveFollow) { sim.restorePosition(followPose.pos[0], followPose.pos[1], followPose.pos[2], 0, 0, 0, followPose.yaw, followPose.pitch); g_input.yaw = followPose.yaw; g_input.pitch = followPose.pitch; } sim.setNoclip(true); }
             else if (followN == 0) sim.setNoclip(false);
@@ -1303,7 +1321,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
             followClockBoundary = std::max(followClockBoundary, message.receivedAt);
             if (n <= 0 || ghostClockReceived < followClockBoundary) ghostClock = {};
             tracedCoreKeys = -2; tracedHudKeys = -1; tracedTemplate = -1;
-            if (sessionAudio) nc::soundEvent(QC_SOUND_FOLLOW_END); followN = n; haveFollow = false; slickBelow = false; slickCheckAt = 0; cameraReset = true; cur = sim.player(); poseDirty = true; pushRun = -1; if (!sharedMatch) g_input.reset(nc::inputSeconds(nc::qpcNow())); }
+            if (sessionAudio) nc::soundEvent(QC_SOUND_FOLLOW_END); followN = n; followLostSent = false; haveFollow = false; slickBelow = false; slickCheckAt = 0; cameraReset = true; cur = sim.player(); poseDirty = true; pushRun = -1; if (!sharedMatch) g_input.reset(nc::inputSeconds(nc::qpcNow())); }
+          if (n > 0 && g_pageJs) g_pageJs(("if(window.qrazyNativeFollow)window.qrazyNativeFollow({n:" + std::to_string(n) + ",ok:true})").c_str());
           const bool pov = n > 0;
           if (g_input.followingPov.exchange(pov) != pov) syncCapture();
           peerOptions(n); }

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <vector>
 #include "text_api.h"
 #if !defined(NC_WINDOWS)
 #include <SDL3/SDL.h>
@@ -242,6 +243,18 @@ void Input::attachRaw(HWND msgWnd, HWND host, std::function<bool()> gate) {
   hwnd_ = msgWnd; capWnd_ = host; rawKeys_ = true; gate_ = std::move(gate);
   RAWINPUTDEVICE rid[2] = {{0x01, 0x02, RIDEV_INPUTSINK, msgWnd}, {0x01, 0x06, RIDEV_INPUTSINK, msgWnd}};   // mouse and keyboard
   if (!RegisterRawInputDevices(rid, 2, sizeof(RAWINPUTDEVICE))) logf("RegisterRawInputDevices failed: %lu", GetLastError());
+}
+
+void Input::ensureRaw() {
+  if (!rawKeys_ || !hwnd_) return;
+  static int64_t lastCheck = 0; const int64_t n = qpcNow(); if (lastCheck && (n - lastCheck) * 4 < qpcFrequency()) return; lastCheck = n;   // 4 checks a second
+  UINT count = 0; GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE));
+  std::vector<RAWINPUTDEVICE> have(count ? count : 1); bool mouse = false, keys = false;
+  if (count && GetRegisteredRawInputDevices(have.data(), &count, sizeof(RAWINPUTDEVICE)) != (UINT)-1)
+    for (UINT i = 0; i < count; ++i) { if (have[i].hwndTarget != hwnd_) continue; if (have[i].usUsagePage == 1 && have[i].usUsage == 2) mouse = true; if (have[i].usUsagePage == 1 && have[i].usUsage == 6) keys = true; }
+  if (mouse && keys) return;
+  RAWINPUTDEVICE rid[2] = {{0x01, 0x02, RIDEV_INPUTSINK, hwnd_}, {0x01, 0x06, RIDEV_INPUTSINK, hwnd_}};
+  logf("raw input registration was lost (mouse %d, keys %d): registering again -> %d", (int)mouse, (int)keys, (int)RegisterRawInputDevices(rid, 2, sizeof(RAWINPUTDEVICE)));
 }
 
 void Input::setCapture(bool on) {

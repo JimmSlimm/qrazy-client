@@ -1,6 +1,17 @@
 {
   "releases": [
     {
+      "version": "0.7.7",
+      "date": "2026-12-06",
+      "added": [],
+      "changed": [],
+      "fixed": [
+        "Native matches: The crosshair is centred and evenly long on all sides at any size, thickness and display scale.",
+        "Native matches: Looking around works again after leaving the route viewer or a demo.",
+        "Native matches: Spectator POV no longer follows a player who is unspawned, loading or downloading the map."
+      ]
+    },
+    {
       "version": "0.7.6",
       "date": "2026-12-05",
       "added": [],
