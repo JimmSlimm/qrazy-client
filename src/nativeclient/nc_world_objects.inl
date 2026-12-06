@@ -3,7 +3,7 @@
 // Models come from the core's GLB reader (rc_model_parse_glb); programs are the core's LIT variants in the Vulkan dialect.
 
 struct GeoPart { uint32_t first = 0, count = 0; Image tex; bool hasTex = false, flat = false, clamp = false; /* flat: sampled with repeat wrapping, level 0 only (Material.wrapS 10497) */ double color[3] = {1, 1, 1}; double rough = 1, metal = 0, opacity = 1; int prog = -1; uint32_t vb = 0; /* a record material of another shading than the model's first: its own program and vertex layout (vb: 0 the model's, k > 0 altVb[k - 1]); prog -1 = the model's */ };
-struct ObjModel { bool transparent = false, hasEmission = false; float* opacityPtr = nullptr; std::vector<float*> opacityPtrs; float* diffusePtr = nullptr; int prog = -1; Buf vb, ib; std::vector<Buf> altVb; std::vector<GeoPart> parts; std::vector<VkDescriptorSet> sets; std::vector<size_t> matOffs; double size = 1; };   // matOffs: each part's material block (768 bytes: 512 material + 256 stage)
+struct ObjModel { std::array<double, 3> rotorAxis{}; bool transparent = false, hasEmission = false; float* opacityPtr = nullptr; std::vector<float*> opacityPtrs; float* diffusePtr = nullptr; int prog = -1; Buf vb, ib; std::vector<Buf> altVb; std::vector<GeoPart> parts; std::vector<VkDescriptorSet> sets; std::vector<size_t> matOffs; double size = 1; };   // matOffs: each part's material block (768 bytes: 512 material + 256 stage)
 enum { NODE_MESH = 16, NODE_SPRITE = 32, NODE_CLAIMED = 256, NODE_LINES = 4096 };   // NODE_LINES: the mesh is line segments (scene_store.hpp F_LINES -> the state's topology)
 constexpr int PICKUP_GLOW_MATERIAL = 9;
 enum { A_POS = 0, A_QUAT = 1, A_SCALE = 2, A_SPHERE = 5, A_PARENT = 16, A_RENDER_ORDER = 17, A_MATERIAL = 18, A_OBJECT_ID = 19, A_FLAGS = 20, A_LAYERS = 21, A_CLAIM_MASK = 23, A_MAT_FLAGS = 32, A_MAT_ID = 33 };
@@ -18,7 +18,7 @@ struct World::Impl::Obj {
   std::map<std::pair<uint32_t, bool>, int> pickupGlowModels;
   struct Inst { int node, model, glowNode = -1; };
   std::vector<Inst> insts; std::vector<int> modelOfObjectId;   // objectId = 100 + handle -> model
-  int nDir = 0, nHemi = 0; std::vector<int> gunHandles; std::map<int, std::array<double, 3>> gunLocal;   /* gunLocal: a weapon's own offset inside the rig (the page's hook choice group sits at z -5) */ std::vector<std::pair<int, int>> rotors; bool ready = false; /* rotors: scene node, spin axis (1 y, 2 z) */ std::map<uint32_t, int> litByKey; Image checker;   // litByKey: variant key -> program
+  int nDir = 0, nHemi = 0; std::vector<int> gunHandles; std::map<int, std::array<double, 3>> gunLocal;   /* gunLocal: a weapon's own offset inside the rig (the page's hook choice group sits at z -5) */ struct Rotor { int node; bool machinegun; std::array<double, 3> axis; }; std::vector<Rotor> rotors; bool ready = false; std::map<uint32_t, int> litByKey; Image checker;   // litByKey: variant key -> program
   uint32_t objDraws = 0;
   std::map<int, std::vector<std::pair<VkDescriptorSet, size_t>>> freeSlots;   // program -> (descriptor set, material block) of released models, used again by the next model of that program
   struct Shadow { int node = -1; float* u[6] = {}; } shadows[World::SHADOWS];   // the players' ground shadows; u points into the slot's material block
@@ -170,7 +170,12 @@ static int objModelFromRecord(World::Impl& w, const std::string& id, const std::
   struct Raw { uint32_t first, count; double color[3]; double rough = 1, metal = 0, opacity = 1; std::vector<uint8_t> rgba; int iw, ih; bool raw = false, flat = false, icon = false, basic = false, standard = false; }; bool anyMap = false, haveIcon = false; std::vector<Raw> raws;
   int rotorNode = -1; double pivot[3] = {0, 0, 0};
   if (rotorName) for (uint32_t n = 0; n < nNodes; ++n) { const uint8_t* nd = rec + 40 + 280 * n; const uint32_t no = rd32(nd), nl = rd32(nd + 4); if (nl == strlen(rotorName) && !memcmp(blob + no, rotorName, nl)) { rotorNode = (int)n; break; } }
-  if (rotorNode >= 0) { double Wn[16]; memcpy(Wn, rec + 40 + 280 * rotorNode + 152, 128); for (int c = 0; c < 3; ++c) pivot[c] = Wn[12 + c]; if (pivotOut) for (int c = 0; c < 3; ++c) pivotOut[c] = pivot[c]; }
+  if (rotorNode >= 0) { double Wn[16]; memcpy(Wn, rec + 40 + 280 * rotorNode + 152, 128); for (int c = 0; c < 3; ++c) pivot[c] = Wn[12 + c]; if (pivotOut) for (int c = 0; c < 3; ++c) pivotOut[c] = pivot[c];
+    // Vertices are baked into model space, so the spin axis must be in that space too.
+    const double* axis = Wn + (strcmp(rotorName, "machinegun-rotor") == 0 ? 8 : 4);
+    const double length = sqrt(axis[0]*axis[0] + axis[1]*axis[1] + axis[2]*axis[2]);
+    if (length > 0) for (int c = 0; c < 3; ++c) m.rotorAxis[c] = axis[c] / length;
+  }
   auto underRotor = [&](uint32_t node) { for (int guard = 0; guard < 32; ++guard) { if ((int)node == rotorNode) return true; const int32_t parent = (int32_t)rd32(rec + 40 + 280 * node + 8); if (parent < 0) return false; node = (uint32_t)parent; } return false; };
   for (uint32_t k = 0; k < nMeshes; ++k) {
     const uint8_t* mk = mshs + 48 * k; if (meshIndex >= 0 && (uint32_t)meshIndex != k) continue; if (meshName) { const uint32_t nl = rd32(mk + 4); if (nl != strlen(meshName) || memcmp(blob + rd32(mk), meshName, nl)) continue; }

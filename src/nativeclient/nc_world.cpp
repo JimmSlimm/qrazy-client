@@ -1000,15 +1000,16 @@ int World::addViewWeapon(int kind) { ResourceScope own(&m->owned);
     double pivot[3] = {0, 0, 0}; const int rm = objAddCoreModel(w, kind, true, 2, rotorName, pivot);
     if (rm >= 0) { const int rh = objAddNode(w, rm, 90.0, 1, 2u); const int rnode = w.obj->insts[rh].node, gnode = w.obj->insts[h].node;
       int32_t* parent = (int32_t*)rc_scene_array(A_PARENT); double* pos = (double*)rc_scene_array(A_POS); uint32_t* flags = (uint32_t*)rc_scene_array(A_FLAGS);
-      parent[rnode] = gnode; for (int c = 0; c < 3; ++c) pos[rnode * 3 + c] = pivot[c]; flags[rnode] |= 2u; w.obj->rotors.push_back({rnode, kind == 1 ? 2 : 1}); }
+      parent[rnode] = gnode; for (int c = 0; c < 3; ++c) pos[rnode * 3 + c] = pivot[c]; flags[rnode] |= 2u; w.obj->rotors.push_back({rnode, kind == 1, w.obj->models[rm].rotorAxis}); }
   }
   return h;
 }
 void World::spinViewRotors(double dt, bool machinegunFiring, bool gauntletAttacking) { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj) return; double* quat = (double*)rc_scene_array(A_QUAT);
   for (const auto& r : w.obj->rotors) {
-    const double a = r.second == 2 ? rc_mg_spin(dt, machinegunFiring ? 1 : 0) : rc_gauntlet_spin(dt, gauntletAttacking ? 1 : 0), s = sin(a / 2), c = cos(a / 2);
-    quat[r.first * 4] = 0; quat[r.first * 4 + 1] = r.second == 1 ? s : 0; quat[r.first * 4 + 2] = r.second == 2 ? s : 0; quat[r.first * 4 + 3] = c;
+    const double a = r.machinegun ? rc_mg_spin(dt, machinegunFiring ? 1 : 0) : rc_gauntlet_spin(dt, gauntletAttacking ? 1 : 0), s = sin(a / 2), c = cos(a / 2);
+    for (int k = 0; k < 3; ++k) quat[r.node * 4 + k] = r.axis[k] * s;
+    quat[r.node * 4 + 3] = c;
   }
 }
 // the rig: rc_viewgun_place (the core's numbers) -> every weapon node; only the held weapon is visible

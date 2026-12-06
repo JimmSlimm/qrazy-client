@@ -1,6 +1,18 @@
 {
   "releases": [
     {
+      "version": "0.7.8",
+      "date": "2026-12-06",
+      "added": [],
+      "changed": [],
+      "fixed": [
+        "Native matches: The gauntlet blade spins on its mounting axis when attacking.",
+        "Native matches: The gauntlet spins in spectator POV while the followed player holds attack, even on empty air.",
+        "Native matches: A quick TAB tap while spectating no longer sometimes fails to show the scoreboard.",
+        "Native matches: Spectating a player who has finished loading works again; only players still loading are refused."
+      ]
+    },
+    {
       "version": "0.7.7",
       "date": "2026-12-06",
       "added": [],

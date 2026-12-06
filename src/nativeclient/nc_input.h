@@ -59,7 +59,7 @@ class Input {
   std::function<uint32_t(uint32_t, uint32_t, bool, uint32_t)> textKey;
   std::atomic<uint32_t> textState{0};
   void typingRepeat(int64_t nowUs);
-  int tabEdge = 0;                            // Tab went down (1) or up (2) since the app last looked: the host asks the page for the information board
+  int tabEdge = 0;                            // Tab went down (1), up (2) or down and up between two looks (3) since the app last looked: the host asks the page for the information board
   bool menuRequested = false;                 // Esc: the host owns it (show the menu); standalone ends the program
   void releaseAllKeys();                       // focus lost: no key stays stuck
  private:

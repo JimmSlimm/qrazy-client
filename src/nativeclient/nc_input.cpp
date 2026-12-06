@@ -156,9 +156,9 @@ bool Input::keyScan(int scan, bool down, bool repeat, int64_t at) {
   }
   if (!typeDown_.empty()) typeDown_.clear(); typeRepeatScan_ = -1;
 #if defined(NC_WINDOWS)
-  if (scan == 0x0F && !repeat) tabEdge = down ? 1 : 2;
+  if (scan == 0x0F && !repeat) tabEdge = down ? 1 : (tabEdge == 1 ? 3 : 2);
 #else
-  if (scan == SDL_SCANCODE_TAB && !repeat) tabEdge = down ? 1 : 2;
+  if (scan == SDL_SCANCODE_TAB && !repeat) tabEdge = down ? 1 : (tabEdge == 1 ? 3 : 2);
 #endif
   if (scan == ESC) { if (down) { quitRequested = true; menuRequested = true; } return true; }
   if (scan <= 0 || scan >= int(codes_.size()) || !codes_[scan].id) return false;

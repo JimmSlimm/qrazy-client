@@ -998,7 +998,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   int64_t resizeStarted = 0;
   while (!g_quit && (!maxFrames || frames < maxFrames) && !(hostStop && hostStop->load())) {
     if (latency.active()) latency.begin(ticksRun);
-    if (host && g_input.tabEdge) { const bool down = g_input.tabEdge == 1; g_input.tabEdge = 0; tabHeld = down; if (sharedMatch) nc::matchOp(QC_MATCH_CHAT_VIEW, down ? (double)QC_HUD_CHAT_HISTORY : pageChatView); nc::logf("Tab %s (page paused %d)", down ? "down" : "up", (int)g_pagePaused); if (!down && haveHud) hud.tabSetHeld(false); if (g_tabCb) g_tabCb(down); }   // embedded: the page owns the information data, ask it
+    if (host && g_input.tabEdge) { const int edge = g_input.tabEdge; g_input.tabEdge = 0; for (int step = 0, steps = edge == 3 ? 2 : 1; step < steps; ++step) { const bool down = edge == 3 ? step == 0 : edge == 1; tabHeld = down; if (sharedMatch) nc::matchOp(QC_MATCH_CHAT_VIEW, down ? (double)QC_HUD_CHAT_HISTORY : pageChatView); nc::logf("Tab %s (page paused %d)", down ? "down" : "up", (int)g_pagePaused); if (!down && haveHud) hud.tabSetHeld(false); if (g_tabCb) g_tabCb(down); } }   // a Tab tapped between two looks (edge 3 = down then up) still shows the board for a moment; embedded: the page owns the information data, ask it
     if (g_boardDirty.exchange(false)) { std::string j; { std::lock_guard<std::mutex> g(g_boardMu); j = g_boardJson; } if (haveHud) { hud.tabSetJson(j, host && tabHeld); if (host && !tabHeld) hud.tabSetHeld(false); } }   // the page's JSON goes straight to the core; a late "held" after Tab-up stays hidden
     if (g_settingsDirty.exchange(false)) {   // the player's settings from the page (qrazyNativeSettings): look, view, audio, binds
       std::string j; { std::lock_guard<std::mutex> g(g_pageMu); j = g_settingsJson; } nc::J r;
@@ -1297,8 +1297,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           if (n > 0 && n != followN) {   // no POV of a player who is unspawned, loading or downloading the map (no visible pose yet)
             QcPeerPose target{};
             const bool have = qc_peer_pose(n, &target) != 0;
-            if (!have || (target.flags & 4) || !(target.flags & 1)) {
-              const char* why = !have ? "nopose" : (target.flags & 4) ? "loading" : "hidden";
+            if (!have || (target.flags & 4)) {   // the visible flag is not a spawn state (it is false for a loaded, playing peer too): only no pose / loading refuse
+              const char* why = !have ? "nopose" : "loading";
               nc::logf("follow %d refused: %s", n, why);
               if (g_pageJs) g_pageJs(("if(window.qrazyNativeFollow)window.qrazyNativeFollow({n:" + std::to_string(n) + ",ok:false,reason:'" + why + "'})").c_str());
               continue;
@@ -1461,7 +1461,9 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     }
     if (haveNet && optSim && followN < 0) {   // our own state frame: the core owns the send window; none while spectating
       QcWireState ws; memset(&ws, 0, sizeof ws); ws.full = 1; ws.x = cur.pos[0]; ws.y = cur.pos[1]; ws.z = cur.pos[2]; ws.yaw = g_input.yaw; ws.pitch = g_input.pitch; ws.vx = cur.vel[0]; ws.vy = cur.vel[1]; ws.vz = cur.vel[2];
-      ws.crouchBits = (cur.crouched ? 1 : 0) | (camera.zoomed ? 2 : 0); ws.weapon = sim.weaponHeld(); const double* sample = sim.out(); ws.teleport = sample ? int(sample[33]) : -1;
+      const bool attackHeld = (qc_ses_held_mask() & (1u << 7)) != 0;
+      ws.crouchBits = (cur.crouched ? 1 : 0) | (camera.zoomed ? 2 : 0) | (attackHeld ? 4 : 0);
+      ws.weapon = sim.weaponHeld(); const double* sample = sim.out(); ws.teleport = sample ? int(sample[33]) : -1;
       hub.state(ws);
     }
     if (followN > 0 && qc_peer_pose(followN, &followPose)) haveFollow = true;
@@ -1831,7 +1833,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         }
         if (!gunHandle.empty()) {
           const bool firing = following ? ta - followPose.reserved[0] < 0.15 : gunState.weaponState == 1;
-          const bool attack = following ? firing : followN < 0 && (heldMask & (1u << 7));
+          const bool attack = following ? (held == 1 ? (followPose.flags & 16) != 0 : firing)
+                                        : followN < 0 && (heldMask & (1u << 7));
           const auto it = gunHandle.find(held);
           world.placeViewGun(it == gunHandle.end() ? -1 : it->second, camera.gun);
           if (following) {   // every weapon: each new shot of the followed player plays the gun's fire animation (their shots are not our sim events)
