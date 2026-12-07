@@ -45,7 +45,7 @@ struct FxState {
   std::vector<Spark> sparks; size_t sparkNext = 0; int sparkModel = -1;
   struct Blast { int model = -1, node = -1, smodel = -1, snode = -1; double age = 0, life = 0, radius = 1, at[3] = {}, normal[3] = {}; bool on = false, splash = false, hasNormal = false, ghost = false; };   // sphere (model/node) or the plasma splash (smodel/snode, the core's rc_splash_pose)
   std::vector<Blast> blasts; size_t blastNext = 0;
-  struct Proj { int node = -1; int weapon = 0; };
+  struct Proj { int node = -1; int weapon = 0; bool ghost = false; };
   std::map<int, Proj> projs; std::map<int, std::vector<int>> freeProj;   // live projectiles by id; nodes to reuse per weapon
   struct Beam { std::vector<int> model, node; std::vector<float> base; std::vector<bool> spiral; double age = 0, life = 0; bool on = false; };   // one model + node per mesh of the core's beam record
   std::vector<Beam> beams; size_t beamNext = 0;
@@ -240,17 +240,19 @@ static void fxBlastImpl(World::Impl& w, int weapon, const double pos[3], double 
 static void fxProjectileImpl(World::Impl& w, int id, int weapon, const double pos[3], const double vel[3], bool spawn) {
   FxState& fx = fxOf(w); auto it = fx.projs.find(id);
   if (it == fx.projs.end()) {
-    if (!spawn && weapon == 0) return; FxState::Proj p; p.weapon = weapon; auto& fl = fx.freeProj[weapon];
+    if (!spawn && weapon == 0) return; FxState::Proj p; p.weapon = weapon; p.ghost = id >= World::PEER_PROJECTILE_BASE; auto& fl = fx.freeProj[weapon + (p.ghost ? 100 : 0)];   // another player's projectile is a ghost: its own transparent model, faint
     if (!fl.empty()) { p.node = fl.back(); fl.pop_back(); }
     else { static const char* names[16] = {}; const char* nm = weapon == 5 ? "rocket" : weapon == 4 ? "grenade" : weapon == 8 ? "plasma" : weapon == 9 ? "bfg" : nullptr; (void)names; if (!nm) return;
-      const int model = objAddCoreModel(w, 12, false, 0, nullptr, nullptr, nm, nullptr, 0); if (model < 0) return; p.node = objAddNode(w, model, 30.0, w.obj->models[(size_t)model].transparent ? 2 : 1); }
+      const int model = objAddCoreModel(w, 12, false, 0, nullptr, nullptr, nm, nullptr, p.ghost ? 1 : 0, p.ghost ? QC_PS_TRANSPARENT : -1); if (model < 0) return;
+      if (p.ghost) for (float* o : w.obj->models[(size_t)model].opacityPtrs) *o = .35f;
+      p.node = objAddNode(w, model, 30.0, w.obj->models[(size_t)model].transparent ? (p.ghost ? 6 : 2) : 1); }
     it = fx.projs.emplace(id, p).first;
   }
   double q[4] = {0, 0, 0, 1}; if (weapon == 5 || it->second.weapon == 5) { const double l = sqrt(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]); if (l > 1e-6) quatFromUnitVectors(0, 1, 0, vel[0] / l, vel[1] / l, vel[2] / l, q); }   // the rocket's body (a cylinder along +y) points along its flight
   fxNode(w, it->second.node, pos, q, 1, 1, 1, true);
 }
 static void fxProjectileEndImpl(World::Impl& w, int id) {
-  FxState& fx = fxOf(w); auto it = fx.projs.find(id); if (it == fx.projs.end()) return; const double away[3] = {0, -1e5, 0}; fxNode(w, it->second.node, away, nullptr, 1, 1, 1, false); fx.freeProj[it->second.weapon].push_back(it->second.node); fx.projs.erase(it);
+  FxState& fx = fxOf(w); auto it = fx.projs.find(id); if (it == fx.projs.end()) return; const double away[3] = {0, -1e5, 0}; fxNode(w, it->second.node, away, nullptr, 1, 1, 1, false); fx.freeProj[it->second.weapon + (it->second.ghost ? 100 : 0)].push_back(it->second.node); fx.projs.erase(it);
 }
 
 static void fxBeamEnd(World::Impl& w, FxState::Beam& b) {   // The slot keeps its mapped buffers and material sets for the next shot.

@@ -1,5 +1,51 @@
 (function(host) {
   'use strict';
+  (() => {
+    function setup(){
+      const section=document.getElementById('display-section'), key='qrazy-image-strength';
+      if(!section || !window.qrazyImageStrength || document.getElementById(key)) return;
+      const label=document.createElement('label'), slider=document.createElement('input'), value=document.createElement('span');
+      Object.assign(slider,{type:'range',min:'0',max:'100',value:'0',id:key});
+      try { const saved=localStorage.getItem(key); if(saved!==null && /^(100|[0-9]{1,2})$/.test(saved)) slider.value=saved; } catch {}
+      function apply(){value.textContent=+slider.value ? slider.value+'%' : 'Off'; window.qrazyImageStrength(+slider.value);}
+      const control=Object.freeze({
+        get:()=>Number(slider.value),
+        set(n){
+          if(!Number.isInteger(n)||n<0||n>100) throw new RangeError('r_imageEnhancement requires an integer from 0 to 100');
+          slider.value=String(n); apply();
+          try{localStorage.setItem(key,slider.value);}catch{}
+          return n;
+        }
+      });
+      window.qrazyImageEnhancement=control;
+      slider.oninput=()=>control.set(Number(slider.value));
+      label.append('Image enhancement ',slider,' ',value); section.append(label); apply();
+    }
+    if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',setup,{once:true}); else setup();
+  })();
+  (() => {
+    function setup(){
+      const section=document.getElementById('display-section'), key='qrazy-ambient-occlusion';
+      if(!section || !window.qrazyImageStrength || document.getElementById(key)) return;
+      const label=document.createElement('label'), slider=document.createElement('input'), value=document.createElement('span');
+      Object.assign(slider,{type:'range',min:'0',max:'100',value:'0',id:key});
+      try { const saved=localStorage.getItem(key); if(saved!==null && /^(100|[0-9]{1,2})$/.test(saved)) slider.value=saved; } catch {}
+      function apply(){value.textContent=+slider.value ? slider.value+'%' : 'Off'; window.qrazyImageStrength(200 + +slider.value);}
+      const control=Object.freeze({
+        get:()=>Number(slider.value),
+        set(n){
+          if(!Number.isInteger(n)||n<0||n>100) throw new RangeError('r_ambientOcclusion requires an integer from 0 to 100');
+          slider.value=String(n); apply();
+          try{localStorage.setItem(key,slider.value);}catch{}
+          return n;
+        }
+      });
+      window.qrazyAmbientOcclusion=control;
+      slider.oninput=()=>control.set(Number(slider.value));
+      label.append('Ambient occlusion ',slider,' ',value); section.append(label); apply();
+    }
+    if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',setup,{once:true}); else setup();
+  })();
   // Set by the host (render process) only for the opt-in windowed browser mode; Chromium then owns presentation and input.
   const nativeWindow = typeof __qrazyNativeWindow !== 'undefined' && __qrazyNativeWindow === true;
   // Read-only presentation: the game owns data, formatting and Tab eligibility.

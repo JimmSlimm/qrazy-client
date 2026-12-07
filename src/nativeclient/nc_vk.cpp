@@ -194,7 +194,7 @@ VkRenderPass makeScreenRenderPass(const Context& c, VkFormat colour, bool clearC
   VkAttachmentDescription at[2] = {};
   at[0].format = colour; at[0].samples = VK_SAMPLE_COUNT_1_BIT; at[0].loadOp = clearColour ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD; at[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
   at[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; at[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; at[0].initialLayout = clearColour ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; at[0].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-  at[1].format = VK_FORMAT_D32_SFLOAT; at[1].samples = VK_SAMPLE_COUNT_1_BIT; at[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; at[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+  at[1].format = VK_FORMAT_D32_SFLOAT; at[1].samples = VK_SAMPLE_COUNT_1_BIT; at[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; at[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
   at[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; at[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; at[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; at[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
   VkAttachmentReference cr = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}, dr = {1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
   VkSubpassDescription sp = {}; sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS; sp.colorAttachmentCount = 1; sp.pColorAttachments = &cr; sp.pDepthStencilAttachment = &dr;
@@ -210,16 +210,17 @@ VkSampleCountFlagBits pickSceneSamples(const Context& c) {
     VkImageFormatProperties p = {};
     return vkGetPhysicalDeviceImageFormatProperties(c.pd, f, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT, 0, &p) == VK_SUCCESS ? p.sampleCounts : 0;
   };
-  const VkSampleCountFlags have = c.props.limits.framebufferColorSampleCounts & c.props.limits.framebufferDepthSampleCounts
+  const VkSampleCountFlags have = c.props.limits.framebufferColorSampleCounts & c.props.limits.framebufferDepthSampleCounts & c.props.limits.sampledImageDepthSampleCounts
     & counts(VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) & counts(VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
   return (have & VK_SAMPLE_COUNT_4_BIT) ? VK_SAMPLE_COUNT_4_BIT : (have & VK_SAMPLE_COUNT_2_BIT) ? VK_SAMPLE_COUNT_2_BIT : VK_SAMPLE_COUNT_1_BIT;
 }
 
-VkRenderPass makeSceneRenderPass(const Context& c, VkFormat colour, VkSampleCountFlagBits samples) {
+VkRenderPass makeSceneRenderPass(const Context& c, VkFormat colour, VkSampleCountFlagBits samples, bool keepDepth) {
   VkAttachmentDescription at[3] = {};
   for (auto& a : at) { a.samples = samples; a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; a.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; a.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; }
   at[0].format = colour; at[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
   at[1].format = VK_FORMAT_D32_SFLOAT; at[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+  if (keepDepth) at[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
   at[2].format = colour; at[2].samples = VK_SAMPLE_COUNT_1_BIT; at[2].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; at[2].storeOp = VK_ATTACHMENT_STORE_OP_STORE; at[2].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
   VkAttachmentReference cr = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}, dr = {1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL}, rr = {2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
   VkSubpassDescription sp = {}; sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS; sp.colorAttachmentCount = 1; sp.pColorAttachments = &cr; sp.pResolveAttachments = &rr; sp.pDepthStencilAttachment = &dr;
@@ -238,13 +239,13 @@ void SceneTargets::destroy(const Context& c) {
   fbs.clear(); freeImage(c, colour); freeImage(c, depth); samples = VK_SAMPLE_COUNT_1_BIT; w = h = 0; key = 0;
 }
 
-void SceneTargets::update(const Context& c, VkRenderPass scenePass, VkSampleCountFlagBits n, int nw, int nh, const VkImageView* resolve, size_t count, uint64_t nkey) {
+void SceneTargets::update(const Context& c, VkRenderPass scenePass, VkSampleCountFlagBits n, int nw, int nh, const VkImageView* resolve, size_t count, uint64_t nkey, bool sampledDepth) {
   if (n == samples && (n == VK_SAMPLE_COUNT_1_BIT || (nw == w && nh == h && nkey == key))) return;
   NC_CK(vkDeviceWaitIdle(c.dev)); destroy(c);
   if (n == VK_SAMPLE_COUNT_1_BIT) return;
-  samples = n; w = nw; h = nh; key = nkey;
+  samples = n; w = nw; h = nh; key = nkey; ++generation;
   colour = makeImage(c, w, h, VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT, 1, VK_IMAGE_ASPECT_COLOR_BIT, n);
-  depth = makeImage(c, w, h, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT, 1, VK_IMAGE_ASPECT_DEPTH_BIT, n);
+  depth = makeImage(c, w, h, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | (sampledDepth ? VK_IMAGE_USAGE_SAMPLED_BIT : VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT), 1, VK_IMAGE_ASPECT_DEPTH_BIT, n);
   fbs.assign(count, VK_NULL_HANDLE);
   for (size_t i = 0; i < count; ++i) {
     VkImageView at[3] = {colour.view, depth.view, resolve[i]}; VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO}; fi.renderPass = scenePass; fi.attachmentCount = 3; fi.pAttachments = at; fi.width = (uint32_t)w; fi.height = (uint32_t)h; fi.layers = 1;

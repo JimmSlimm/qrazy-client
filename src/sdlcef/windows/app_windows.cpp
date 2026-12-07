@@ -21,6 +21,7 @@
 #include <functional>
 #include <random>
 #include "include/cef_app.h"
+#include "../image_binding.h"
 #include "include/cef_client.h"
 #include "include/cef_cookie.h"
 #include "include/cef_request_context.h"
@@ -802,6 +803,16 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
   void OnPopupSize(CefRefPtr<CefBrowser>,const CefRect& rect) override{if(rect.width!=popup_rect.width||rect.height!=popup_rect.height)popup_ready=false;popup_rect=rect;dirty=true;}
   void FullscreenState(){auto data=Dict();data->SetString("type","fullscreen");data->SetBool("value",!!(SDL_GetWindowFlags(window)&SDL_WINDOW_FULLSCREEN));Send(data);}
   bool OnProcessMessageReceived(CefRefPtr<CefBrowser> b,CefRefPtr<CefFrame> frame,CefProcessId source,CefRefPtr<CefProcessMessage> msg) override {
+    if(source==PID_RENDERER && frame && frame->IsMain() && msg->GetName()=="qrazy.imageStrength"){
+      auto args=msg->GetArgumentList();
+      if(args->GetSize()==1 && args->GetType(0)==VTYPE_INT){
+        int v=args->GetInt(0);
+        if(v==-1) qrazyOcclusionAvailable.store(false); else if(v>=200 && v<=300) qrazyOcclusionAvailable.store(true);
+        if(v>=0 && v<=100) qrazyImageStrength.store(v);
+        else if(v>=200 && v<=300) qrazyOcclusion.store(v-200);
+      }
+      return true;
+    }
 #ifdef QRAZY_NATIVE_CLIENT
     if(msg->GetName()=="qrazy-native-v1"){   /* the page: a match started or ended; the main loop acts on it */
       if(source==PID_RENDERER&&frame->IsMain()&&Trusted(frame->GetURL())){auto a=msg->GetArgumentList();if(a->GetSize()==1&&a->GetType(0)==VTYPE_STRING){std::lock_guard<std::mutex> lock(native_mutex);if(native_requests.size()<64)native_requests.push_back(a->GetString(0).ToString());}}

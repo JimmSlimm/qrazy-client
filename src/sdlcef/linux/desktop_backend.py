@@ -3,7 +3,7 @@
 QAS1 asset storage format. Stdlib Python is a declared
 Linux prerequisite. Only the unsandboxed browser host can start this worker.
 """
-import base64, hashlib, json, os, pathlib, re, stat, struct, sys, uuid
+import base64, hashlib, json, os, pathlib, re, stat, struct, sys, time, uuid
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
 
 HEADER, CHUNK = 4096, 1048576
@@ -52,6 +52,9 @@ class Assets:
             raise ValueError('Invalid asset kind or key')
         return self.directory/(hashlib.sha256((kind+'\0'+key).encode()).hexdigest()+'.asset')
     def room(self):
+        # A transfer the page abandoned (stalled or never closed) must not hold one of the four slots forever.
+        now = time.monotonic()
+        for token in [k for k, t in self.transfers.items() if now - t.get('touched', now) > 60]: self.dispose(token)
         if len(self.transfers) >= 4: raise ValueError('At most four asset transfers may be open')
     def storage_room(self, size):
         # Count all regular files, including orphan temporaries, plus unwritten reservations.
@@ -76,6 +79,7 @@ class Assets:
     def transfer(self, token, mode):
         if not isinstance(token, str) or token not in self.transfers or self.transfers[token]['mode'] != mode:
             raise ValueError('Unknown or expired transfer')
+        self.transfers[token]['touched'] = time.monotonic()
         return self.transfers[token]
     def metadata(self, kind, key):
         filename = self.filename(kind, key)
@@ -96,7 +100,7 @@ class Assets:
     def openRead(self, kind, key):
         self.room(); t = self.metadata(kind,key)
         if not t: return None
-        token = str(uuid.uuid4()); self.transfers[token] = dict(t, mode='read', offset=0, hash=hashlib.sha256())
+        token = str(uuid.uuid4()); self.transfers[token] = dict(t, mode='read', offset=0, hash=hashlib.sha256(), touched=time.monotonic())
         return dict(token=token,size=t['size'],sha256=t['sha256'])
     def readChunk(self, token):
         t = self.transfer(token,'read')
@@ -119,7 +123,7 @@ class Assets:
         self.room(); self.storage_room(size)
         token = str(uuid.uuid4()); temporary = self.directory/(token+'.partial')
         f = open_file(temporary,os.O_RDWR|os.O_CREAT|os.O_EXCL)
-        self.transfers[token] = dict(mode='write',file=f,temporary=temporary,destination=destination,kind=kind,key=key,size=size,sha256=sha,offset=0,hash=hashlib.sha256())
+        self.transfers[token] = dict(mode='write',file=f,temporary=temporary,destination=destination,kind=kind,key=key,size=size,sha256=sha,offset=0,hash=hashlib.sha256(),touched=time.monotonic())
         try: write_all(f,b'\0'*HEADER)
         except Exception: self.dispose(token); raise
         return dict(token=token,maxChunkBytes=CHUNK)

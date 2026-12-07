@@ -1,3 +1,4 @@
+#include "image_strength.h"
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -429,13 +430,13 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   StopMatch stopMatch{sharedMatch || legacyAfterShared};
   // ---- anti-aliasing (the "antialias" setting): the scene is drawn multisampled and resolved into the image it would otherwise be drawn into; the HUD follows in a single-sample pass
   const VkSampleCountFlagBits aaSamples = nc::pickSceneSamples(c);
-  VkRenderPass aaScenePass = VK_NULL_HANDLE, aaOverlayPass = VK_NULL_HANDLE;
-  if (aaSamples != VK_SAMPLE_COUNT_1_BIT) { aaScenePass = nc::makeSceneRenderPass(c, VK_FORMAT_B8G8R8A8_UNORM, aaSamples); aaOverlayPass = nc::makeScreenRenderPass(c, VK_FORMAT_B8G8R8A8_UNORM, false); }
+  VkRenderPass aaScenePass = VK_NULL_HANDLE, aaAoScenePass = VK_NULL_HANDLE, aaOverlayPass = VK_NULL_HANDLE;
+  if (aaSamples != VK_SAMPLE_COUNT_1_BIT) { aaScenePass = nc::makeSceneRenderPass(c, VK_FORMAT_B8G8R8A8_UNORM, aaSamples); aaAoScenePass = nc::makeSceneRenderPass(c, VK_FORMAT_B8G8R8A8_UNORM, aaSamples, true); aaOverlayPass = nc::makeScreenRenderPass(c, VK_FORMAT_B8G8R8A8_UNORM, false); }
   nc::SceneTargets aa; int aaLogged = -1;
   nc::logf("swapchain %dx%d, %zu images, present mode requested %d got %d", sc.w, sc.h, sc.images.size(), (int)sc.requested, (int)sc.actual);
 
   // ---- the map (optional: without --root the loop just clears)
-  nc::PostPass post; uint32_t pathRevision = 0;
+  nc::PostPass regularPost, aoPost, aoMsPost; aoMsPost.msDepth = true; uint32_t pathRevision = 0;
   const bool traceMapLoad = std::getenv("QRAZY_TRACE_MAP_LOAD") != nullptr;
   const auto markLoad = [&](const char* stage) {
     if (traceMapLoad) nc::logf("map-load bsp=%s stage=%s qpc=%lld frequency=%lld", optBsp.c_str(), stage,
@@ -556,6 +557,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   unsigned watchedKeysGeneration = 0;
   uint32_t watchedGlow = 0;
   int watchedGlowFollow = 0;
+  double followEyeFrom = 50, followEyeTo = 50, followEyeChanged = -1e9; int followEyeCrouched = -1, followEyeKey = -2;   // spectator POV: the followed player's eye height eases between standing and crouched (the core's follow mode jumps)
   nc::WatchedInv watchedInv;   // spectator POV: the followed player's health, weapons, ammo and powerups
   double pageChatView = QC_HUD_CHAT_FEED;   // the page's chat view; holding Tab shows the history instead (shared match)
   bool tabHeld = false;        // Tab is physically down: the only time the information board is drawn in a match
@@ -1133,6 +1135,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     if (host && g_input.menuRequested) {
       g_input.menuRequested = false;
       g_input.quitRequested = false;
+      { const uint32_t tb = nc::tf::state(); if (tb) { nc::tf::close(6); textSync(tb); } }   // the menu never opens over a chat / console box left open
       captureMenuFrame = g_menuFrame && hostVisible->load() && haveWorld && g_w >= 2 && g_h >= 2;
       if (!captureMenuFrame && g_menuRequest) g_menuRequest();
     }   // embedded: Esc asks the host for the menu
@@ -1241,7 +1244,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         ownHook.on = false; world.fxHookEnd();
         world.fxClearOwnProjectiles();
         keepRunEvents(); pushRun = -1;   // the state push goes out again at once
-        if (!sharedMatch) g_input.reset(nc::inputSeconds(nc::qpcNow()));
+        if (!sharedMatch) g_input.resetForPlacement(nc::inputSeconds(nc::qpcNow()));   // movement keys still held at the kill stay held in the new life
         nc::logf("%s: %.1f ms, at (%.1f %.1f %.1f)", why, double(nc::qpcNow() - r0) * 1000.0 / (double)freq, cur.pos[0], cur.pos[1], cur.pos[2]);
       };
       auto restartSim = [&](const char* why, bool keepFly = false) {   // keepFly: only the spectator's own restart key re-enters free fly; the page's respawn (JOIN GAME) must not taint the new run
@@ -1624,11 +1627,19 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       if (following) {
         in.mode = 1;
         memcpy(in.overridePos, followPose.pos, sizeof in.overridePos);
+        {   // same ease as the own view (smoothstep over crouchTime); the core adds 50 / 36, so the difference is folded into the feet height
+          const int cr = followPose.crouched != 0 ? 1 : 0; const double tgt = cr ? 36 : 50;
+          const double dur = g_set->crouchTime, p = dur > 0 ? std::clamp((ta - followEyeChanged) / dur, 0.0, 1.0) : 1.0;
+          double h = followEyeFrom + (followEyeTo - followEyeFrom) * p * p * (3 - 2 * p);
+          if (followEyeKey != followN || followEyeCrouched < 0) { followEyeKey = followN; followEyeCrouched = cr; followEyeFrom = followEyeTo = h = tgt; }
+          else if (cr != followEyeCrouched) { followEyeCrouched = cr; followEyeFrom = h; followEyeTo = tgt; followEyeChanged = ta; if (dur <= 0) h = tgt; }
+          in.overridePos[1] += h - tgt;
+        }
         in.overrideYaw = followPose.yaw;
         in.overridePitch = followPose.pitch;
         in.crouched = followPose.crouched != 0;
         in.lastFire = followPose.reserved[0];
-      }
+      } else followEyeCrouched = -1;
       QcCamera next{};
       if (qc_ses_camera(ta, &in, &next) == 0) {
         camera = next;
@@ -1650,19 +1661,24 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     vkCmdResetQueryPool(cb, qpool, 0, 4); vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool, 0);
     bool poseReady = false;
     // r_renderScale / r_gamma / r_contrast: only away from the defaults is the scene drawn offscreen
-    const bool usePost = haveWorld && (g_set->renderScale != 1 || g_set->gamma != 1 || g_set->contrast != 1);
+    frameOcclusion=haveWorld?qrazyOcclusion.load():0;
+    const bool wantAa = g_set->antialias != 0;
+    const bool msOcclusion = frameOcclusion && wantAa && aaSamples != VK_SAMPLE_COUNT_1_BIT;
+    auto& post=msOcclusion?aoMsPost:frameOcclusion?aoPost:regularPost;
+    const bool usePost = haveWorld && (frameOcclusion || qrazyImageStrength.load() != 0 || g_set->renderScale != 1 || g_set->gamma != 1 || g_set->contrast != 1);
     int rw = sc.w, rh = sc.h;
     if (usePost) {
       const double s = std::clamp(g_set->renderScale, 0.1, 2.0); const int cap = (int)c.props.limits.maxImageDimension2D;
       rw = std::clamp((int)lround(sc.w * s), 1, cap); rh = std::clamp((int)lround(sc.h * s), 1, cap);
       if (rw != post.w || rh != post.h) post.resize(c, rp, rw, rh);
     }
-    const bool wantAa = g_set->antialias != 0;
     const VkSampleCountFlagBits samples = haveWorld && wantAa ? aaSamples : VK_SAMPLE_COUNT_1_BIT;
     const bool useAa = samples != VK_SAMPLE_COUNT_1_BIT;
     if (haveWorld) {   // rebuilt only when the setting, the size or the image resolved into changes
-      aa.update(c, aaScenePass, samples, rw, rh, usePost ? &post.color.view : sc.views.data(), usePost ? 1 : sc.views.size(), usePost ? (uint64_t(1) << 32) | post.generation : sc.generation);
-      world.setSceneSamples(aaScenePass, samples);
+      const VkRenderPass scenePass = msOcclusion ? aaAoScenePass : aaScenePass;
+      aa.update(c, scenePass, samples, rw, rh, usePost ? &post.color.view : sc.views.data(), usePost ? 1 : sc.views.size(), usePost ? (uint64_t(msOcclusion ? 2 : 1) << 32) | post.generation : sc.generation, msOcclusion);
+      if (msOcclusion) post.bindDepth(c, aa.depth, aa.generation);
+      world.setSceneSamples(scenePass, samples);
       if (aaLogged != (wantAa ? 1 : 0)) { aaLogged = wantAa ? 1 : 0; nc::logf("anti-aliasing: %s, %d sample(s)%s", wantAa ? "on" : "off", (int)samples, wantAa && !useAa ? " (this GPU has no multisampling)" : ""); }
     }
     const VkFramebuffer sceneFb = useAa ? aa.fbs[usePost ? 0 : idx] : usePost ? post.fb : sc.fbs[idx];

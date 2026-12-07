@@ -41,6 +41,7 @@
 #include "desktop_worker.h"
 #include "server_retry.h"
 #include "include/cef_app.h"
+#include "../image_binding.h"
 #include "include/cef_client.h"
 #include "include/cef_parser.h"
 #include "include/cef_render_handler.h"
@@ -251,6 +252,8 @@ class App final : public CefApp, public CefRenderProcessHandler, public CefBrows
       return CefString(QrazyDate::FormatLinux(ms, date, time, seconds, clock));
     }, desktop_clock_);
 #ifdef QRAZY_NATIVE_VULKAN
+    context->GetGlobal()->SetValue("qrazyImageStrength", CefV8Value::CreateFunction("qrazyImageStrength", new ImageStrengthSink), V8_PROPERTY_ATTRIBUTE_READONLY);
+    ResetImageBridge(frame);
     for (int i = 0; i < static_cast<int>(std::size(QrazyLinuxNative::bindings)); ++i) {
       const auto* name = QrazyLinuxNative::bindings[i].name;
       context->GetGlobal()->SetValue(name, CefV8Value::CreateFunction(name, new NativeMatchSink(i)), V8_PROPERTY_ATTRIBUTE_READONLY);
@@ -754,6 +757,15 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     auto data=Dict(); data->SetString("type","fullscreen"); data->SetBool("value",!!(SDL_GetWindowFlags(window)&SDL_WINDOW_FULLSCREEN)); Send(data);
   }
   bool OnProcessMessageReceived(CefRefPtr<CefBrowser> b, CefRefPtr<CefFrame> frame, CefProcessId source, CefRefPtr<CefProcessMessage> msg) override {
+    if(source==PID_RENDERER && frame && frame->IsMain() && msg->GetName()=="qrazy.imageStrength"){
+      auto args=msg->GetArgumentList();
+      if(args->GetSize()==1 && args->GetType(0)==VTYPE_INT){
+        int v=args->GetInt(0);
+        if(v==-1) qrazyOcclusionAvailable.store(false); else if(v>=200 && v<=300) qrazyOcclusionAvailable.store(true);
+        if(v>=0 && v<=100) qrazyImageStrength.store(v); else if(v>=200&&v<=300)qrazyOcclusion.store(v-200);
+      }
+      return true;
+    }
     const auto name = msg->GetName();
 #ifdef QRAZY_NATIVE_VULKAN
     const bool native_match = name == "qrazy-linux-match-v1";

@@ -4,6 +4,7 @@
 #include "nc_shader.h"
 #include "nc_platform.h"
 #include "text_api.h"
+#include "image_strength.h"
 #include "qrazy_core_api.h"
 #include "hud_list.hpp"
 #include <algorithm>
@@ -219,7 +220,15 @@ static void feed(const In& e) {
   if (e.kind == 0) text_tf_char(e.cp); else if (e.kind == 1) text_tf_commit((const uint8_t*)e.s.data(), (uint32_t)e.s.size()); else text_tf_preedit((const uint8_t*)e.s.data(), (uint32_t)e.s.size(), e.a, e.b, e.c, e.d);
   flushEvents();
 }
+// The library starts with CTX_DESKTOP (2) and only this changes it; CTX_AO (32) follows the page's bridge. Sent on change only.
+static void syncCommandContext() {
+  static uint32_t sent = 2u;
+  const uint32_t flags = 2u | (qrazyOcclusionAvailable.load() ? 32u : 0u);
+  if (flags == sent) return;
+  const std::string s = std::to_string(flags); text_cmd_call(TEXT_CMD_CONTEXT, (const uint8_t*)s.data(), (uint32_t)s.size()); sent = flags;
+}
 uint32_t key(uint32_t tfKey, uint32_t mods, bool down, uint32_t hostId) {
+  if (down && tfKey == TF_KEY_TAB) syncCommandContext();
   const bool closedDown = down && !text_tf_state();   // the core's own suppress-until-key-up would also drop fast characters typed while the opener is held: the opener is told to the core as no key
   const uint32_t r = text_tf_key(((closedDown ? 0u : hostId) << 8) | (tfKey & 0xFF), mods, down ? 1u : 0u); flushEvents();
   if (closedDown && text_tf_state()) {   // the console key opened it

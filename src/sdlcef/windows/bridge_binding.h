@@ -154,6 +154,8 @@ class App final : public CefApp, public CefRenderProcessHandler {
     });
     auto native = CefV8Value::CreateFunction("qrazyNative", new Native);
 #ifdef QRAZY_NATIVE_CLIENT
+    context->GetGlobal()->SetValue("qrazyImageStrength", CefV8Value::CreateFunction("qrazyImageStrength", new ImageStrengthSink), V8_PROPERTY_ATTRIBUTE_READONLY);
+    ResetImageBridge(frame);
     context->GetGlobal()->SetValue("qrazyNativeMatch", CefV8Value::CreateFunction("qrazyNativeMatch", new MatchSink), V8_PROPERTY_ATTRIBUTE_READONLY);
     context->GetGlobal()->SetValue("qrazyNativeInfo", CefV8Value::CreateFunction("qrazyNativeInfo", new PageSink("qrazy-native-info-v1", 262144)), V8_PROPERTY_ATTRIBUTE_READONLY);
     context->GetGlobal()->SetValue("qrazyNativeSettings", CefV8Value::CreateFunction("qrazyNativeSettings", new PageSink("qrazy-native-settings-v1", 65536)), V8_PROPERTY_ATTRIBUTE_READONLY);

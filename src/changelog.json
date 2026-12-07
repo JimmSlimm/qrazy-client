@@ -1,6 +1,23 @@
 {
   "releases": [
     {
+      "version": "0.7.9",
+      "date": "2026-12-07",
+      "added": [
+        "Native matches: Image enhancement slider in Display settings adjusts map color and contrast (off by default).",
+        "Native matches: Ambient occlusion slider in Display settings shades nearby corners, also with anti-aliasing (off by default)."
+      ],
+      "changed": [
+        "Native matches: Other players' rockets, grenades, plasma and BFG balls look ghostly (faint and see-through)."
+      ],
+      "fixed": [
+        "Native matches: The spectator camera eases smoothly when the followed player crouches instead of snapping.",
+        "Native matches: Movement keys held while you kill (restart) stay held in the new life.",
+        "Native matches: Opening the menu closes a chat or console box left open, for example after a map vote.",
+        "Linux: WR and funny sounds no longer stay silent until you reconnect after a stalled asset download."
+      ]
+    },
+    {
       "version": "0.7.8",
       "date": "2026-12-06",
       "added": [],

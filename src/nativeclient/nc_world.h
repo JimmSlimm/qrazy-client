@@ -24,6 +24,9 @@ struct WorldStats {
 struct PostPass {
   Image color, depth; VkFramebuffer fb = VK_NULL_HANDLE; int w = 0, h = 0; VkPipeline pipe = VK_NULL_HANDLE; VkPipelineLayout layout = VK_NULL_HANDLE; VkDescriptorSet set = VK_NULL_HANDLE; VkSampler sampler = VK_NULL_HANDLE;
   uint32_t generation = 0;   // counts resizes: `color.view` is a new image after each
+  bool msDepth = false;   // ambient occlusion with MSAA: reads the scene's multisampled depth. Set before the first resize().
+  VkImage msImage = VK_NULL_HANDLE; uint32_t msBound = 0;
+  void bindDepth(const Context& c, const Image& sceneDepth, uint32_t sceneGeneration);   // msDepth only, after SceneTargets::update
   void resize(const Context& c, VkRenderPass screenPass, int w, int h);
   void record(VkCommandBuffer cb, VkRenderPass screenPass, VkFramebuffer target, int sw, int sh, double gamma, double contrast,
               const std::function<void(VkCommandBuffer)>& overlay = nullptr);

@@ -1,3 +1,4 @@
+#include "image_strength.h"
 #define _USE_MATH_DEFINES
 #include "nc_world.h"
 #include "nc_shader.h"
@@ -339,7 +340,7 @@ VkPipeline World::Impl::pipelineFor(uint32_t progId, const ObjectState& s) {
 
 void World::setSceneSamples(VkRenderPass scenePass, VkSampleCountFlagBits samples) { ResourceScope own(&m->owned);
   Impl& w = *m;
-  if (samples == w.sceneSamples) return;
+  if (samples == w.sceneSamples) { if (samples != VK_SAMPLE_COUNT_1_BIT) w.rpScene = scenePass; return; }   // the AO variant of the pass is compatible
   std::vector<std::pair<uint32_t, ObjectState>> used;
   for (const auto& p : w.pipes) if (std::get<2>(p.first) == (uint32_t)w.sceneSamples) used.push_back({std::get<0>(p.first), p.second.state});
   w.rpScene = scenePass; w.sceneSamples = w.passSamples = samples;
@@ -666,7 +667,7 @@ static void prepareGun(World::Impl& w, const CameraIn& cam, int slot, uint32_t d
 }
 static void recordObject(World::Impl& w, VkCommandBuffer cb, int passSlot, uint32_t drawSlot, const FrameEntry& e, const ObjectState& s, uint32_t& objSkipped);
 static void recordGun(World::Impl& w, VkCommandBuffer cb, int sw, int sh, int slot, const GunPass& g) {
-  if (!g.on) return; VkClearAttachment ca = {}; ca.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT; ca.clearValue.depthStencil = {1.0f, 0}; VkClearRect cr = {{{0, 0}, {(uint32_t)sw, (uint32_t)sh}}, 0, 1}; vkCmdClearAttachments(cb, 1, &ca, 1, &cr);
+  if (!g.on) return; VkClearAttachment ca = {}; ca.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT; ca.clearValue.depthStencil = {1.0f, 0}; VkClearRect cr = {{{0, 0}, {(uint32_t)sw, (uint32_t)sh}}, 0, 1}; if(frameOcclusion){VkViewport v={0,0,(float)sw,(float)sh,0,0.001f};vkCmdSetViewport(cb,0,1,&v);}else vkCmdClearAttachments(cb, 1, &ca, 1, &cr);
   uint32_t skipped = 0; for (size_t k = 0; k < g.list.ent.size(); ++k) if (g.list.ent[k].kind != 0) recordObject(w, cb, slot, g.drawBase + (uint32_t)k, g.list.ent[k], g.list.states[k], skipped);
 }
 

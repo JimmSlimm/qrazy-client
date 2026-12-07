@@ -96,12 +96,14 @@ VkRenderPass makeScreenRenderPass(const Context& c, VkFormat colour, bool clearC
 // 4 samples where the device renders both the scene's colour and depth formats with them, else 2, else 1 (no multisampling).
 VkSampleCountFlagBits pickSceneSamples(const Context& c);
 // The multisampled scene pass: attachment 0 colour and 1 depth at `samples`, 2 the single-sample image they resolve into (left in PRESENT_SRC, as the screen pass leaves it).
-VkRenderPass makeSceneRenderPass(const Context& c, VkFormat colour, VkSampleCountFlagBits samples);
+// keepDepth stores the depth for ambient occlusion; both variants are compatible (same pipelines and framebuffers).
+VkRenderPass makeSceneRenderPass(const Context& c, VkFormat colour, VkSampleCountFlagBits samples, bool keepDepth = false);
 // The multisampled images and one framebuffer per resolve target. update() does nothing while the key, the size and the sample count stay the same; otherwise it waits for the GPU and rebuilds.
 // samples 1 frees everything.
 struct SceneTargets {
   Image colour, depth; std::vector<VkFramebuffer> fbs; VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT; int w = 0, h = 0; uint64_t key = 0;
-  void update(const Context& c, VkRenderPass scenePass, VkSampleCountFlagBits samples, int w, int h, const VkImageView* resolve, size_t count, uint64_t key);
+  uint32_t generation = 0;   // counts rebuilds: `depth` is a new image after each
+  void update(const Context& c, VkRenderPass scenePass, VkSampleCountFlagBits samples, int w, int h, const VkImageView* resolve, size_t count, uint64_t key, bool sampledDepth = false);
   void destroy(const Context& c);
 };
 // Draws `overlay` over the resolved image in `target` (a framebuffer of the screen pass); pass = makeScreenRenderPass(..., false).
