@@ -168,6 +168,9 @@ static int objModelFromRecord(World::Impl& w, const std::string& id, const std::
   std::vector<float> pos, nrm, uv, col; std::vector<uint32_t> idx; ObjModel m; m.size = size; bool anyColors = false, transparent = false, line = false;   // col: vertex colours (a mesh whose normal slot holds colours, hasNormal == 2)
   m.hasEmission = (rd32(rec + 8) & 1u) != 0;
   struct Raw { uint32_t first, count; double color[3]; double rough = 1, metal = 0, opacity = 1; std::vector<uint8_t> rgba; int iw, ih; bool raw = false, flat = false, icon = false, basic = false, standard = false; }; bool anyMap = false, haveIcon = false; std::vector<Raw> raws;
+  // A model's encoded images are decoded on other cores while its meshes are read, at most eight at a time.
+  struct Decoded { std::vector<uint8_t> rgba; int w = 0, h = 0; bool ok = false; };
+  std::vector<std::pair<size_t, std::future<Decoded>>> decoding;   // the part in raws that gets each image
   int rotorNode = -1; double pivot[3] = {0, 0, 0};
   if (rotorName) for (uint32_t n = 0; n < nNodes; ++n) { const uint8_t* nd = rec + 40 + 280 * n; const uint32_t no = rd32(nd), nl = rd32(nd + 4); if (nl == strlen(rotorName) && !memcmp(blob + no, rotorName, nl)) { rotorNode = (int)n; break; } }
   if (rotorNode >= 0) { double Wn[16]; memcpy(Wn, rec + 40 + 280 * rotorNode + 152, 128); for (int c = 0; c < 3; ++c) pivot[c] = Wn[12 + c]; if (pivotOut) for (int c = 0; c < 3; ++c) pivotOut[c] = pivot[c];
@@ -201,10 +204,24 @@ static int objModelFromRecord(World::Impl& w, const std::string& id, const std::
     r.standard = shading == 3; if (img >= 0) anyMap = true;   // Material.reserved = shading: 3 = lit PBR (the FACT_STANDARD material)
     if (img >= 0 && (uint32_t)img < nImages) { const uint8_t* im = imgs + 16 * img; const std::string mime((const char*)blob + rd32(im), rd32(im + 4)); int rw = 0, rh = 0;
       if (sscanf(mime.c_str(), "raw/rgba8;%dx%d", &rw, &rh) == 2) { if (rw > 0 && rh > 0 && (size_t)rw * rh * 4 <= rd32(im + 12)) { r.rgba.assign(blob + rd32(im + 8), blob + rd32(im + 8) + (size_t)rw * rh * 4); r.iw = rw; r.ih = rh; r.raw = true; } else logf("image %d of %s: bad raw size", img, glbRel.c_str()); }   // raw RGBA8 rows, the first row at v = 0 (sRGB colour, as the page reads them: core-models.js)
-      else if (!decodeEncodedImage(blob + rd32(im + 8), rd32(im + 12), r.rgba, r.iw, r.ih)) logf("image %d of %s did not decode", img, glbRel.c_str()); }
-    if (r.icon && !r.rgba.empty()) haveIcon = true;
+      else {
+        if (decoding.size() >= 8) decoding[decoding.size() - 8].second.wait();
+        const uint8_t* bytes = blob + rd32(im + 8); const uint32_t length = rd32(im + 12);
+        decoding.emplace_back(raws.size(), std::async(std::launch::async, [bytes, length] {
+          Decoded d; d.ok = decodeEncodedImage(bytes, length, d.rgba, d.w, d.h); return d;
+        }));
+      } }
     if (getenv("QRAZY_NC_DEBUGMODEL")) logf("  part %u: %u indices, colour %.6g %.6g %.6g, normals %d", k, r.count, r.color[0], r.color[1], r.color[2], (int)hn); raws.push_back(std::move(r));
   }
+  {
+    const LoadTimer timer("decode-wait", glbRel);
+    for (auto& [part_, pending] : decoding) {
+      Decoded d = pending.get();
+      if (!d.ok) logf("an image of %s did not decode", glbRel.c_str());
+      raws[part_].rgba = std::move(d.rgba); raws[part_].iw = d.w; raws[part_].ih = d.h;
+    }
+  }
+  for (const Raw& r : raws) if (r.icon && !r.rgba.empty()) haveIcon = true;
   if (idx.empty() || (!iconMaterial.empty() && !haveIcon)) return -1;
   for (Raw& r : raws) if (r.icon && !r.rgba.empty()) { objMakeAmmoIcon(g_iconCell, r.rgba, r.iw, r.ih); r.raw = true; objRemapIconUVs(pos, nrm, idx, r.first, r.count, uv); }
   // fit: centre the bounds, largest side = size
@@ -265,7 +282,7 @@ static int objModelFromRecord(World::Impl& w, const std::string& id, const std::
     if (program == m.prog) m.vb = b; else m.altVb.push_back(b);
   }
   m.ib = makeBuf(w.c, idx.size() * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT); memcpy(m.ib.ptr, idx.data(), idx.size() * 4);
-  for (auto& r : raws) { GeoPart g; g.first = r.first; g.count = r.count; memcpy(g.color, r.color, 24); g.rough = r.rough; g.metal = r.metal; g.opacity = r.opacity; if (tint) for (int c = 0; c < 3; ++c) g.color[c] = replaceTint ? tint[c] : g.color[c] * tint[c]; if (!r.rgba.empty()) { g.tex = makeTexture(w.c, r.rgba.data(), r.iw, r.ih, false, true, id.c_str());   /* a record's images are sRGB colour, raw or decoded (model-loader.js colorSpace 'srgb') */ g.hasTex = true; g.flat = r.flat; g.clamp = r.icon; }
+  for (auto& r : raws) { GeoPart g; g.first = r.first; g.count = r.count; memcpy(g.color, r.color, 24); g.rough = r.rough; g.metal = r.metal; g.opacity = r.opacity; if (tint) for (int c = 0; c < 3; ++c) g.color[c] = replaceTint ? tint[c] : g.color[c] * tint[c]; if (!r.rgba.empty()) { { const LoadTimer timer("texture", id); g.tex = makeTexture(w.c, r.rgba.data(), r.iw, r.ih, false, true, id.c_str()); }   /* a record's images are sRGB colour, raw or decoded (model-loader.js colorSpace 'srgb') */ g.hasTex = true; g.flat = r.flat; g.clamp = r.icon; }
     const int p = progOf[m.parts.size()]; if (p != m.prog) { g.prog = p; g.vb = (uint32_t)(std::find(variants.begin(), variants.end(), p) - variants.begin()); } m.parts.push_back(std::move(g)); }
   // one descriptor set + material block per part (the values never change): the colour is the flattened colour of the glTF material, the map its texture or white
   for (const GeoPart& part : m.parts) {
@@ -313,6 +330,7 @@ static int objAddPickupFile(World::Impl& w, const std::string& id, const std::st
 // A contributed weapon file fitted to the built-in shape of `kind` (3 plasma, 4 rocket) as the page does (weapon-fit.js): turned by rc_fit_turn(), its box measured, rc_fit_weapon(kind) -> scale, position, turn.
 static int objAddGunNodes(World::Impl& w, const std::string& id, const double xf[5]);
 static int objAddFittedWeapon(World::Impl& w, const std::string& glbRel, int kind) {
+  const LoadTimer total("weapon-file", glbRel);
   std::vector<uint8_t> bytes; if (!w.fs->read(glbRel, bytes)) return -1;
   rc_frame_begin(); const uint8_t* cp = putCore(bytes);   // from the map's arena mark: model loads must not pile up
   if (rc_model_parse_glb(cp, (int)bytes.size()) < 0) { logf("rc_model_parse_glb(%s): %s", glbRel.c_str(), rc_model_error()); return -1; }

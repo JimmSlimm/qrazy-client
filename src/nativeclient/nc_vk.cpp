@@ -1,8 +1,10 @@
 #include "nc_vk.h"
+#include <chrono>
 #include <cstdarg>
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <filesystem>
 #include <stdexcept>
 #include <map>
 #include <set>
@@ -50,11 +52,82 @@ void fatal(const char* fmt, ...) {
   exit(1);
 }
 
+// Built pipelines, kept in a file between matches and launches. Every failure here only means pipelines are built again.
+// The file is the driver's data followed by its checksum, so a damaged file is never handed to the driver.
+static std::string g_pipelineCacheFile;
+static VkDevice g_pipelineCacheDevice = VK_NULL_HANDLE;
+static VkPipelineCache g_pipelineCache = VK_NULL_HANDLE;
+static uint64_t g_pipelineCacheLoaded = 0;   // checksum of the data on disk
+static constexpr size_t kPipelineCacheLimit = 64u << 20;
+void setPipelineCacheFile(const std::string& path) { g_pipelineCacheFile = path; }
+static uint64_t checksum(const uint8_t* p, size_t n) {
+  uint64_t h = 1469598103934665603ull;
+  for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
+  return h;
+}
+static std::vector<uint8_t> readPipelineCache(const VkPhysicalDeviceProperties& props) {
+  std::vector<uint8_t> data;
+  FILE* f = g_pipelineCacheFile.empty() ? nullptr : fopen(g_pipelineCacheFile.c_str(), "rb");
+  if (!f) return data;
+  uint8_t chunk[65536];
+  for (size_t n; data.size() <= kPipelineCacheLimit && (n = fread(chunk, 1, sizeof chunk, f)) > 0;) data.insert(data.end(), chunk, chunk + n);
+  fclose(f);
+  uint64_t stored = 0;
+  uint32_t header[4] = {};   // length, version, vendor, device; the cache UUID follows
+  if (data.size() < sizeof header + VK_UUID_SIZE + sizeof stored || data.size() > kPipelineCacheLimit) return {};
+  memcpy(&stored, data.data() + data.size() - sizeof stored, sizeof stored);
+  data.resize(data.size() - sizeof stored);
+  memcpy(header, data.data(), sizeof header);
+  if (stored != checksum(data.data(), data.size()) || header[1] != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || header[2] != props.vendorID ||
+      header[3] != props.deviceID || memcmp(data.data() + sizeof header, props.pipelineCacheUUID, VK_UUID_SIZE) != 0) return {};
+  g_pipelineCacheLoaded = stored;
+  return data;
+}
+static void openPipelineCache(const Context& c) {
+  g_pipelineCacheLoaded = 0;
+  const std::vector<uint8_t> data = readPipelineCache(c.props);
+  VkPipelineCacheCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+  ci.initialDataSize = data.size();
+  ci.pInitialData = data.empty() ? nullptr : data.data();
+  if (vkCreatePipelineCache(c.dev, &ci, nullptr, &g_pipelineCache) != VK_SUCCESS) { g_pipelineCache = VK_NULL_HANDLE; return; }
+  g_pipelineCacheDevice = c.dev;
+  logf("pipeline cache: loaded %zu bytes", data.size());
+}
+static void closePipelineCache(VkDevice dev) {
+  if (dev != g_pipelineCacheDevice || !g_pipelineCache) return;
+  size_t size = 0;
+  if (!g_pipelineCacheFile.empty() && vkGetPipelineCacheData(dev, g_pipelineCache, &size, nullptr) == VK_SUCCESS && size && size < kPipelineCacheLimit - 8) {
+    std::vector<uint8_t> data(size);
+    if (vkGetPipelineCacheData(dev, g_pipelineCache, &size, data.data()) == VK_SUCCESS) {
+      data.resize(size);
+      const uint64_t sum = checksum(data.data(), data.size());
+      if (sum != g_pipelineCacheLoaded) {
+        const std::string temporary = g_pipelineCacheFile + ".tmp";
+        if (FILE* f = fopen(temporary.c_str(), "wb")) {
+          bool ok = fwrite(data.data(), 1, data.size(), f) == data.size() && fwrite(&sum, 1, sizeof sum, f) == sizeof sum;
+          ok = fclose(f) == 0 && ok;
+          std::error_code error;
+          if (ok) std::filesystem::rename(temporary, g_pipelineCacheFile, error);
+          if (ok && !error) logf("pipeline cache: saved %zu bytes", data.size());
+          else { logf("pipeline cache: could not be saved"); std::filesystem::remove(temporary, error); }
+        }
+      }
+    }
+  }
+  vkDestroyPipelineCache(dev, g_pipelineCache, nullptr);
+  g_pipelineCache = VK_NULL_HANDLE;
+  g_pipelineCacheDevice = VK_NULL_HANDLE;
+}
+
 static PFN_vkGetInstanceProcAddr pGIPA = nullptr;
 #if !defined(NC_WINDOWS)
 // One instance for the whole process. NVIDIA's Wayland driver crashes the next surface call of any other instance in the
 // process after one is destroyed, and an embedding host draws its menu with its own instance.
 static VkInstance g_keptInstance = VK_NULL_HANDLE;
+// One device too: destroying a match's device stalled NVIDIA's Linux driver for about 11 s. Each match still frees all
+// its resources; the device itself goes with the process.
+static VkDevice g_keptDevice = VK_NULL_HANDLE;
+static VkPhysicalDevice g_keptPhysicalDevice = VK_NULL_HANDLE;
 #endif
 
 bool loadLoader() {
@@ -151,7 +224,14 @@ bool createContext(Context& c, void* nativeWindow, void* nativeInstance) {
     if (hasExtension(deviceExtensions, dext[1])) dci.enabledExtensionCount = 2;
   }
 #endif
-  NC_CK(vkCreateDevice(c.pd, &dci, nullptr, &c.dev)); vkGetDeviceQueue(c.dev, c.qfam, 0, &c.queue);
+#if !defined(NC_WINDOWS)
+  if (g_keptDevice && g_keptPhysicalDevice == c.pd) c.dev = g_keptDevice;
+#endif
+  if (!c.dev) NC_CK(vkCreateDevice(c.pd, &dci, nullptr, &c.dev));
+  vkGetDeviceQueue(c.dev, c.qfam, 0, &c.queue);
+#if !defined(NC_WINDOWS)
+  g_keptDevice = c.dev; g_keptPhysicalDevice = c.pd;
+#endif
 #if defined(NC_WINDOWS)
   if (dci.enabledExtensionCount == 2) {
     c.windowedPresentModes = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfacePresentModes2EXT>(
@@ -161,6 +241,7 @@ bool createContext(Context& c, void* nativeWindow, void* nativeInstance) {
 #endif
   VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT; pci.queueFamilyIndex = c.qfam;
   NC_CK(vkCreateCommandPool(c.dev, &pci, nullptr, &c.pool));
+  openPipelineCache(c);
   return true;
 }
 
@@ -280,12 +361,23 @@ void destroySwapchain(const Context& c, Swapchain& s) {
   if (s.depth.view) vkDestroyImageView(c.dev, s.depth.view, nullptr); if (s.depth.img) vkDestroyImage(c.dev, s.depth.img, nullptr); if (s.depth.mem) vkFreeMemory(c.dev, s.depth.mem, nullptr);
   if (s.sc) vkDestroySwapchainKHR(c.dev, s.sc, nullptr); s = Swapchain();
 }
+// Names the cleanup step that took long: logs only steps over 200 ms.
+namespace {
+struct CleanupLap {
+  std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+  void operator()(const char* step) {
+    const auto now = std::chrono::steady_clock::now(); const double ms = std::chrono::duration<double, std::milli>(now - last).count(); last = now;
+    if (ms > 200) logf("match stop: slow %s ms=%.0f", step, ms);
+  }
+};
+}
 void destroyMatchGraphics(Context& c, Swapchain& s) {
   if (c.dev) {
-    vkDeviceWaitIdle(c.dev);
-    destroyTrackedResources(c.dev);
+    CleanupLap lap;
+    vkDeviceWaitIdle(c.dev); lap("device-wait");
+    destroyTrackedResources(c.dev); lap("resources");
     s.fbs.clear(); s.views.clear(); s.done.clear(); s.depth = Image();
-    destroySwapchain(c, s);
+    destroySwapchain(c, s); lap("swapchain");
   }
   destroyContext(c);
 }
@@ -303,9 +395,18 @@ void acquireSurface(Context& c, void* nativeWindow) {
 }
 #endif
 void destroyContext(Context& c) {
-  if (c.dev) vkDeviceWaitIdle(c.dev);
+  CleanupLap lap;
+  const bool deviceUsable = c.dev && vkDeviceWaitIdle(c.dev) == VK_SUCCESS;
+  lap("context-wait");
   if (c.surf) vkDestroySurfaceKHR(c.inst, c.surf, nullptr); c.surf = VK_NULL_HANDLE;
-  if (c.dev) { destroyTrackedResources(c.dev); vkDestroyDevice(c.dev, nullptr); } c.dev = VK_NULL_HANDLE;
+  lap("surface");
+  if (c.dev) { closePipelineCache(c.dev); lap("pipeline-cache"); destroyTrackedResources(c.dev); lap("remaining-resources");
+#if !defined(NC_WINDOWS)
+    if (!deviceUsable) { vkDestroyDevice(c.dev, nullptr); g_keptDevice = VK_NULL_HANDLE; }   // a lost device is not reused
+#else
+    (void)deviceUsable; vkDestroyDevice(c.dev, nullptr);
+#endif
+    lap("device"); } c.dev = VK_NULL_HANDLE;
 #if defined(NC_WINDOWS)
   if (c.inst) vkDestroyInstance(c.inst, nullptr);
 #endif
@@ -418,7 +519,7 @@ void trackedDestroyBuffer(VkDevice d, VkBuffer h, const VkAllocationCallbacks* a
 void trackedDestroySemaphore(VkDevice d, VkSemaphore h, const VkAllocationCallbacks* a) { if (!h) return; { std::lock_guard<std::mutex> lock(trackedMutex); auto it = tracked.find(d); if (it != tracked.end()) it->second.Semaphore.erase(h); for (Tracked* set : owners) set->Semaphore.erase(h); } (vkDestroySemaphore)(d, h, a); }
 VkResult trackedAllocateMemory(VkDevice d, const VkMemoryAllocateInfo* i, const VkAllocationCallbacks* a, VkDeviceMemory* o) { VkResult r = (vkAllocateMemory)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].Memory.insert(*o); if (owner) owner->Memory.insert(*o); } return r; }
 void trackedFreeMemory(VkDevice d, VkDeviceMemory h, const VkAllocationCallbacks* a) { if (!h) return; { std::lock_guard<std::mutex> lock(trackedMutex); auto it = tracked.find(d); if (it != tracked.end()) it->second.Memory.erase(h); for (Tracked* set : owners) set->Memory.erase(h); } (vkFreeMemory)(d, h, a); }
-VkResult trackedCreateGraphicsPipelines(VkDevice d, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo* i, const VkAllocationCallbacks* a, VkPipeline* o) { for (uint32_t j = 0; j < n; ++j) o[j] = VK_NULL_HANDLE; VkResult r = (vkCreateGraphicsPipelines)(d, cache, n, i, a, o); { std::lock_guard<std::mutex> lock(trackedMutex); for (uint32_t j = 0; j < n; ++j) if (o[j]) { if (activeRouteTrace) {
+VkResult trackedCreateGraphicsPipelines(VkDevice d, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo* i, const VkAllocationCallbacks* a, VkPipeline* o) { if (!cache && d == g_pipelineCacheDevice) cache = g_pipelineCache; for (uint32_t j = 0; j < n; ++j) o[j] = VK_NULL_HANDLE; VkResult r = (vkCreateGraphicsPipelines)(d, cache, n, i, a, o); { std::lock_guard<std::mutex> lock(trackedMutex); for (uint32_t j = 0; j < n; ++j) if (o[j]) { if (activeRouteTrace) {
       const auto& p = i[j];
       const auto* blend = p.pColorBlendState;
       const auto* depth = p.pDepthStencilState;

@@ -1,6 +1,23 @@
 {
   "releases": [
     {
+      "version": "0.8.0",
+      "date": "2026-12-08",
+      "added": [
+        "Linux: Qrazy icon for the game window and taskbar.",
+        "Linux: An \"Add Qrazy to the app menu\" checkbox in the Client panel (off by default)."
+      ],
+      "changed": [
+        "Windows and Linux: Maps load faster, especially when you play them again."
+      ],
+      "fixed": [
+        "Windows and Linux: Less stutter when a ghost or another player first appears on a map.",
+        "Linux: Switching maps or quitting no longer freezes for about 11 seconds on NVIDIA graphics.",
+        "Linux: The menu after a match shows a picture of it instead of reloading the map behind, so the console stays responsive.",
+        "Linux: HUD text in matches is no longer blurry with desktop scaling."
+      ]
+    },
+    {
       "version": "0.7.11",
       "date": "2026-12-08",
       "added": [

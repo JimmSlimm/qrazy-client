@@ -217,8 +217,10 @@ bool loadImage(const FileSource& fs, const std::string& nameIn, std::vector<uint
   if (dot != std::string::npos && dot > stem.find_last_of('/') + 0) stem = stem.substr(0, dot);
   std::vector<std::string> cands = {name}; for (const char* e : {".tga", ".jpg", ".jpeg", ".png"}) cands.push_back(stem + e);
   for (auto& c : cands) {
-    std::vector<uint8_t> d; if (!fs.read(c, d) || d.empty()) continue;
+    std::vector<uint8_t> d;
+    { const AddTime timer(textureTimes.read); if (!fs.read(c, d) || d.empty()) continue; }
     const std::string ext = c.size() > 4 ? c.substr(c.find_last_of('.')) : "";
+    const AddTime timer(textureTimes.decode);
     if (ext == ".tga" ? decodeTga(d, rgba, w, h) : decodeEncodedImage(d.data(), d.size(), rgba, w, h)) return true;
   }
   return false;

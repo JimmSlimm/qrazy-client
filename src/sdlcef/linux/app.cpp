@@ -162,7 +162,7 @@ class Native final : public CefV8Handler {
     if (!frame || !frame->IsMain() || !Trusted(frame->GetURL()) || args.size() != 3 || !args[2]->IsString() || args[2]->GetStringValue().length()>1500000 ||
         !args[0]->IsString() || !args[1]->IsInt()) { exception = "Unauthorized native bridge call"; return true; }
     const auto op = args[0]->GetStringValue().ToString();
-    if (op != "model-import" && op != "capture" && op != "release" && op != "clock" && op != "quit" && op != "fullscreen-state" && op != "fullscreen-toggle" && op != "assets" && op != "status" && op != "refresh-game" && op != "retry" && op != "diagnostics" && op != "clipboard-write" && op != "config-import" && op != "config-export" && op != "update-notice" && op != "update-state" && op != "update-check" && op != "update-install" && op != "changelog" && op != "open-folder" && op != "vsync-get" && op != "vsync-set" && op != "max-fps-get" && op != "max-fps-set" && op != "steam-start" && op != "steam-cancel") {
+    if (op != "model-import" && op != "capture" && op != "release" && op != "clock" && op != "quit" && op != "fullscreen-state" && op != "fullscreen-toggle" && op != "assets" && op != "status" && op != "refresh-game" && op != "retry" && op != "diagnostics" && op != "clipboard-write" && op != "config-import" && op != "config-export" && op != "update-notice" && op != "update-state" && op != "update-check" && op != "update-install" && op != "changelog" && op != "open-folder" && op != "menu-entry-get" && op != "menu-entry-set" && op != "vsync-get" && op != "vsync-set" && op != "max-fps-get" && op != "max-fps-set" && op != "steam-start" && op != "steam-cancel") {
       exception = "Unknown native operation"; return true;
     }
     auto message = CefProcessMessage::Create("qrazy-command-v1");
@@ -739,7 +739,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     auto result = Dict(); result->SetBool("ok", true);
     auto payload=CefParseJSON(args->GetString(2),JSON_PARSER_RFC);
     auto data_payload=payload&&payload->GetType()==VTYPE_DICTIONARY?payload->GetDictionary():nullptr;
-    if(op=="assets"||op=="update-notice"||op=="update-state"||op=="update-check"||op=="update-install"||op=="changelog"||op=="open-folder") {
+    if(op=="assets"||op=="update-notice"||op=="update-state"||op=="update-check"||op=="update-install"||op=="changelog"||op=="open-folder"||op=="menu-entry-get"||op=="menu-entry-set") {
       auto request=Dict();
       if((op=="update-install"||op=="open-folder")&&!DesktopPolicy::AllowCloseAction(closing,recovering,loading,captured,PageFocused(),hidden_check)) {
         result->SetBool("ok",false);result->SetString("error","This action requires a focused menu");Reply(id,result);return true;
@@ -754,6 +754,10 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
         if(op=="update-install") {
           if(install_confirmation){result->SetBool("ok",false);result->SetString("error","Installation confirmation already open");Reply(id,result);return true;}
           install_confirmation=true;install_reply=id;return true;
+        }
+        if(op=="menu-entry-set") {
+          if(!data_payload||data_payload->GetType("enabled")!=VTYPE_BOOL)return true;
+          list->SetBool(0,data_payload->GetBool("enabled"));
         }
         request->SetList("args",list); }
       auto value=CefValue::Create();value->SetDictionary(request);
@@ -1447,6 +1451,12 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
       (!close_action.empty()&&!DesktopPolicy::ShutdownReady(requested,flushed->done)) ? 8 : 0;
     if(!close_action.empty()&&!DesktopPolicy::ShutdownReady(requested,flushed->done))
       std::fprintf(stderr,"QRAZY offline action refused: cookie flush failed or timed out; runtime unchanged\n");
+    /* Data is saved. If Chromium or the graphics driver hangs from here on, end this process instead of leaving the user waiting. */
+    std::thread([code = result == 0 && !close_action.empty() ? 42 : result] {
+      std::this_thread::sleep_for(std::chrono::seconds(2));
+      std::fprintf(stderr, "QRAZY quit forced: shutdown still running after 2 s\n");
+      _exit(code);
+    }).detach();
   }
   pacing_clock.Stop();
   const Uint64 shutdown_at = SDL_GetTicks();

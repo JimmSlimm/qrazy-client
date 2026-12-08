@@ -4,6 +4,7 @@
 #include "qrazy_core_api.h"
 #include "nc_coreload.h"
 #include "nc_hub.h"
+#include "nc_platform.h"
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -101,11 +102,12 @@ void tc_start(NativeWindow hwnd, const char* cmdline) {
     std::vector<char*> argv; for (auto& a : args) argv.push_back(&a[0]);
     try { const int rc = appRun((int)argv.size(), argv.data(), hwnd, &g_visible, &g_stop, &g_pendingFrameCap); if (rc != 0) setError("The graphics self-check failed.", "unsupported"); }
     catch (const std::exception& e) { nc::logf("native client stopped: %s", e.what()); setError(e.what()); }
+    nc::logf("match stop: run-returned at=%lld", (long long)(nc::qpcNow() * 1000 / nc::qpcFrequency()));
   });
 }
 // Once at launch: where downloaded cores are kept, and the site's manifest. The check and download run in the background; a newer core is used from the next start.
 void tc_core_prepare(const char* cacheDir, bool fetch, bool staging) {
-  { std::string log = cacheDir ? cacheDir : ""; for (auto& c : log) if (c == (char)92) c = (char)47; const size_t s = log.rfind((char)47); if (s != std::string::npos) nc::setLogFile(log.substr(0, s) + "/native.log"); }   // <profile>/native.log: what the native view does, for diagnosis
+  { std::string log = cacheDir ? cacheDir : ""; for (auto& c : log) if (c == (char)92) c = (char)47; const size_t s = log.rfind((char)47); if (s != std::string::npos) { nc::setLogFile(log.substr(0, s) + "/native.log"); nc::setPipelineCacheFile(log.substr(0, s) + "/pipeline-cache.bin"); } }   // <profile>/native.log: what the native view does, for diagnosis
   g_coreCache = cacheDir ? cacheDir : ""; for (auto& c : g_coreCache) if (c == (char)92) c = '/';
   tc_prepare_core();
   g_coreSelectionDone = true;
@@ -144,7 +146,12 @@ void tc_hud(const char* json) { appSetPageHud(json ? json : ""); }
 bool tc_take_error(char* buf, size_t n) { std::lock_guard<std::mutex> g(g_errMu); if (g_error.empty() || !buf || n == 0) return false; std::snprintf(buf, n, "%s", g_error.c_str()); g_error.clear(); return true; }
 void tc_set_frame_cap(int fps) { g_pendingFrameCap = fps; }
 void tc_set_visible(bool visible) { g_visible = visible; }
-void tc_stop() { g_stop = true; if (g_th.joinable()) g_th.join(); }
+void tc_stop() {
+  const auto ms = [] { return (long long)(nc::qpcNow() * 1000 / nc::qpcFrequency()); };
+  if (g_th.joinable()) nc::logf("match stop: requested at=%lld", ms());
+  g_stop = true;
+  if (g_th.joinable()) { g_th.join(); nc::logf("match stop: thread-ended at=%lld", ms()); }
+}
 void tc_push_state(const uint8_t*, size_t) {}
 #if !defined(NC_WINDOWS)
 // Linux host hooks: forward every SDL event (any thread) and apply the capture wish on the host's main thread each frame.

@@ -1103,6 +1103,7 @@ int Run(HINSTANCE instance,void* sandbox) {
     }
   }
   if(localhost_mode)client_title+=" [DEV localhost:5173]";
+  if(GetEnvironmentVariableW(L"QRAZY_DEV_TITLE",nullptr,0))client_title="devQrazy"; /* local test copies */
   SDL_SetWindowTitle(window,client_title.c_str());
 #if defined(QRAZY_TRUE_CLIENT)||defined(QRAZY_NATIVE_CLIENT)
   bool tc_started=false,tc_on=false,tc_applied=false;

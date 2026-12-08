@@ -241,6 +241,7 @@ static Plat platCreate(NativeWindow host, bool windowed, int w, int h) {
   return p;
 }
 static void platSize(NativeWindow win, int& w, int& h) { RECT r; GetClientRect(win, &r); w = r.right; h = r.bottom; }
+static float platDensity(NativeWindow) { return 1.f; }   // Windows takes the system DPI in Hud::init
 static void platAttachInput(const Plat& p, NativeWindow host, const std::atomic<bool>* hostVisible) {
   if (host) g_input.attachRaw((HWND)p.aux, host, [host, hostVisible] { return hostVisible->load() && GetAncestor(GetForegroundWindow(), GA_ROOT) == GetAncestor(host, GA_ROOT); });
   else g_input.attach(p.win);
@@ -285,6 +286,7 @@ static Plat platCreate(NativeWindow host, bool windowed, int w, int h) {
   g_platWin = p.win; return p;
 }
 static void platSize(NativeWindow win, int& w, int& h) { SDL_GetWindowSizeInPixels(win, &w, &h); }
+static float platDensity(NativeWindow win) { const float d = win ? SDL_GetWindowPixelDensity(win) : 0.f; return d > 0.f ? d : 1.f; }
 static void platAttachInput(const Plat& p, NativeWindow host, const std::atomic<bool>* hostVisible) {
   if (host) g_input.attachSdl(p.win, [host, hostVisible] { return hostVisible->load() && (SDL_GetWindowFlags(host) & SDL_WINDOW_INPUT_FOCUS) != 0; }, false);
   else g_input.attachSdl(p.win, [window = p.win] { return (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0; }, true);
@@ -469,7 +471,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   if (!g_assetsDir.empty()) { optFonts = g_assetsDir + "/fonts"; optHudAssets = g_assetsDir + "/hud"; }   // the client's own copies, next to the program
   markLoad("archives-mounted");
   nc::Hud hud; bool haveHud = false;
-  if (optSim && !optNoHud) { haveHud = hud.init(c, rp, optFonts, optHudAssets); if (haveHud) hud.clearAllElements(); }   // the core's element table outlives a match (one process, one core): a new match starts empty (the page's new recorder resends every live element, but never clears the stale ones, e.g. the vote line)
+  if (optSim && !optNoHud) { haveHud = hud.init(c, rp, optFonts, optHudAssets, platDensity(plat.win)); if (haveHud) hud.clearAllElements(); }   // the core's element table outlives a match (one process, one core): a new match starts empty (the page's new recorder resends every live element, but never clears the stale ones, e.g. the vote line)
   if (haveHud) g_hudPtr = &hud;
   struct HudPtrReset { ~HudPtrReset() { g_hudPtr = nullptr; } } hudPtrReset;   // declared after hud: gone before it
   if (haveHud) { nc::tf::reset(); hud.tabClear(); } g_input.textState = 0;
@@ -669,6 +671,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     }
     cur = sim.player(); g_input.yaw = optHasYaw ? optYaw * M_PI / 180.0 : sim.spawnYaw(); g_input.pitch = sim.spawnPitch(); if (optLookPitch > -999) g_input.pitch = optLookPitch * M_PI / 180.0;   // the map start looks where the map says (--yaw DEG overrides)
     nc::logf("sim ready: %d movers, start (%.1f %.1f %.1f)", sim.moverCount(), cur.pos[0], cur.pos[1], cur.pos[2]);
+    markLoad("sim-ready");
     if (haveWorld) {
       const char* manifestPath = "assets/models/manifest.json";
       std::vector<uint8_t> bytes;
@@ -677,12 +680,14 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       else if (!g_assetsDir.empty()) manifestText = readText(g_assetsDir + "/" + manifestPath);
       if (!nc::parseJson(manifestText, modelManifest)) modelManifest = {};
       buildViewWeapons();
+      markLoad("view-weapons-ready");
       for (int i = 0; ; ++i) {
         RcPickupVisual row{};
         if (!rc_pickup_visual(i, &row)) break;
         pickupVisuals.emplace(row.classname, row);
       }
       syncPickups();
+      markLoad("pickups-ready");
     }
     syncCapture();
     if (optFacePickup && !pickups.empty()) {   // --facepickup: turn toward the nearest pickup (for captures)
@@ -706,7 +711,10 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   // the !showtriggers overlay for the held map and physics: built hidden at every load and again after a mode op (the physics decides which entities exist); its label images are uploaded here
   bool renderVql = !optPql;   // the physics version the render world shows: ours, or the first-person followed player's
   const auto buildTriggers = [&] { if (!haveWorld) return; world.buildTriggerOverlay(optSim ? simFixes : readText(optFixes), loadName, renderVql, optRunway); world.showTriggerOverlay(optShowTriggers || g_showTriggers); };
+  markLoad("trigger-overlay-start");
   buildTriggers();
+  markLoad("avatars-start");
+  if (haveWorld) avatars.prepare(world);
   markLoad("pipeline-warm-start");
   if (haveWorld) world.warmPipelines();
   if (haveWorld && g_set->antialias != 0) world.setSceneSamples(aaScenePass, aaSamples);   // during the load, not in the first frame
@@ -751,6 +759,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       ownGun[weapon] = gunHandle.count(weapon) ? gunHandle[weapon] : -1; gunHandle[weapon] = h;
     }
     for (size_t i = 0; i < customItems.size() && i < customGlbs.size(); ++i) customItems[i].handle = world.addObjectGlb(customGlbs[i].glb, customGlbs[i].size, customGlbs[i].glow);
+    avatars.prepare(world);
     world.warmPipelines();
     if (g_set->antialias != 0) world.setSceneSamples(aaScenePass, aaSamples);
     nc::logf("render world rebuilt for %s in %.1f ms", renderVql ? "VQL" : "PQL", double(nc::qpcNow() - started) * 1000.0 / (double)nc::qpcFrequency());
@@ -1995,6 +2004,9 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     }
   }
   g_input.recordMotion = false;
+  // When a match is slow to stop, these lines show which step took the time (at= is a steady millisecond clock).
+  const auto stopStep = [](const char* step) { nc::logf("match stop: %s at=%lld", step, (long long)(nc::qpcNow() * 1000 / nc::qpcFrequency())); };
+  stopStep("loop-left");
   latency.finish();
   if (stopMatch.managed) {
     nc::matchOp(QC_MATCH_STOP);
@@ -2002,6 +2014,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   }
   if (haveHud) hud.tabClear();
   audio.shutdown(); g_input.setCapture(false);
+  stopStep("audio-closed");
   if (optBench) {
     auto pct = [](std::vector<double> v, double p) { if (v.empty()) return 0.0; std::sort(v.begin(), v.end()); return v[std::min(v.size() - 1, (size_t)(p * (double)v.size()))]; };
     auto mean = [](const std::vector<double>& v) { double s = 0; for (double x : v) s += x; return v.empty() ? 0.0 : s / (double)v.size(); };
@@ -2012,9 +2025,11 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
                mean(benchMinimapCpu), pct(benchMinimapCpu, .99), mean(benchMinimapGpu),
                pct(benchMinimapGpu, .99), benchMinimapGpu.size(), (unsigned long long)benchMinimapAllocs);
   }
-  vkDeviceWaitIdle(c.dev); if (shotPending) writePngBgra(optShot, shotBuf.ptr, shotW, shotH);
+  vkDeviceWaitIdle(c.dev); stopStep("gpu-idle"); if (shotPending) writePngBgra(optShot, shotBuf.ptr, shotW, shotH);
   nc::destroyMatchGraphics(c, sc); gpuGuard.done = true;   // release all match resources before the next match
+  stopStep("graphics-freed");
   platShutdown(plat);
+  stopStep("window-released");
   nc::activeRouteTrace = nullptr;
   if (!routeIntervals.empty()) {
     auto sorted = routeIntervals;

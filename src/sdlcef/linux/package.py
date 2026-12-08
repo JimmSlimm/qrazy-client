@@ -43,6 +43,7 @@ if native:
 shutil.copyfile(source/'update-notice.cjs',runtime/'update-notice.cjs')
 shutil.copyfile(source/'update-download.cjs',runtime/'update-download.cjs')
 for name in ('bridge.js','desktop_backend.py','SYSTEM-REQUIREMENTS.txt','CHANGES.txt'):shutil.copyfile(linux/name,runtime/name)
+shutil.copyfile(source.parent/'assets/qrazy.png',runtime/'qrazy.png')
 notes=pathlib.Path(args.notes_file).read_text() if args.notes_file else (linux/'CHANGES.txt').read_text()
 (runtime/'CHANGES.txt').write_text(notes)
 shutil.copyfile(root/'build/qrazy-sdl-cef',runtime/'qrazy-sdl-cef')

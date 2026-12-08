@@ -3,6 +3,8 @@
 #include "../native_hub.h"
 #include "nc_app.h"
 #include "nc_sha256.h"
+#include "include/cef_image.h"
+#include "include/cef_parser.h"
 
 // nc_embed owns the render thread. The host owns the one Wayland window and SDL events; the window's Vulkan
 // surface belongs to the match while it is shown and to the menu presenter otherwise.
@@ -14,6 +16,7 @@ void tc_stop();
 void tc_set_visible(bool visible);
 void tc_set_frame_cap(int fps);
 void tc_set_menu_request(void (*callback)());
+void tc_set_menu_frame(void (*callback)(const uint8_t*, int, int));
 void tc_set_tab(void (*callback)(bool));
 void tc_set_sim_out(void (*callback)(const char*));
 void tc_set_js_out(void (*callback)(const char*));
@@ -42,6 +45,8 @@ class View {
   std::atomic<bool> menu_{false};
   std::mutex messages_lock_;
   std::vector<std::string> messages_;
+  std::mutex menu_frame_lock_;
+  std::string menu_frame_url_;   // the match picture shown behind the menu
   inline static View* instance_ = nullptr;
 
   void Queue(std::string message) {
@@ -59,6 +64,24 @@ class View {
     const auto bytes = QrazyNativeMatch::NativePayloadSize(file);
     if (!bytes || std::filesystem::file_size(file, error) != QrazyNativeMatch::AssetHeader + bytes || error) return {};
     return file;
+  }
+
+  // Render thread. Without a picture the page draws the map behind the menu itself, which stalls it.
+  void KeepMenuFrame(const uint8_t* pixels, int width, int height) {
+    auto image = CefImage::CreateImage();
+    std::string url;
+    if (image && image->AddBitmap(1, width, height, CEF_COLOR_TYPE_BGRA_8888, CEF_ALPHA_TYPE_OPAQUE,
+                                  pixels, size_t(width) * height * 4)) {
+      int w = 0, h = 0;
+      auto jpeg = image->GetAsJPEG(1, 80, w, h);
+      if (jpeg) {
+        std::vector<uint8_t> bytes(jpeg->GetSize());
+        if (!bytes.empty() && jpeg->GetData(bytes.data(), bytes.size(), 0) == bytes.size())
+          url = "data:image/jpeg;base64," + CefBase64Encode(bytes.data(), bytes.size()).ToString();
+      }
+    }
+    std::lock_guard<std::mutex> lock(menu_frame_lock_);
+    menu_frame_url_ = std::move(url);
   }
 
   static void Script(CefRefPtr<CefFrame> frame, const std::string& js) {
@@ -131,6 +154,7 @@ class View {
     command_.clear();
     held_.clear();
     menu_ = false;
+    menu_frame_url_.clear();
     instance_ = nullptr;
   }
 
@@ -170,6 +194,7 @@ class View {
       return;
     }
     instance_ = this;
+    tc_set_menu_frame([](const uint8_t* pixels, int width, int height) { instance_->KeepMenuFrame(pixels, width, height); });
     tc_set_menu_request([] { instance_->menu_ = true; });
     tc_set_tab([](bool down) {
       // The game's Tab handlers listen on document.
@@ -236,12 +261,21 @@ class View {
     }
     if (menu_.exchange(false) && shown_) {
       Show(window, frame, false);
+      std::string detail, backdrop;
+      {
+        std::lock_guard<std::mutex> lock(menu_frame_lock_);
+        backdrop.swap(menu_frame_url_);
+      }
       double p[14];
-      char js[256];
       if (appGetPose(p)) {
-        std::snprintf(js, sizeof(js), "window.dispatchEvent(new CustomEvent('qrazy-native-menu',{detail:{x:%.3f,y:%.3f,z:%.3f,yaw:%.6f,pitch:%.6f}}))", p[0], p[1], p[2], p[3], p[4]);
-        Script(frame, js);
-      } else Script(frame, "window.dispatchEvent(new Event('qrazy-native-menu'))");
+        char pose[256];
+        std::snprintf(pose, sizeof(pose), "x:%.3f,y:%.3f,z:%.3f,yaw:%.6f,pitch:%.6f", p[0], p[1], p[2], p[3], p[4]);
+        detail = pose;
+      }
+      if (!backdrop.empty()) detail += std::string(detail.empty() ? "" : ",") + "backdropUrl:'" + backdrop + "'";
+      nc::logf("menu backdrop: %zu characters", backdrop.size());
+      Script(frame, detail.empty() ? std::string("window.dispatchEvent(new Event('qrazy-native-menu'))")
+                                   : "window.dispatchEvent(new CustomEvent('qrazy-native-menu',{detail:{" + detail + "}}))");
     }
     if (shown_) {
       const bool capture = appCaptureWanted() && SDL_GetKeyboardFocus() == window;

@@ -338,7 +338,7 @@ void Hud::Impl::registerTexture(uint32_t id, const Image& im, bool nearest) {
   w.dstSet = set; w.descriptorCount = 1; w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w.pImageInfo = &ii; vkUpdateDescriptorSets(c.dev, 1, &w, 0, nullptr); texSets[id] = set;
 }
 
-bool Hud::init(const Context& ctx, VkRenderPass renderPass, const std::string& fontDir, const std::string& assetsDir) {
+bool Hud::init(const Context& ctx, VkRenderPass renderPass, const std::string& fontDir, const std::string& assetsDir, float pixelDensity) {
   Impl& h = *m; h.c = ctx; h.rp = renderPass;
   VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO}; li.bindingCount = 1; li.pBindings = &b;
   NC_CK(vkCreateDescriptorSetLayout(ctx.dev, &li, nullptr, &h.setLayout));
@@ -383,7 +383,7 @@ bool Hud::init(const Context& ctx, VkRenderPass renderPass, const std::string& f
 #if defined(NC_WINDOWS)
   const float uiDpi = std::min(4.f, std::max(1.f, floorf((float)GetDpiForSystem() / 96.f * 4.f + .5f) / 4.f));
 #else
-  const float uiDpi = 1.f;   // Linux: the compositor scales the surface; the HUD lays out in the swapchain's pixels (fractional scale is not read yet)
+  const float uiDpi = std::min(4.f, std::max(1.f, floorf(pixelDensity * 100.f + .5f) / 100.f));   // Linux: the swapchain is in real pixels, so glyphs are rasterised at the desktop scale (else stretched and blurry)
 #endif
   h.uiScale = h.rasterScale = uiDpi; if (uiDpi != 1.f) text_set_ui_scale(uiDpi);
   s_fonts.reserve(8); FileSource fonts; fonts.root = fontDir;

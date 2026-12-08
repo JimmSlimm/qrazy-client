@@ -1,5 +1,6 @@
 // Files and images. A FileSource answers "give me this game file" (an extracted directory now; pk3 archives are a later FileSource). Decoding: TGA by hand, PNG/JPEG through WIC.
 #pragma once
+#include <chrono>
 #include "nc_vk.h"
 #include <string>
 #include <vector>
@@ -35,6 +36,17 @@ struct FileSource {
 
 std::string lowerStr(std::string s);
 // name = a game path with or without extension; tries as given, then .tga .jpg .jpeg .png. false = not found or undecodable. Rows are top-down.
+// Running totals of this thread's texture work, for QRAZY_TRACE_MAP_LOAD.
+struct TextureTimes { double read = 0, decode = 0, picmip = 0, upload = 0; int images = 0; };
+inline thread_local TextureTimes textureTimes;
+// Adds its scope's duration to one total.
+struct AddTime {
+  double& total;
+  const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+  explicit AddTime(double& t) : total(t) {}
+  ~AddTime() { total += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(); }
+};
+
 bool loadImage(const FileSource& fs, const std::string& name, std::vector<uint8_t>& rgba, int& w, int& h);
 bool decodeEncodedImage(const uint8_t* data, size_t len, std::vector<uint8_t>& rgba, int& w, int& h);   // PNG / JPEG in memory
 

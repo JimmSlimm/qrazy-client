@@ -46,7 +46,7 @@ class Hud {
   Hud();
   ~Hud();
   // fontDir: Arimo.ttf, NotoSansArabic.ttf, NotoSansSymbols.ttf, JetBrainsMono.ttf, ArchivoBlack.ttf. assetsDir: hud-quads.table.bin and the PNG sheets it names (crosshairs, icons).
-  bool init(const Context& c, VkRenderPass renderPass, const std::string& fontDir, const std::string& assetsDir);
+  bool init(const Context& c, VkRenderPass renderPass, const std::string& fontDir, const std::string& assetsDir, float pixelDensity = 1.f);   // pixelDensity: framebuffer pixels per window unit (Linux; Windows asks the system DPI)
   // Once per frame OUTSIDE the render pass: builds the list for this framebuffer size and applies its atlas data (page copies are transfer commands).
   void prepare(VkCommandBuffer cb, int fbW, int fbH, const HudNumbers& n);
   // A loading frame (no match yet): only the loading screen element 21, text + bar (fraction 0..1, < 0 no bar). Same call order as prepare / record; endLoading clears the element.

@@ -514,6 +514,10 @@
       action('Changelog',async()=>{report.textContent=(await rpc('changelog')).data;});
       action('Open install folder',async()=>{const reply=await rpc('open-folder');if(reply.ok===false)throw Error(reply.error);report.textContent='Opened the install folder. To uninstall, close Qrazy and delete that folder; your settings are inside it.';});
       action('Close panel',async()=>panel.remove());
+      const menuLabel=document.createElement('label'),menuBox=document.createElement('input');menuLabel.hidden=true;menuLabel.style.cssText='display:block;margin-top:16px';
+      menuBox.type='checkbox';menuBox.style.cssText='width:auto;margin:0 8px 0 0';menuLabel.append(menuBox,'Add Qrazy to the app menu');panel.append(menuLabel);
+      rpc('menu-entry-get').then(reply=>{if(reply.ok!==false&&reply.data){menuBox.checked=reply.data.shown;menuLabel.hidden=false;}}).catch(()=>{});
+      menuBox.onchange=async event=>{if(!event.isTrusted)return;const wanted=menuBox.checked;menuBox.disabled=true;try{const reply=await rpc('menu-entry-set',{enabled:wanted});if(reply.ok===false)throw Error(reply.error);}catch(e){menuBox.checked=!wanted;report.textContent=e.message;}finally{menuBox.disabled=false;}};
       const onEscape=event=>{if(!panel.isConnected)return removeEventListener('keydown',onEscape,true);if(event.key!=='Escape')return;event.preventDefault();event.stopPropagation();panel.remove();removeEventListener('keydown',onEscape,true);};
       addEventListener('keydown',onEscape,true);
       const diagnostics=document.createElement('details');diagnostics.style.cssText='margin-top:20px';

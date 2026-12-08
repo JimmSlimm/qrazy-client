@@ -151,6 +151,39 @@ class Assets:
             raise
     def abortWrite(self,token): self.transfer(token,'write'); self.dispose(token)
 
+def menu_entry(profile, show=None):
+    """The .desktop file matching the window's app ID, which gives the window its icon.
+
+    Hidden from the app menu until the player asks for it; the file itself holds that choice.
+    Returns None where it does not apply: dev runs, or a file the player made themselves.
+    """
+    profile = pathlib.Path(profile).absolute()
+    root = profile.parent
+    icon = pathlib.Path(__file__).absolute().parent/'qrazy.png'
+    data = pathlib.Path(os.environ.get('XDG_DATA_HOME') or pathlib.Path.home()/'.local/share')
+    if profile.name != 'profile-sdlcef-linux' or not data.is_absolute(): return None
+    if not (root/'launch.py').is_file() or not icon.is_file() or not str(root).isprintable(): return None
+    target = data/'applications/qrazy-sdl-cef.desktop'
+    try: old = None if target.is_symlink() else target.read_text()
+    except FileNotFoundError: old = None
+    if target.is_symlink() or old is not None and 'X-Qrazy-Managed=true' not in old.splitlines(): return None
+    if show is None: show = old is not None and 'NoDisplay=true' not in old.splitlines()
+    def value(path): return str(path).replace('\\', '\\\\')
+    quoted = str(root/'launch.py').replace('%', '%%')
+    for character in ('\\', '"', '`', '$'): quoted = quoted.replace(character, '\\' + character)
+    text = '\n'.join(['[Desktop Entry]', 'Type=Application', 'Name=Qrazy',
+        'Exec=/usr/bin/python3 "' + value(quoted) + '"',
+        'TryExec=' + value(root/'launch.sh'), 'Icon=' + value(icon),
+        'StartupWMClass=qrazy-sdl-cef', 'Categories=Game;', 'Terminal=false',
+        'NoDisplay=' + ('false' if show else 'true'), 'X-Qrazy-Managed=true', ''])
+    if text != old:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name('.' + str(uuid.uuid4()) + '.partial')
+        try:
+            temporary.write_text(text); temporary.chmod(0o644); os.replace(temporary, target)
+        finally: temporary.unlink(missing_ok=True)
+    return dict(shown=show)
+
 def serve(profile):
     assets=Assets(profile)
     # Exclude a second worker, without touching or deleting any stored data.
@@ -158,6 +191,8 @@ def serve(profile):
     lock=open_file(safe_directory(profile)/'desktop-worker.lock',os.O_RDWR|os.O_CREAT)
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     operations={'has':2,'openRead':2,'readChunk':1,'closeRead':1,'beginWrite':1,'writeChunk':2,'finishWrite':1,'abortWrite':1}
+    try: menu_entry(profile)
+    except (OSError, ValueError): pass  # The icon is optional; storage must still work.
     try:
         for line in sys.stdin.buffer:
             try:
@@ -166,6 +201,11 @@ def serve(profile):
                 if op=='reset': assets.reset(); value=None
                 elif op=='changelog':
                     with open_file(pathlib.Path(__file__).resolve().parent/'CHANGES.txt',os.O_RDONLY) as f: value=f.read(16000).decode()
+                elif op=='menu-entry-get': value=menu_entry(profile)
+                elif op=='menu-entry-set':
+                    if len(args)!=1 or not isinstance(args[0],bool): raise ValueError('Invalid app menu setting')
+                    value=menu_entry(profile,args[0])
+                    if value is None: raise ValueError('The app menu entry cannot be changed here')
                 elif op=='open-folder':
                     if args: raise ValueError('Invalid folder action')
                     import subprocess

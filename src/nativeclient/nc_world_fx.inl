@@ -317,9 +317,26 @@ static void fxHookEndImpl(World::Impl& w, int slot) {
 }
 
 // Allocate effect pools on the gameplay device. Slots retain separate writable geometry and opacity.
+// QRAZY_TRACE_MAP_LOAD: time and new pipelines since the previous warm-up lap.
+struct WarmLap {
+  const World::Impl& w;
+  const bool on = getenv("QRAZY_TRACE_MAP_LOAD") != nullptr;
+  std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+  int pipelines = (int)w.st.pipelines;
+  void operator()(const char* part) {
+    if (!on) return;
+    const auto now = std::chrono::steady_clock::now();
+    logf("map-load warm=%s ms=%.1f pipelines=%d", part,
+         std::chrono::duration<double, std::milli>(now - start).count(), (int)w.st.pipelines - pipelines);
+    start = now;
+    pipelines = (int)w.st.pipelines;
+  }
+};
+
 static void prepareWeaponEffects(World::Impl& w) {
   FxState& fx = fxOf(w);
   if (fx.sparkModel >= 0) return;
+  WarmLap lap{w};
   const double white[3] = {1, 1, 1};
   const std::vector<float> positions(QC_MARK_CLIP_VERTICES * 3);
   const std::vector<uint32_t> indices(QC_MARK_CLIP_DOUBLES - 1 - QC_MARK_CLIP_VERTICES * 5);
@@ -333,12 +350,14 @@ static void prepareWeaponEffects(World::Impl& w) {
       fxNodeHide(w, slot.node);
     }
   }
+  lap("marks");
   {
     const std::vector<uint8_t> tex = radialTexture({{0, {255, 255, 220, 1}}, {.3f, {255, 200, 80, .9f}}, {.7f, {255, 110, 20, .3f}}, {1, {0, 0, 0, 0}}});
     const std::vector<float> pos4 = {-1, 1, 0, 1, 1, 0, -1, -1, 0, 1, -1, 0}, uv4 = {0, 0, 1, 0, 0, 1, 1, 1}; const std::vector<uint32_t> idx = {0, 1, 2, 2, 1, 3};
     fx.sparkModel = objBasicModel(w, pos4, uv4, idx, tex.data(), 128, 128, white, 1.0, true);
     for (auto& sp : fx.sparks) { sp.node = objAddNode(w, fx.sparkModel, 2.0, 5); fxNodeHide(w, sp.node); }   // one shared model and material: sparks do not fade by opacity, they shrink
   }
+  lap("sparks");
   for (size_t i = 0; i < fx.blasts.size(); ++i) {
     auto& blast = fx.blasts[i];
     blast.model = objAddCoreModel(w, 12, false, 0, nullptr, nullptr, "blast", nullptr, (int)i + 1);
@@ -348,6 +367,7 @@ static void prepareWeaponEffects(World::Impl& w) {
     fxNodeHide(w, blast.node);
     fxNodeHide(w, blast.snode);
   }
+  lap("blasts");
   const double origin[3] = {}, end[3] = {8192, 0, 0};
   for (int weapon : {4, 5, 8, 9}) {
     fxProjectileImpl(w, 0, weapon, origin, end, true);
@@ -359,6 +379,7 @@ static void prepareWeaponEffects(World::Impl& w) {
     fxBeamImpl(w, origin, end);
     fxBeamEnd(w, beam);
   }
+  lap("projectiles-hook-beams");
 }
 
 static void fxUpdateImpl(World::Impl& w, double dt, const CameraIn& cam) {

@@ -4,6 +4,10 @@
 #include "nc_shader.h"
 #include "nc_json.h"
 #include "nc_coreload.h"
+#include <thread>
+#include <set>
+#include <deque>
+#include <future>
 #include <string_view>
 #include "render_core.h"
 #include "qrazy_core_api.h"
@@ -99,23 +103,67 @@ struct Grabbed { std::vector<FrameEntry> ent; std::vector<uint8_t> blocks; std::
 static const int MAX_PASS_SLOTS = 9, MINIMAP_SLOT = MAX_PASS_SLOTS - 1, GUN_SLOT = MINIMAP_SLOT - 1, PASS_SLOT = 16384, LIGHT_SLOT = 512, DRAW_STRIDE = 256, DRAW_CAP = 16384;
 
 struct GunPass { Grabbed list; uint32_t drawBase = 0; bool on = false; };
+// The map load's textures, read and decoded on other cores ahead of the thread that uploads them. Only as many
+// images as there are workers are held at once. A name it does not have is simply loaded where it is asked for.
+class TexturePrefetch {
+ public:
+  struct Decoded { std::vector<uint8_t> rgba; int w = 0, h = 0; bool ok = false; };
+  TexturePrefetch(const FileSource& fs, std::vector<std::string> names) : fs_(fs), waiting_(names.begin(), names.end()) { fill(); }
+  bool take(const std::string& name, Decoded& out) {
+    const auto found = running_.find(name);
+    if (found == running_.end()) {
+      const auto queued = std::find(waiting_.begin(), waiting_.end(), name);
+      if (queued != waiting_.end()) waiting_.erase(queued);
+      return false;
+    }
+    out = found->second.get();
+    running_.erase(found);
+    fill();
+    return true;
+  }
+
+ private:
+  void fill() {
+    const size_t limit = std::max(2u, std::min(8u, std::thread::hardware_concurrency()));
+    while (running_.size() < limit && !waiting_.empty()) {
+      std::string name = std::move(waiting_.front());
+      waiting_.pop_front();
+      running_.emplace(name, std::async(std::launch::async, [this, name] {
+        Decoded d; d.ok = loadImage(fs_, name, d.rgba, d.w, d.h); return d;
+      }));
+    }
+  }
+  const FileSource& fs_;
+  std::deque<std::string> waiting_;
+  std::map<std::string, std::future<Decoded>> running_;   // last member: joined before the others go
+};
+
 struct TexturePixels {
   std::string name;
   std::vector<uint8_t> rgba;
   int32_t size[2] = {};
   Image replacement;
 
-  bool load(const FileSource& fs, bool mip, int level) {
+  bool load(const FileSource& fs, bool mip, int level, TexturePrefetch* prefetch = nullptr) {
     int w = 0, h = 0;
-    if (!loadImage(fs, name, rgba, w, h)) return false;
+    TexturePrefetch::Decoded ready;
+    bool taken = false;
+    if (prefetch) { const AddTime timer(textureTimes.decode); taken = prefetch->take(name, ready); }   // the wait only
+    if (taken) {
+      if (!ready.ok) return false;
+      rgba = std::move(ready.rgba); w = ready.w; h = ready.h;
+    } else if (!loadImage(fs, name, rgba, w, h)) return false;
     size[0] = w;
     size[1] = h;
+    ++textureTimes.images;
+    const AddTime timer(textureTimes.picmip);
     if (mip && (rgba.size() > INT_MAX || rc_picmip_rgba(rgba.data(), static_cast<int>(rgba.size()), size, level) != 0))
       throw std::runtime_error("core picmip failed for " + name);
     return true;
   }
 
   Image upload(const Context& c, bool lightmap = false, TextureUploadBatch* batch = nullptr) const {   // lightmap: external lm_NNNN images are linear light and top-down rows (the lightmap uv is not v-flipped), like the BSP pages
+    const AddTime timer(textureTimes.upload);
     return makeTexture(c, rgba.data(), size[0], size[1], !lightmap, !lightmap && !getenv("QRAZY_NC_LINEARTEX"), __func__, batch);
   }
 };
@@ -151,12 +199,38 @@ struct World::Impl {
   std::future<std::vector<TexturePixels>> picmipJob;
   std::vector<TexturePixels> picmipUploads;
   size_t uploadedPicmip = 0;
+  TexturePrefetch* prefetch = nullptr;   // set only while the map loads
+
+  // The names writeMaterialDescriptors will ask for, in its order. One missed here only loads without the head start.
+  std::vector<std::string> textureNames() const {
+    std::vector<std::string> names;
+    std::set<std::string> seen;
+    const auto add = [&](const std::string& name) { std::string key = lower(name); if (!key.empty() && seen.insert(key).second) names.push_back(std::move(key)); };
+    for (const Material& m : mats) {
+      if (m.programId == NO_PROGRAM || m.programId >= progs.size() || (m.flags & MF_HIDDEN) || !progs[m.programId].ok) continue;
+      for (const auto& u : progs[m.programId].slots) {
+        if (u.block != BLK_SAMPLER) continue;
+        if (u.source == US_DIFFUSE) add(diffuseNameOf(m));
+        else if (u.source == US_LIGHTMAP && m.lightmapMode == LM_BAKED && m.bakedLightmapLen) add(blobStr(m.bakedLightmapOffset, m.bakedLightmapLen));
+        else if (u.source == US_ENV_IMAGE && m.envLen) add(blobStr(m.envOffset, m.envLen));
+        else if (u.source == US_SKY_FACE && m.diffuseLen) { static const char* faces[6] = {"_rt", "_bk", "_lf", "_ft", "_up", "_dn"}; add(blobStr(m.diffuseOffset, m.diffuseLen) + faces[u.arg % 6]); }
+        else if (u.source == US_STAGE_FRAMES && u.arg < m.stageCount && m.firstStage + u.arg < stages.size()) {
+          const Stage& s = stages[m.firstStage + u.arg];
+          if (s.frameCount > 1) {
+            size_t at = s.frameOffset;
+            for (uint32_t f = 0; f < s.frameCount && at + 4 <= blob.size(); ++f) { uint32_t len; memcpy(&len, blob.data() + at, 4); at += 4; if (at + len > blob.size()) break; add(blobStr((uint32_t)at, len)); at += len; }
+          } else if (s.imageLen) add(blobStr(s.imageOffset, s.imageLen));
+        }
+      }
+    }
+    return names;
+  }
 
   const Image& texByName(const std::string& nameIn, bool mip = true, TextureUploadBatch* batch = nullptr) {   // mip: r_picmip applies (not to baked lightmaps)
     const auto key = std::make_pair(lower(nameIn), mip);
     auto it = texCache.find(key); if (it != texCache.end()) return it->second;
     TexturePixels pixels{key.first};
-    if (pixels.load(*fs, mip, picmip)) {
+    if (pixels.load(*fs, mip, picmip, prefetch)) {
       if (activeRouteTrace) activeRouteTrace->add("map-texture", 1, "%s", key.first.c_str());
       ++st.texturesLoaded;
       return texCache[key] = pixels.upload(c, !mip || key.first.find("/lm_") != std::string::npos, batch);   // external lightmaps (maps/<map>/lm_NNNN) are linear light, also when a shader names them as a plain stage image
@@ -359,6 +433,19 @@ static void passSwitches(const World::Impl& w, uint8_t* slot) {   // the PassBlo
   *(float*)(slot + 192) = w.fastSky ? 1.f : 0.f; if (!w.volumeFog) *(float*)(slot + 224) = 0.f;
 }
 
+// QRAZY_TRACE_MAP_LOAD: logs how long its scope took.
+namespace {
+struct LoadTimer {
+  const char* part;
+  const std::string& name;
+  const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+  LoadTimer(const char* p, const std::string& n) : part(p), name(n) {}
+  ~LoadTimer() {
+    static const bool on = getenv("QRAZY_TRACE_MAP_LOAD") != nullptr;
+    if (on) logf("map-load model=%s ms=%.1f name=%s", part, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), name.c_str());
+  }
+};
+}
 #include "nc_world_objects.inl"
 #include "nc_world_fx.inl"
 #include "nc_post.inl"
@@ -395,6 +482,9 @@ void World::warmPipelines() { ResourceScope own(&m->owned);
   Impl& w = *m; w.passSamples = VK_SAMPLE_COUNT_1_BIT;   // the minimap's
   if (w.obj) {
     prepareWeaponEffects(w);
+  }
+  WarmLap lap{w};
+  if (w.obj) {
     const int32_t* materials = (const int32_t*)rc_scene_array(A_MATERIAL);
     for (const auto& inst : w.obj->insts) {
       if (inst.model < 0 || inst.node < 0) continue;
@@ -407,6 +497,7 @@ void World::warmPipelines() { ResourceScope own(&m->owned);
         w.pipelineFor((uint32_t)(part.prog < 0 ? model.prog : part.prog), state);
     }
   }
+  lap("object-pipelines");
   Camera cam{};
   cam.view[0] = cam.view[5] = cam.view[10] = cam.view[15] = 1;
   cam.proj[0] = cam.proj[5] = cam.proj[10] = 1e-9;
@@ -438,6 +529,7 @@ void World::warmPipelines() { ResourceScope own(&m->owned);
         for (const GeoPart& part : om.parts) if (part.prog >= 0) w.pipelineFor((uint32_t)part.prog, states[i]); }
     }
   }
+  lap("frame-pipelines");
 }
 
 std::string World::entityClass(int index) const {   // the classname of the BSP entity with this index (the order of the entity lump); empty when there is none
@@ -502,6 +594,15 @@ bool World::load(const Context& ctx, const FileSource& fsrc, const std::string& 
   Impl& w = *m; const auto t0 = std::chrono::steady_clock::now(); w.c = ctx; w.fs = &fsrc; w.rpScreen = screenPass;
   const auto prog = [&](const char* stage, double f) { if (onProgress) { ResourceScope hosts(nullptr); onProgress(stage, f); } };
   prog("geometry", 0.02);
+  // QRAZY_TRACE_MAP_LOAD: split the geometry stage; each line is the time since the previous one.
+  const bool trace = getenv("QRAZY_TRACE_MAP_LOAD") != nullptr;
+  auto lapStart = t0;
+  const auto lap = [&](const char* part) {
+    if (!trace) return;
+    const auto now = std::chrono::steady_clock::now();
+    logf("map-load part=%s ms=%.1f", part, std::chrono::duration<double, std::milli>(now - lapStart).count());
+    lapStart = now;
+  };
   std::vector<uint8_t> bsp, scripts, files;
   int selectedArchive = -1;
   std::string actualBsp;
@@ -531,6 +632,7 @@ bool World::load(const Context& ctx, const FileSource& fsrc, const std::string& 
     { FILE* f = fopen(scriptsFile.c_str(), "rb"); if (!f) { logf("cannot read %s", scriptsFile.c_str()); return false; } fseek(f, 0, SEEK_END); scripts.resize((size_t)ftell(f)); fseek(f, 0, SEEK_SET); if (fread(scripts.data(), 1, scripts.size(), f) != scripts.size()) {} fclose(f); }
     { FILE* f = fopen(filesList.c_str(), "rb"); if (!f) { logf("cannot read %s", filesList.c_str()); return false; } fseek(f, 0, SEEK_END); files.resize((size_t)ftell(f)); fseek(f, 0, SEEK_SET); if (fread(files.data(), 1, files.size(), f) != files.size()) {} fclose(f); }
   }
+  lap("read");
   if (rc_version() != 4) { logf("render core version %d, this client needs 4", rc_version()); return false; }
   { const struct { int what; size_t size; const char* name; } chk[] = {{0, 160, "SurfaceIn"},{1, sizeof(PlanPass), "Pass"}, {2, sizeof(PlanIn), "PlanIn"}};
     for (auto& k : chk) if (rc_plan_sizeof(k.what) != (int)k.size) { logf("core and client disagree on the size of %s (%d vs %zu)", k.name, rc_plan_sizeof(k.what), k.size); return false; } }
@@ -570,8 +672,10 @@ bool World::load(const Context& ctx, const FileSource& fsrc, const std::string& 
   w.st.batches = nb; w.st.vertices = nv; w.st.indices = ni; w.st.surfaces = w.nSurfaces;
   logf("map: %d batches, %d vertices, %d indices, %d lightmap pages, %d mirror/portal surfaces", nb, nv, ni, rc_page_count(), w.nSurfaces);
 
+  lap("core");
   prog("geometry", 0.1);
   gpuBase(w, ctx);
+  lap("gpu-base");
   // ---- geometry: the core's 14 doubles per vertex narrowed to floats (pos3 uv2 lm2 normal3 rgba4), indices as uint32
   w.vbuf = makeBuf(ctx, (size_t)nv * 56, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT); w.ibuf = makeBuf(ctx, (size_t)ni * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
   { const double* v = rc_batch_vertices(); float* o = (float*)w.vbuf.ptr; for (size_t i = 0; i < (size_t)nv * 14; ++i) o[i] = (float)v[i];
@@ -595,6 +699,7 @@ bool World::load(const Context& ctx, const FileSource& fsrc, const std::string& 
     VkRenderPassCreateInfo rpi = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO}; rpi.attachmentCount = 2; rpi.pAttachments = at; rpi.subpassCount = 1; rpi.pSubpasses = &sp; rpi.dependencyCount = 2; rpi.pDependencies = dep;
     NC_CK(vkCreateRenderPass(ctx.dev, &rpi, nullptr, &w.rpTarget));
   }
+  lap("buffers");
   w.targets.resize((size_t)w.nSurfaces);
   for (int s = 0; s < w.nSurfaces; ++s) {
     const double ts = *(const double*)(rc_plan_surface_in(s) + 136); const int size = std::max(16, std::min(2048, (int)ts)); SurfaceTarget& t = w.targets[s]; t.size = size;
@@ -605,6 +710,7 @@ bool World::load(const Context& ctx, const FileSource& fsrc, const std::string& 
     oneShot(ctx, [&](VkCommandBuffer cb) { imageBarrier(cb, t.color.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT); });
   }
 
+  lap("surface-targets");
   // ---- the first frame carries the load tables (programs, materials, stages): read them from a priming frame at the spawn point
   double eye[3] = {0, 100, 0}, yaw = 0; spawn(eye, yaw);
   { const CameraIn ci = makeCamera(eye, yaw, 0, 16.0 / 9.0, 100, farPlane()); Camera cam = {}; memcpy(cam.view, ci.view, 128); memcpy(cam.proj, ci.proj, 128); memcpy(cam.position, ci.pos, 24); cam.nearZ = ci.nearZ; cam.farZ = ci.farZ; cam.fovY = ci.fovY; cam.flags = PASS_WORLD;
@@ -614,6 +720,7 @@ bool World::load(const Context& ctx, const FileSource& fsrc, const std::string& 
     const Material* mm = (const Material*)(pk + h->sec[SEC_MATERIALS].offset); w.mats.assign(mm, mm + h->sec[SEC_MATERIALS].count);
     const Stage* ss = (const Stage*)(pk + h->sec[SEC_STAGES].offset); w.stages.assign(ss, ss + h->sec[SEC_STAGES].count);
     const Program* pr = (const Program*)(pk + h->sec[SEC_PROGRAMS].offset); const UniformSlot* sl = (const UniformSlot*)(pk + h->sec[SEC_UNIFORMS].offset);
+    lap("priming-frame");
     w.progs.resize(h->sec[SEC_PROGRAMS].count); for (size_t i = 0; i < w.progs.size(); ++i) { prog("shaders", 0.1 + 0.3 * (double)i / (double)std::max<size_t>(1, w.progs.size())); w.buildProgram(w.progs[i], pr[i], sl, (const uint8_t*)w.blob.data(), (int)i); }
     int bad = 0; for (auto& p : w.progs) if (!p.ok) ++bad; w.st.programs = (int)w.progs.size(); if (bad) logf("%d of %zu programs did not compile", bad, w.progs.size());
   }
@@ -624,8 +731,16 @@ bool World::load(const Context& ctx, const FileSource& fsrc, const std::string& 
   size_t need = 0; for (auto& mt : w.mats) { if (mt.programId == NO_PROGRAM || mt.programId >= w.progs.size()) continue; need += 512 + ((std::max<size_t>(w.progs[mt.programId].stageVec4 * 16, 16) + 255) / 256) * 256; }
   w.matBuf = makeBuf(ctx, need + (1u << 20), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
   // every material's descriptors and textures at load, so nothing is read from disk while playing
-  for (uint32_t i = 0; i < w.mats.size(); ++i) if (w.mats[i].programId != NO_PROGRAM && w.mats[i].programId < w.progs.size() && !(w.mats[i].flags & MF_HIDDEN)) { prog("textures", 0.4 + 0.55 * (double)i / (double)std::max<size_t>(1, w.mats.size())); w.prepareMaterial(i, &uploads); }
-  uploads.flush();
+  textureTimes = {};
+  {
+    TexturePrefetch prefetch(fsrc, w.textureNames());
+    struct Use { TexturePrefetch*& slot; ~Use() { slot = nullptr; } } use{w.prefetch};
+    w.prefetch = &prefetch;
+    for (uint32_t i = 0; i < w.mats.size(); ++i) if (w.mats[i].programId != NO_PROGRAM && w.mats[i].programId < w.progs.size() && !(w.mats[i].flags & MF_HIDDEN)) { prog("textures", 0.4 + 0.55 * (double)i / (double)std::max<size_t>(1, w.mats.size())); w.prepareMaterial(i, &uploads); }
+  }
+  { const AddTime timer(textureTimes.upload); uploads.flush(); }
+  if (trace) logf("map-load textures images=%d read_ms=%.1f decode_ms=%.1f picmip_ms=%.1f upload_ms=%.1f", textureTimes.images,
+                  textureTimes.read, textureTimes.decode, textureTimes.picmip, textureTimes.upload);
   prog("objects", 0.95);
   objInit(w);
   if (retainedBsp) retainedBsp->swap(bsp);

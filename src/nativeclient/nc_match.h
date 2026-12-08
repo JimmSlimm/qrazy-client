@@ -95,6 +95,14 @@ class AvatarView {
   static constexpr int SLOTS = 17, GHOST_SLOT = 16;
   bool accessories = false;   // render.showDick: off = no accessory is drawn
   void begin() { hidden_.swap(shown_); shown_.clear(); }
+  // At load, before the pipeline warm-up: the ghost's guns, and a hidden body and plate for their programs and pipelines, so a first appearance builds no pipeline.
+  void prepare(World& w) {
+    static const float white[3] = {1, 1, 1};
+    const auto hide = [&w](int h) { static const double away[3] = {0, -1e5, 0}, q[4] = {0, 0, 0, 1}, s[3] = {1, 1, 1}; w.setNodePose(h, away, q, s, false); return h; };   // a new node is visible at the map origin
+    hide(w.addAvatarBody(white, 1000));   // outside body_'s ids: the real colours are not known yet
+    for (int v = 0; v < 32; ++v) { QcPartSpec ps; const int key = GHOST_SLOT * 32 + v; if (qc_peer_part_spec(QC_PART_GUN, v, &ps)) gun_.emplace(key, hide(w.addAvatarGun(v, key))); }
+    const std::vector<uint8_t> blank((size_t)TEXT_PLATE_W * TEXT_PLATE_H * 4, 0); hide(w.addPlate(blank.data(), TEXT_PLATE_W, TEXT_PLATE_H));
+  }
   // name / sub of the plate image a slot asks for (called once per new plate key).
   template <class Text> void apply(World& w, Hud* hud, const QcPeerNode* n, int count, int slotBase, Text text) {
     for (int i = 0; i < count; ++i) {
