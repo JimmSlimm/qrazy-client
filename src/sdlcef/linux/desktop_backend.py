@@ -166,6 +166,12 @@ def serve(profile):
                 if op=='reset': assets.reset(); value=None
                 elif op=='changelog':
                     with open_file(pathlib.Path(__file__).resolve().parent/'CHANGES.txt',os.O_RDONLY) as f: value=f.read(16000).decode()
+                elif op=='open-folder':
+                    if args: raise ValueError('Invalid folder action')
+                    import subprocess
+                    env={k:v for k,v in os.environ.items() if k not in ('LD_LIBRARY_PATH','LD_PRELOAD')}
+                    subprocess.Popen(['/usr/bin/xdg-open',str(pathlib.Path(profile).parent)],env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+                    value=None
                 elif op.startswith('update-'):
                     if args or op not in ('update-notice','update-state','update-check','update-install'): raise ValueError('Invalid production update action')
                     import subprocess

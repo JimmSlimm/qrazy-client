@@ -71,6 +71,10 @@ SDL_Window* window = nullptr;
 MenuPresenter menu_presenter; /* draws the menu into the window whenever no match does */
 bool closing = false, closed = false, captured = false, hidden_check = false;
 int generation = 0, frames = 0, copies = 0, errors = 0, presentations = 0;
+/* Freeze diagnostics: when the main loop last started a pass and last got a picture on screen. */
+Uint64 loop_at = 0, shown_at = 0, stall_logged_at = 0; int paints_this_pass = 0;
+/* One memory copy per picture and loop pass: copying every frame can keep Chromium's pump from ever going idle. */
+unsigned copied_this_pass = 0, dropped_this_pass = 0;
 double copy_ms = 0, swap_ms = 0, pump_ms = 0, import_ms = 0, wait_ms = 0;unsigned passes = 0;
 std::string bridge_source;
 std::string close_action;
@@ -158,7 +162,7 @@ class Native final : public CefV8Handler {
     if (!frame || !frame->IsMain() || !Trusted(frame->GetURL()) || args.size() != 3 || !args[2]->IsString() || args[2]->GetStringValue().length()>1500000 ||
         !args[0]->IsString() || !args[1]->IsInt()) { exception = "Unauthorized native bridge call"; return true; }
     const auto op = args[0]->GetStringValue().ToString();
-    if (op != "model-import" && op != "capture" && op != "release" && op != "clock" && op != "quit" && op != "fullscreen-state" && op != "fullscreen-toggle" && op != "assets" && op != "status" && op != "refresh-game" && op != "retry" && op != "diagnostics" && op != "clipboard-write" && op != "config-import" && op != "config-export" && op != "update-notice" && op != "update-state" && op != "update-check" && op != "update-install" && op != "changelog" && op != "vsync-get" && op != "vsync-set" && op != "max-fps-get" && op != "max-fps-set" && op != "steam-start" && op != "steam-cancel") {
+    if (op != "model-import" && op != "capture" && op != "release" && op != "clock" && op != "quit" && op != "fullscreen-state" && op != "fullscreen-toggle" && op != "assets" && op != "status" && op != "refresh-game" && op != "retry" && op != "diagnostics" && op != "clipboard-write" && op != "config-import" && op != "config-export" && op != "update-notice" && op != "update-state" && op != "update-check" && op != "update-install" && op != "changelog" && op != "open-folder" && op != "vsync-get" && op != "vsync-set" && op != "max-fps-get" && op != "max-fps-set" && op != "steam-start" && op != "steam-cancel") {
       exception = "Unknown native operation"; return true;
     }
     auto message = CefProcessMessage::Create("qrazy-command-v1");
@@ -735,10 +739,10 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     auto result = Dict(); result->SetBool("ok", true);
     auto payload=CefParseJSON(args->GetString(2),JSON_PARSER_RFC);
     auto data_payload=payload&&payload->GetType()==VTYPE_DICTIONARY?payload->GetDictionary():nullptr;
-    if(op=="assets"||op=="update-notice"||op=="update-state"||op=="update-check"||op=="update-install"||op=="changelog") {
+    if(op=="assets"||op=="update-notice"||op=="update-state"||op=="update-check"||op=="update-install"||op=="changelog"||op=="open-folder") {
       auto request=Dict();
-      if((op=="update-install")&&!DesktopPolicy::AllowCloseAction(closing,recovering,loading,captured,PageFocused(),hidden_check)) {
-        result->SetBool("ok",false);result->SetString("error","Installation requires a focused menu");Reply(id,result);return true;
+      if((op=="update-install"||op=="open-folder")&&!DesktopPolicy::AllowCloseAction(closing,recovering,loading,captured,PageFocused(),hidden_check)) {
+        result->SetBool("ok",false);result->SetString("error","This action requires a focused menu");Reply(id,result);return true;
       }
       if(op=="assets") {
         static const std::map<std::string,size_t> operations={{"has",2},{"openRead",2},{"readChunk",1},{"closeRead",1},{"beginWrite",1},{"writeChunk",2},{"finishWrite",1},{"abortWrite",1}};
@@ -880,12 +884,21 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     if (type == PET_VIEW) page_stale = false;
     if (ok) { ++copies; dirty = true; }
     else { ++errors; Release("graphics-error"); closing = true; }
+    const Uint64 tick = SDL_GetTicks(); ++paints_this_pass;
+    if (loop_at && tick - loop_at >= 1000 && tick - stall_logged_at >= 1000) { /* the pump has not returned */
+      stall_logged_at = tick;
+      std::fprintf(stderr, "QRAZY stall pump-ms=%llu paints=%d paint-ms=%.2f\n", static_cast<unsigned long long>(tick - loop_at), paints_this_pass,
+        std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count());
+    }
     copy_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-begin).count();
   }
   void OnPaint(CefRefPtr<CefBrowser>, PaintElementType type, const RectList&, const void* pixels, int w, int h) override {
     if (memory_paint) {
       ++frames;
       if (SkipPaint()) return;
+      const unsigned bit = type == PET_VIEW ? 1u : 2u;
+      if (copied_this_pass & bit) { dropped_this_pass |= bit; return; }
+      copied_this_pass |= bit;
       const auto begin = std::chrono::steady_clock::now();
       Painted(type, menu_presenter.Upload(type == PET_VIEW ? MenuPresenter::kView : MenuPresenter::kPopup, pixels, w, h), begin);
       return;
@@ -1147,6 +1160,7 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
   const char* version=getenv("QRAZY_INSTALLED_VERSION");
   if(!version||!getenv("QRAZY_ROOT")){std::fprintf(stderr,"Launch using the distribution launch.sh so signatures and recovery are verified first\n");return 4;}
   installed_title="Qrazy v"+std::string(version);
+  if(std::string(version).find("-local")!=std::string::npos)installed_title="devQrazy"; /* local test builds */
   if(const char* configured=getenv("QRAZY_ROOT")) {
     std::error_code ec;auto candidate=std::filesystem::canonical(configured,ec);
     if(!ec&&std::filesystem::is_directory(candidate))profile_root=candidate;
@@ -1228,6 +1242,7 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
     bool match_was_shown = false;
     while (!closed) {
       ++passes;
+      loop_at = SDL_GetTicks(); paints_this_pass = 0; copied_this_pass = dropped_this_pass = 0;
       const auto pump_begin=std::chrono::steady_clock::now();
       CefDoMessageLoopWork();client->PumpDesktop();client->PumpRetry();
 #ifdef QRAZY_NATIVE_VULKAN
@@ -1390,6 +1405,16 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
           client->return_started = 0;
         }
       }
+      /* The loop runs but a waiting menu picture has not reached the screen for a second. */
+      if (shown == MenuPresenter::Result::Shown || !client->dirty || !window_free) shown_at = SDL_GetTicks();
+      else if (SDL_GetTicks() - shown_at >= 1000 && SDL_GetTicks() - stall_logged_at >= 1000) {
+        stall_logged_at = SDL_GetTicks();
+        std::fprintf(stderr, "QRAZY stall present-ms=%llu due=%d awaiting-page=%d card=%d window-flags=%llx\n", static_cast<unsigned long long>(stall_logged_at - shown_at),
+          present_due, awaiting_page, native_card, static_cast<unsigned long long>(SDL_GetWindowFlags(window)));
+      }
+      /* A dropped frame may have been the last one: ask for the current picture again. */
+      if (client->browser && (dropped_this_pass & 1u)) client->browser->GetHost()->Invalidate(PET_VIEW);
+      if (client->browser && (dropped_this_pass & 2u)) client->browser->GetHost()->Invalidate(PET_POPUP);
       client->PresentationTick();
       client->RequestFrame();
       if(pacing.active)pacing_clock.Wait(std::chrono::microseconds(250));

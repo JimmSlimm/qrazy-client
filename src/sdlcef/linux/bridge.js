@@ -512,6 +512,7 @@
       checkButton=action('Check for updates',async()=>{report.textContent='Checking regular releases and downloading a verified update, if available…';showUpdate((await rpc('update-check')).data);});
       installButton=action('Install downloaded update',async()=>{showUpdate((await rpc('update-install')).data);});installButton.disabled=true;installButton.hidden=true;
       action('Changelog',async()=>{report.textContent=(await rpc('changelog')).data;});
+      action('Open install folder',async()=>{const reply=await rpc('open-folder');if(reply.ok===false)throw Error(reply.error);report.textContent='Opened the install folder. To uninstall, close Qrazy and delete that folder; your settings are inside it.';});
       action('Close panel',async()=>panel.remove());
       const onEscape=event=>{if(!panel.isConnected)return removeEventListener('keydown',onEscape,true);if(event.key!=='Escape')return;event.preventDefault();event.stopPropagation();panel.remove();removeEventListener('keydown',onEscape,true);};
       addEventListener('keydown',onEscape,true);

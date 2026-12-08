@@ -1,6 +1,25 @@
 {
   "releases": [
     {
+      "version": "0.7.11",
+      "date": "2026-12-08",
+      "added": [
+        "Linux: An \"Open install folder\" button in the Client panel."
+      ],
+      "changed": [
+        "Linux: The menu and match share one window: one taskbar entry and no swap animation, jump or zoom flash.",
+        "Linux: A Vulkan 1.2 graphics driver is now required for the menus too.",
+        "Linux: Opening the AppImage now says when Qrazy is already running, or when a newer version is already installed.",
+        "Linux: Opening a newer AppImage now updates your install and keeps your settings, login and downloads."
+      ],
+      "fixed": [
+        "Linux: The window no longer freezes in the menus on large, high refresh rate screens.",
+        "Linux: NVIDIA graphics no longer leave the client stuck on \"Connecting\".",
+        "Linux: Menus are sharp and the HUD follows desktop scaling.",
+        "Linux: Quitting closes the window at once."
+      ]
+    },
+    {
       "version": "0.7.10",
       "date": "2026-12-08",
       "added": [],
