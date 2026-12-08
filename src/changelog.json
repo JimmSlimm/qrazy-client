@@ -1,6 +1,20 @@
 {
   "releases": [
     {
+      "version": "0.7.10",
+      "date": "2026-12-08",
+      "added": [],
+      "changed": [
+        "Linux: The menu and match share one window: one taskbar entry and no swap animation, jump or zoom flash.",
+        "Linux: A Vulkan 1.2 graphics driver is now required for the menus too."
+      ],
+      "fixed": [
+        "Linux: NVIDIA graphics no longer leave the client stuck on \"Connecting\".",
+        "Linux: Menus are sharp and the HUD follows desktop scaling.",
+        "Linux: Quitting closes the window at once."
+      ]
+    },
+    {
       "version": "0.7.9",
       "date": "2026-12-07",
       "added": [

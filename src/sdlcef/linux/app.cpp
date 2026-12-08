@@ -1,9 +1,5 @@
 // SDL-owned Wayland production host. No copied game simulation or input sampling.
 #include <SDL3/SDL.h>
-#include <EGL/egl.h>
-#include <EGL/eglext.h>
-#include <GLES2/gl2.h>
-#include <GLES2/gl2ext.h>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -51,20 +47,28 @@
 #include "include/wrapper/cef_helpers.h"
 #include "frame_pacing.h"
 #include "pacing_watchdog.h"
+#include "menu_presenter.h"
 #ifdef QRAZY_NATIVE_VULKAN
 #include "native_view.h"
 #endif
 
 namespace {
+/* --localhost loads the local game server with its own profile, as on Windows. */
 #ifdef QRAZY_LOCALHOST_SMOKE
-constexpr char kOrigin[] = "http://localhost:5173/";
-constexpr char kProfileName[] = "profile-sdlcef-linux-dev";
+bool localhost_launch = true;
 #else
-constexpr char kOrigin[] = "https://qrazy-game.onrender.com/";
-constexpr char kProfileName[] = "profile-sdlcef-linux";
+bool localhost_launch = false;
 #endif
+/* Renderers learn it from the switch the browser process appends to them. */
+bool Localhost() {
+  if (localhost_launch) return true;
+  auto line = CefCommandLine::GetGlobalCommandLine();
+  return line && line->HasSwitch("qrazy-localhost");
+}
+const char* Origin() { return Localhost() ? "http://localhost:5173/" : "https://qrazy-game.onrender.com/"; }
+const char* ProfileName() { return Localhost() ? "profile-sdlcef-linux-dev" : "profile-sdlcef-linux"; }
 SDL_Window* window = nullptr;
-SDL_GLContext glcontext = nullptr;
+MenuPresenter menu_presenter; /* draws the menu into the window whenever no match does */
 bool closing = false, closed = false, captured = false, hidden_check = false;
 int generation = 0, frames = 0, copies = 0, errors = 0, presentations = 0;
 double copy_ms = 0, swap_ms = 0, pump_ms = 0, import_ms = 0, wait_ms = 0;unsigned passes = 0;
@@ -72,6 +76,9 @@ std::string bridge_source;
 std::string close_action;
 std::string installed_title="Qrazy";
 bool amd_mesa_renderer = false;
+/* NVIDIA cannot render into the linear DMA-BUFs CEF asks for in shared-texture OSR (chromiumembedded/cef#4237), so no frame
+   ever arrives. There, take frames through memory (OnPaint) instead. Remove once the bundled CEF is fixed. */
+bool memory_paint = false;
 QrazyWindows::ServerRetry server_retry;
 uint64_t connect_started=0;
 int render_rate = 0;
@@ -124,14 +131,12 @@ bool Trusted(const CefString& url) {
   CefURLParts parts;
   if (!CefParseURL(url, parts) || !CefString(&parts.username).empty() ||
       !CefString(&parts.password).empty()) return false;
-#ifdef QRAZY_LOCALHOST_SMOKE
-  return CefString(&parts.scheme) == "http" && CefString(&parts.host) == "localhost" &&
-    CefString(&parts.port) == "5173";
-#else
+  if (Localhost())
+    return CefString(&parts.scheme) == "http" && CefString(&parts.host) == "localhost" &&
+      CefString(&parts.port) == "5173";
   return CefString(&parts.scheme) == "https" &&
     CefString(&parts.host) == "qrazy-game.onrender.com" &&
     (CefString(&parts.port).empty() || CefString(&parts.port) == "443");
-#endif
 }
 CefRefPtr<CefDictionaryValue> Dict() { return CefDictionaryValue::Create(); }
 // URLs the client may open in the real browser for Steam sign-in: the game's /auth/steam/ pages or Steam's OpenID page.
@@ -195,6 +200,28 @@ class NativeMatchSink final : public CefV8Handler {
 };
 #endif
 
+// One window serves the menu and the match: "the page has focus" also means no match is on screen.
+bool MatchShown() {
+#ifdef QRAZY_NATIVE_VULKAN
+  return native_view.Shown();
+#else
+  return false;
+#endif
+}
+bool PageFocused() { return !MatchShown() && SDL_GetKeyboardFocus() == window; }
+
+/* CEF 154 ignores CefScreenInfo::device_scale_factor on native Wayland (the picture stayed at the logical size and was
+   stretched). So the page's view is the window's real pixels, and the desktop scale is applied as page zoom, which also
+   gives the page the right devicePixelRatio. Mouse positions are therefore sent in pixels. */
+float PageScale() {
+  int w = 0, h = 0, pw = 0, ph = 0; SDL_GetWindowSize(window, &w, &h); SDL_GetWindowSizeInPixels(window, &pw, &ph);
+  return DesktopPolicy::PixelScale(w, pw);
+}
+double PageZoom() { return std::log(static_cast<double>(PageScale())) / std::log(1.2); }
+CefMouseEvent PageMouse(float x, float y) {
+  CefMouseEvent mouse; const float s = PageScale(); mouse.x = static_cast<int>(x * s); mouse.y = static_cast<int>(y * s); return mouse;
+}
+
 class App final : public CefApp, public CefRenderProcessHandler, public CefBrowserProcessHandler {
   struct Binding { CefRefPtr<CefV8Context> context; CefRefPtr<CefV8Value> dispatch; };
   std::map<int, Binding> bindings;
@@ -204,6 +231,7 @@ class App final : public CefApp, public CefRenderProcessHandler, public CefBrows
   void OnBeforeChildProcessLaunch(CefRefPtr<CefCommandLine> line) override {
     /* Lets the renderer's bridge know, synchronously at load, whether VSync-off pacing is active. */
     if (pacing.active) line->AppendSwitch("qrazy-frame-pacing");
+    if (localhost_launch) line->AppendSwitch("qrazy-localhost");
     if (line->GetSwitchValue("type") != "gpu-process") return;
     // Log only this fixed set of graphics controls, never the full command line.
     // Hardware captures confirm disable-angle-features already reaches the child.
@@ -294,105 +322,6 @@ class App final : public CefApp, public CefRenderProcessHandler, public CefBrows
   IMPLEMENT_REFCOUNTING(App);
 };
 
-class Texture {
-  GLuint texture = 0, program = 0;
-  int width = 0, height = 0;
-  bool ready = false;
- public:
-  bool external_ = false; /* level 2: the texture belongs to the copy thread */
-  void Adopt(GLuint adopted, int w, int h) { external_ = true; texture = adopted; width = w; height = h; ready = true; }
-  void Detach() { if (external_) { external_ = false; texture = 0; width = 0; height = 0; ready = false; } } /* the copy thread took its textures away */
-  ~Texture() { if (texture && !external_) glDeleteTextures(1, &texture); if (program) glDeleteProgram(program); }
-  bool Copy(const CefAcceleratedPaintInfo& info) {
-    if (!SDL_GL_MakeCurrent(window, glcontext)) return false;
-    auto create = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(eglGetProcAddress("eglCreateImageKHR"));
-    auto destroy = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(eglGetProcAddress("eglDestroyImageKHR"));
-    auto bind = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(eglGetProcAddress("glEGLImageTargetTexture2DOES"));
-    if (!create || !destroy || !bind || info.plane_count != 1 ||
-        (info.format != CEF_COLOR_TYPE_RGBA_8888 && info.format != CEF_COLOR_TYPE_BGRA_8888)) return false;
-    const auto& p = info.planes[0];
-    if (p.offset > INT32_MAX || p.stride > INT32_MAX) return false;
-    const EGLint fourcc = info.format == CEF_COLOR_TYPE_BGRA_8888 ? 0x34325241 : 0x34324241;
-    std::vector<EGLint> attrs = {EGL_WIDTH, info.extra.coded_size.width, EGL_HEIGHT, info.extra.coded_size.height,
-      EGL_LINUX_DRM_FOURCC_EXT, fourcc, EGL_DMA_BUF_PLANE0_FD_EXT, p.fd,
-      EGL_DMA_BUF_PLANE0_OFFSET_EXT, static_cast<EGLint>(p.offset), EGL_DMA_BUF_PLANE0_PITCH_EXT, static_cast<EGLint>(p.stride)};
-    if (info.modifier != UINT64_C(0x00ffffffffffffff)) attrs.insert(attrs.end(), {
-      EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, static_cast<EGLint>(info.modifier & 0xffffffff),
-      EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, static_cast<EGLint>(info.modifier >> 32)});
-    attrs.push_back(EGL_NONE);
-    auto display = eglGetCurrentDisplay();
-    const auto import_begin = std::chrono::steady_clock::now();
-    auto image = create(display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attrs.data());
-    if (image == EGL_NO_IMAGE_KHR) { std::fprintf(stderr, "QRAZY DMA-BUF import failed EGL=%x modifier=%llx%c", eglGetError(), static_cast<unsigned long long>(info.modifier), 10); return false; }
-    GLuint source = 0, fbo = 0;
-    glGenTextures(1, &source); glBindTexture(GL_TEXTURE_2D, source); bind(GL_TEXTURE_2D, image);
-    glGenFramebuffers(1, &fbo); glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, source, 0);
-    bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-    import_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - import_begin).count();
-    if (ok) {
-      if (!texture) glGenTextures(1, &texture);
-      glBindTexture(GL_TEXTURE_2D, texture);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-      const auto& rect = info.extra.visible_rect;
-      if (width != rect.width || height != rect.height) {
-        width = rect.width; height = rect.height;
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-      }
-      glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, rect.x, rect.y, width, height);
-      // Safe first prototype: copy completion before CEF reuses its pool buffer.
-      // A later fenced ring needs an explicit producer/consumer lifetime proof.
-      const auto wait_begin = std::chrono::steady_clock::now();
-      glFinish(); ok = glGetError() == GL_NO_ERROR;
-      wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait_begin).count();
-    }
-    glBindFramebuffer(GL_FRAMEBUFFER, 0); glDeleteFramebuffers(1, &fbo); glDeleteTextures(1, &source); destroy(display, image);
-    ready = ok; return ok;
-  }
-  bool Draw(const CefRect* area = nullptr, bool force = false) {
-    if (!texture || (!ready && !force)) return false;
-    static const GLfloat full[4] = {0, 0, 1, 1};
-    return DrawTex(texture, width, height, area, full);
-  }
-  /* Draws `tex` (source size sw x sh, sampled over the uv rectangle {u0,v0,u1,v1}) into the current framebuffer. */
-  bool DrawTex(GLuint tex, int sw, int sh, const CefRect* area, const GLfloat* uv) {
-    if (!program) {
-      auto compile = [](GLenum type, const char* code) {
-        GLuint shader = glCreateShader(type); glShaderSource(shader, 1, &code, nullptr); glCompileShader(shader);
-        GLint ok; glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
-        if (!ok) { char log[1024]; glGetShaderInfoLog(shader, sizeof(log), nullptr, log); std::fprintf(stderr, "QRAZY shader: %s\n", log); }
-        return shader;
-      };
-      GLuint vs = compile(GL_VERTEX_SHADER, "attribute vec2 p;attribute vec2 uv;varying vec2 t;void main(){gl_Position=vec4(p,0.,1.);t=uv;}");
-      GLuint fs = compile(GL_FRAGMENT_SHADER, "precision mediump float;varying vec2 t;uniform sampler2D tex;void main(){gl_FragColor=texture2D(tex,t);}");
-      program = glCreateProgram(); glAttachShader(program, vs); glAttachShader(program, fs); glBindAttribLocation(program, 0, "p"); glBindAttribLocation(program, 1, "uv"); glLinkProgram(program);
-      glDeleteShader(vs); glDeleteShader(fs);
-      GLint ok; glGetProgramiv(program, GL_LINK_STATUS, &ok); if (!ok) return false;
-    }
-    int pw, ph; SDL_GetWindowSizeInPixels(window, &pw, &ph);
-    if (area) {
-      int lw,lh; SDL_GetWindowSize(window, &lw,&lh);
-      glViewport(area->x*pw/lw, ph-(area->y+area->height)*ph/lh, area->width*pw/lw, area->height*ph/lh);
-      glEnable(GL_BLEND); glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-    } else { glViewport(0, 0, pw, ph); glDisable(GL_BLEND); }
-    glUseProgram(program);
-    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, tex); glUniform1i(glGetUniformLocation(program, "tex"), 0);
-    // A frame within a pixel or two of the window is a rounding artifact, not a real resize: sample it
-    // unfiltered so fractional display scales stay sharp. Larger mismatches (live resize) keep bilinear.
-    const bool nearest = area || (std::abs(sw - pw) <= 2 && std::abs(sh - ph) <= 2);
-    const GLint filter = nearest ? GL_NEAREST : GL_LINEAR;
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    const GLfloat quad[] = {-1,1,uv[0],uv[1], -1,-1,uv[0],uv[3], 1,1,uv[2],uv[1], 1,-1,uv[2],uv[3]};
-    glBindBuffer(GL_ARRAY_BUFFER, 0); glEnableVertexAttribArray(0); glEnableVertexAttribArray(1);
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4*sizeof(GLfloat), quad);
-    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4*sizeof(GLfloat), quad+2); glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    ready = false; return glGetError() == GL_NO_ERROR;
-  }
-};
-
-
 /* Steam login for the desktop client: the page asks for it (qrazyDesktop.openSteam), the real browser opens the sign-in URL, and this polls
    /auth/steam/claim?c=<code>. The server answers 302 once the browser finished (setting the session cookie in this client's cookie jar), and the
    game page then loads the returned location. Only one claim runs at a time; a new code or a cancel stops the old one. UI thread only. */
@@ -460,10 +389,11 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
                      public CefRequestHandler, public CefDisplayHandler, public CefLoadHandler, public CefDownloadHandler, public CefDialogHandler,public CefContextMenuHandler {
  public:
   CefRefPtr<CefBrowser> browser;
-  Texture view;
-  Texture popup;
   CefRect popup_rect;
   bool popup_visible = false, dirty = false;
+  /* Pictures skipped during a match, and whether the menu picture is therefore out of date. */
+  uint64_t skipped_paints = 0, stale_deadline = 0, return_started = 0;
+  bool page_stale = false;
   SDL_Cursor* cursor = nullptr;
   bool composing=false;
   bool install_confirmation=false;
@@ -472,7 +402,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     if(!install_confirmation)return;
     install_confirmation=false;
     auto result=Dict();result->SetBool("ok",true);
-    if(!accepted||!DesktopPolicy::AllowCloseAction(closing,recovering,loading,captured,SDL_GetKeyboardFocus()==window,hidden_check)){
+    if(!accepted||!DesktopPolicy::AllowCloseAction(closing,recovering,loading,captured,PageFocused(),hidden_check)){
       auto data=Dict();data->SetString("phase","cancelled");data->SetString("message","Installation cancelled. Qrazy remains open.");result->SetDictionary("data",data);Reply(install_reply,result);return;
     }
     auto request=Dict();request->SetString("op","update-install");request->SetList("args",CefListValue::Create());auto value=CefValue::Create();value->SetDictionary(request);
@@ -488,19 +418,29 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
   void OnDownloadUpdated(CefRefPtr<CefBrowser>,CefRefPtr<CefDownloadItem> item,CefRefPtr<CefDownloadItemCallback> callback) override {if(!DemoDownload::TrustedBlob(item->GetOriginalUrl().ToString()))callback->Cancel();}
   bool OnFileDialog(CefRefPtr<CefBrowser>,FileDialogMode,const CefString&,const CefString&,const std::vector<CefString>&,const std::vector<CefString>&,const std::vector<CefString>&,CefRefPtr<CefFileDialogCallback> callback) override { callback->Cancel();return true; }
   bool GetScreenInfo(CefRefPtr<CefBrowser>,CefScreenInfo& info) override {
-    int w,h,pw,ph;SDL_GetWindowSize(window,&w,&h);SDL_GetWindowSizeInPixels(window,&pw,&ph);
-    info.device_scale_factor=DesktopPolicy::PixelScale(w,pw);
-    info.rect=CefRect(0,0,w,h);info.available_rect=info.rect;return true;
+    int pw,ph;SDL_GetWindowSizeInPixels(window,&pw,&ph);
+    info.device_scale_factor=1;
+    info.rect=CefRect(0,0,pw,ph);info.available_rect=info.rect;return true;
   }
+  /* The window learns its monitor's scale only once it is on screen, so this runs again on every size, scale and load change. */
+  float reported_scale=0;
+  void SyncScale() {
+    if(!browser||closing)return;
+    const float scale=PageScale();
+    if(scale!=reported_scale){reported_scale=scale;std::fprintf(stderr,"QRAZY page scale=%.4f\n",scale);}
+    if(std::abs(browser->GetHost()->GetZoomLevel()-PageZoom())>0.0001)browser->GetHost()->SetZoomLevel(PageZoom());
+    browser->GetHost()->NotifyScreenInfoChanged();browser->GetHost()->WasResized();
+  }
+  Uint64 scale_retry_at=0;
   void OnTextSelectionChanged(CefRefPtr<CefBrowser>,const CefString& text,const CefRange&) override { selection=text.ToString().substr(0,1048576); }
   void OnImeCompositionRangeChanged(CefRefPtr<CefBrowser>,const CefRange&,const RectList& bounds) override {
     if(hidden_check||bounds.empty())return;
-    const auto& r=bounds.back();SDL_Rect rect{r.x,r.y,r.width,r.height};SDL_SetTextInputArea(window,&rect,r.width);
+    const auto& r=bounds.back();const float s=PageScale();SDL_Rect rect{static_cast<int>(r.x/s),static_cast<int>(r.y/s),static_cast<int>(r.width/s),static_cast<int>(r.height/s)};SDL_SetTextInputArea(window,&rect,rect.w);
   }
   void OnLoadStart(CefRefPtr<CefBrowser> b,CefRefPtr<CefFrame> frame,TransitionType) override {
     if(!frame->IsMain())return;
-    // Zoom is remembered per site in the profile; undo any earlier Ctrl+scroll zoom.
-    if(b&&b->GetHost()->GetZoomLevel()!=0.0)b->GetHost()->SetZoomLevel(0.0);
+    // Zoom is remembered per site in the profile; it must be the desktop scale, nothing else.
+    if(b&&std::abs(b->GetHost()->GetZoomLevel()-PageZoom())>0.0001)b->GetHost()->SetZoomLevel(PageZoom());
     // Admission occurs in OnBeforeBrowse/Retry. A late start must not clear failure.
     if(loading&&!recovering)SDL_SetWindowTitle(window,installed_title.c_str());
   }
@@ -512,6 +452,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     // interrupts an already connected game when the five-minute window expires.
     server_retry.Stop();
     SDL_SetWindowTitle(window,installed_title.c_str());
+    SyncScale();
     if(browser){
       // Retry can replace the renderer without an SDL focus event. Refresh CEF's
       // focus from the actual window so capture does not depend on Alt+Tab.
@@ -534,11 +475,11 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
   void Retry(bool automatic=false) {
     if(!browser||closing)return;
     auto now=SDL_GetTicks();
-    if(!automatic){if(hidden_check||SDL_GetKeyboardFocus()!=window)return;if(server_retry.pending)return;if(!server_retry.active)server_retry.Start(now);}
+    if(!automatic){if(hidden_check||!PageFocused())return;if(server_retry.pending)return;if(!server_retry.active)server_retry.Start(now);}
     if(!server_retry.Attempt(now))return;
     browser->StopLoad();Release("retry");desktop_worker.Reset();BeginLoad();connect_started=now;popup_visible=false;selection.clear();composing=false;
     browser->GetHost()->ImeCancelComposition();browser->GetHost()->SetAudioMuted(true);
-    browser->GetMainFrame()->LoadURL(kOrigin);
+    browser->GetMainFrame()->LoadURL(Origin());
   }
   void PumpRetry() {
     if(closing||!browser)return;
@@ -561,7 +502,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
         auto data=response->GetDictionary("data");
         if(command&&response->GetBool("ok")&&data&&data->GetString("phase")=="close-required"&&
            (command->GetString("op")=="update-install")) {
-          if(DesktopPolicy::AllowCloseAction(closing,recovering,loading,captured,SDL_GetKeyboardFocus()==window,hidden_check)) {
+          if(DesktopPolicy::AllowCloseAction(closing,recovering,loading,captured,PageFocused(),hidden_check)) {
             close_action="install";closing=true;
           }else{response->SetBool("ok",false);response->SetString("error","Installation cancelled: return to the focused menu and select it again");}
         }
@@ -587,9 +528,10 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
   // production diagnostics; loading/rendering failures have separate handlers.
   bool OnConsoleMessage(CefRefPtr<CefBrowser>, cef_log_severity_t, const CefString&,
                         const CefString&, int) override { return true; }
-  void GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) override { int w,h; SDL_GetWindowSize(window, &w,&h); rect = CefRect(0,0,std::max(w,1),std::max(h,1)); }
+  void GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) override { int w,h; SDL_GetWindowSizeInPixels(window, &w,&h); rect = CefRect(0,0,std::max(w,1),std::max(h,1)); }
   void OnAfterCreated(CefRefPtr<CefBrowser> b) override {
     browser = b;
+    SyncScale();
     browser->GetHost()->SetWindowlessFrameRate(pacing.active ? pacing.Target(render_rate) : render_rate);
     if (hidden_check) browser->GetHost()->SetAudioMuted(true);
     else browser->GetHost()->SetFocus(SDL_GetKeyboardFocus() == window);
@@ -651,11 +593,11 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
   }
   void Release(const char* reason) {
     // Must be safe even if SDL's compositor constraint disappeared first.
-    SDL_SetWindowRelativeMouseMode(window, false);
+    if (!MatchShown()) SDL_SetWindowRelativeMouseMode(window, false);
     if(!hidden_check&&!SDL_ScreenSaverEnabled()&&!SDL_EnableScreenSaver())std::fprintf(stderr,"QRAZY native idle inhibition release failed: %s\n",SDL_GetError());
     if (!captured) return;
     captured = false; ++generation;
-    if(!hidden_check&&SDL_GetKeyboardFocus()==window)SDL_StartTextInput(window);
+    if(!hidden_check&&PageFocused())SDL_StartTextInput(window);
     auto data = Dict(); data->SetString("type", "state"); data->SetString("reason", reason); Send(data);
     std::fprintf(stderr, "QRAZY capture-released reason=%s\n", reason);
   }
@@ -683,7 +625,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     if(now-wd_at<1000000000ull)return;
     const double painted=(frames-wd_mark)*1e9/static_cast<double>(now-wd_at);
     wd_at=now;wd_mark=frames;
-    const bool eligible=!hidden_check&&!loading&&!recovering&&!closing&&SDL_GetKeyboardFocus()==window;
+    const bool eligible=!hidden_check&&!loading&&!recovering&&!closing&&PageFocused();
     if(watchdog.Update(static_cast<int64_t>(now),painted,render_rate,eligible))PacingKick("paint-shortfall");
   }
   void PresentationTick() { /* VSync-off pacing only: measured successful swaps per second, sent about twice a second */
@@ -695,7 +637,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     data->SetDouble("intervalMs",elapsed/1e6);data->SetInt("presents",static_cast<int>(presentation_count));
     data->SetDouble("requestedFps",begin_count*1e9/static_cast<double>(elapsed));
     data->SetDouble("paintedFps",(frames-paint_mark)*1e9/static_cast<double>(elapsed));
-    {const bool eligible=!hidden_check&&!loading&&!recovering&&!closing&&SDL_GetKeyboardFocus()==window;
+    {const bool eligible=!hidden_check&&!loading&&!recovering&&!closing&&PageFocused();
      if(watchdog.Update(static_cast<int64_t>(now),(frames-paint_mark)*1e9/static_cast<double>(elapsed),begin_count*1e9/static_cast<double>(elapsed),eligible))PacingKick("paint-shortfall");}
     data->SetInt("cap",pacing.max_fps);data->SetInt("target",request_target);data->SetInt("cefRate",browser?browser->GetHost()->GetWindowlessFrameRate():-1);
     if(!gap_ms.empty()){std::sort(gap_ms.begin(),gap_ms.end());gap_p99_last=gap_ms[gap_ms.size()/2]; /* median of the half-second window */gap_max_last=gap_ms.back();data->SetDouble("gapMed",gap_p99_last);data->SetDouble("gapMax",gap_max_last);gap_ms.clear();}
@@ -795,7 +737,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     auto data_payload=payload&&payload->GetType()==VTYPE_DICTIONARY?payload->GetDictionary():nullptr;
     if(op=="assets"||op=="update-notice"||op=="update-state"||op=="update-check"||op=="update-install"||op=="changelog") {
       auto request=Dict();
-      if((op=="update-install")&&!DesktopPolicy::AllowCloseAction(closing,recovering,loading,captured,SDL_GetKeyboardFocus()==window,hidden_check)) {
+      if((op=="update-install")&&!DesktopPolicy::AllowCloseAction(closing,recovering,loading,captured,PageFocused(),hidden_check)) {
         result->SetBool("ok",false);result->SetString("error","Installation requires a focused menu");Reply(id,result);return true;
       }
       if(op=="assets") {
@@ -822,7 +764,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
         (recovery!="none"&&recovery!="reload")||(recovery=="reload"&&phase!="error")||data_payload->GetString("message").length()>500||data_payload->GetString("details").length()>2000||data_payload->GetString("code").length()>80)return true;
       if(phase=="error")Release("game-error");
     } else if(op=="refresh-game") {
-      bool ok=browser&&!closing&&!loading&&!hidden_check&&SDL_GetKeyboardFocus()==window;result->SetBool("ok",ok);
+      bool ok=browser&&!closing&&!loading&&!hidden_check&&PageFocused();result->SetBool("ok",ok);
       if(ok){Release("refresh");desktop_worker.Reset();BeginLoad();connect_started=SDL_GetTicks();server_retry.Start(connect_started);server_retry.Attempt(connect_started);popup_visible=false;selection.clear();composing=false;browser->GetHost()->ImeCancelComposition();browser->GetHost()->SetAudioMuted(true);browser->ReloadIgnoreCache();}
     } else if(op=="retry") { Retry(); }
     else if(op=="steam-cancel") SteamClaim::Cancel();
@@ -841,21 +783,20 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     }
     else if(op=="clipboard-write") {
       auto text=data_payload?data_payload->GetString("text").ToString():std::string();
-      bool allowed=!hidden_check&&!captured&&!closing&&!recovering&&!loading&&SDL_GetKeyboardFocus()==window&&text.size()<=1048576&&text.find('\0')==std::string::npos;
+      bool allowed=!hidden_check&&!captured&&!closing&&!recovering&&!loading&&PageFocused()&&text.size()<=1048576&&text.find('\0')==std::string::npos;
       result->SetBool("ok",allowed&&SDL_SetClipboardText(text.c_str()));
       if(!result->GetBool("ok"))result->SetString("error","Clipboard unavailable; focus the menu and try again");
     } else if(op=="diagnostics") {
-      if(!SDL_GL_MakeCurrent(window,glcontext)){result->SetBool("ok",false);result->SetString("error","Graphics report unavailable");Reply(id,result);return true;}
       auto d=Dict();d->SetString("client",installed_title);d->SetInt("sdlVersion",SDL_GetVersion());
       d->SetString("cefVersion",CEF_VERSION);
-      d->SetString("videoDriver",SDL_GetCurrentVideoDriver());d->SetString("glRenderer",reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
-      d->SetString("glVersion",reinterpret_cast<const char*>(glGetString(GL_VERSION)));d->SetInt("cefTargetFps",render_rate);
-      int interval=0;d->SetInt("swapInterval",SDL_GL_GetSwapInterval(&interval)?interval:-1);d->SetDouble("displayScale",SDL_GetWindowDisplayScale(window));
+      d->SetString("videoDriver",SDL_GetCurrentVideoDriver());d->SetString("glRenderer",menu_presenter.DeviceName());
+      d->SetString("glVersion",std::string("Vulkan ")+menu_presenter.DriverInfo());d->SetInt("cefTargetFps",render_rate);
+      d->SetInt("swapInterval",pacing.SwapInterval());d->SetDouble("displayScale",SDL_GetWindowDisplayScale(window));
       int w,h;SDL_GetWindowSizeInPixels(window,&w,&h);d->SetInt("pixelWidth",w);d->SetInt("pixelHeight",h);
       d->SetBool("sandboxRequested",true);d->SetBool("gpuSandboxDisabled",true);d->SetBool("gpuSandboxFailuresFatal",false);d->SetBool("mesaDiskCachesDisabled",true);
       d->SetString("verification","Sandbox configuration, not a live per-thread audit. Presentation, input latency and physical GPU performance unverified.");result->SetDictionary("data",d);
     } else if(op=="config-import"||op=="config-export"||op=="model-import") {
-      bool allowed=!hidden_check&&(!captured||op=="config-export"||op=="model-import")&&!closing&&!recovering&&!loading&&SDL_GetKeyboardFocus()==window&&!DemoDownload::active&&!dialog_active.exchange(true);
+      bool allowed=!hidden_check&&(!captured||op=="config-export"||op=="model-import")&&!closing&&!recovering&&!loading&&PageFocused()&&!DemoDownload::active&&!dialog_active.exchange(true);
       if(!allowed){result->SetBool("ok",false);result->SetString("error","File dialogs require focused menus and no active dialog");Reply(id,result);return true;}
       auto selected=new DialogResult{id,desktop_worker.epoch.load(),op=="config-export",false,{},{}};
       selected->model=op=="model-import";
@@ -872,7 +813,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     } else if (op == "release") { Release("release"); return true; }
     else if (op == "clock") result->SetDouble("time", SDL_GetTicksNS()/1e6);
     else if (op == "capture") {
-      bool ok = !hidden_check && !closing && !recovering && !loading && !dialog_active && SDL_GetKeyboardFocus() == window && SDL_GetMouseFocus() == window && SDL_SetWindowRelativeMouseMode(window, true);
+      bool ok = !hidden_check && !closing && !recovering && !loading && !dialog_active && PageFocused() && SDL_GetMouseFocus() == window && SDL_SetWindowRelativeMouseMode(window, true);
       captured = ok;
       if(ok){SDL_StopTextInput(window);if(!SDL_DisableScreenSaver())std::fprintf(stderr,"QRAZY native idle inhibition request failed: %s\n",SDL_GetError());}
       result->SetBool("ok", ok); result->SetInt("generation", ++generation);
@@ -885,10 +826,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     } else if (op == "fullscreen-state") result->SetBool("fullscreen", !!(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN));
     else if (op == "vsync-get" || op == "max-fps-get" || op == "vsync-set" || op == "max-fps-set") {
       const bool is_vsync = op == "vsync-get" || op == "vsync-set", is_set = op == "vsync-set" || op == "max-fps-set";
-      bool focused = SDL_GetKeyboardFocus() == window;
-#ifdef QRAZY_NATIVE_VULKAN
-      if (native_view.Shown()) focused = native_view.HasKeyboardFocus();
-#endif
+      const bool focused = SDL_GetKeyboardFocus() == window; /* menu or match: the same window */
       if (!is_set) result->SetDictionary("data", is_vsync ? VSyncState() : pacing.MaxFpsState());
       else if (closing || recovering || loading || hidden_check || !focused) { result->SetBool("ok", false); result->SetString("error", "Return to the focused game before changing rendering settings"); }
       else if (!data_payload || (is_vsync ? data_payload->GetType("enabled") != VTYPE_BOOL : data_payload->GetType("value") != VTYPE_INT) || (!is_vsync && (data_payload->GetInt("value") < 30 || data_payload->GetInt("value") > 10000))) {
@@ -916,7 +854,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     return true;
   }
   void Motion(const SDL_MouseMotionEvent& e) {
-    if (!captured || SDL_GetKeyboardFocus() != window) return;
+    if (!captured || !PageFocused()) return;
     auto sample = Dict(); sample->SetInt("generation", generation); sample->SetDouble("time", e.timestamp/1e6); sample->SetDouble("dx", e.xrel); sample->SetDouble("dy", e.yrel);
     if (!pacing.active) { /* normal path unchanged: one message per motion event */
       auto list = CefListValue::Create(); list->SetDictionary(0, sample);
@@ -932,21 +870,100 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     if (!browser) return;
     auto data = Dict(); data->SetString("type", "move"); data->SetList("samples", list); Send(data);
   }
-  void OnPaint(CefRefPtr<CefBrowser>, PaintElementType, const RectList&, const void*, int, int) override {
+  /* The window is the match's during a match: never spend a copy on a menu picture then. */
+  bool SkipPaint() {
+    if (!MatchShown()) return false;
+    ++skipped_paints;
+    return true;
+  }
+  void Painted(PaintElementType type, bool ok, std::chrono::steady_clock::time_point begin) {
+    if (type == PET_VIEW) page_stale = false;
+    if (ok) { ++copies; dirty = true; }
+    else { ++errors; Release("graphics-error"); closing = true; }
+    copy_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-begin).count();
+  }
+  void OnPaint(CefRefPtr<CefBrowser>, PaintElementType type, const RectList&, const void* pixels, int w, int h) override {
+    if (memory_paint) {
+      ++frames;
+      if (SkipPaint()) return;
+      const auto begin = std::chrono::steady_clock::now();
+      Painted(type, menu_presenter.Upload(type == PET_VIEW ? MenuPresenter::kView : MenuPresenter::kPopup, pixels, w, h), begin);
+      return;
+    }
     ++errors; std::fprintf(stderr, "QRAZY required accelerated rendering missing; CPU paint rejected\n"); closing = true;
   }
   void OnAcceleratedPaint(CefRefPtr<CefBrowser>, PaintElementType type, const RectList&, const CefAcceleratedPaintInfo& info) override {
     ++frames;
+    if (SkipPaint()) return;
     const auto begin = std::chrono::steady_clock::now();
-    if ((type==PET_VIEW ? view : popup).Copy(info)) { ++copies; dirty=true; }
-    else { ++errors; Release("graphics-error"); closing = true; }
-    copy_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-begin).count();
+    bool ok = info.plane_count == 1 && (info.format == CEF_COLOR_TYPE_RGBA_8888 || info.format == CEF_COLOR_TYPE_BGRA_8888) &&
+      info.planes[0].offset <= INT32_MAX && info.planes[0].stride <= INT32_MAX;
+    if (ok) {
+      const auto& p = info.planes[0];
+      const auto& r = info.extra.visible_rect;
+      ok = menu_presenter.Import(type == PET_VIEW ? MenuPresenter::kView : MenuPresenter::kPopup,
+        {p.fd, static_cast<uint32_t>(p.offset), p.stride, info.modifier, info.format == CEF_COLOR_TYPE_BGRA_8888,
+         info.extra.coded_size.width, info.extra.coded_size.height, {r.x, r.y, r.width, r.height}});
+    }
+    Painted(type, ok, begin);
   }
-  bool Draw() {
-    if (!dirty) return false;
-    dirty=false;
-    if (!view.Draw(nullptr,true)) { ++errors; return false; }
-    if (popup_visible) popup.Draw(&popup_rect,true);
+  std::string logged_sizes; /* picture and window size, logged on change: a mismatch looks blurred */
+  MenuPresenter::Result Draw() {
+    int w = 0, h = 0, pw = 0, ph = 0; SDL_GetWindowSize(window, &w, &h); SDL_GetWindowSizeInPixels(window, &pw, &ph);
+    const MenuPresenter::Rect area{popup_rect.x, popup_rect.y, popup_rect.width, popup_rect.height}; /* view coordinates are window pixels */
+    const auto result = menu_presenter.Present(MenuPresenter::kView, popup_visible ? &area : nullptr);
+    int vw = 0, vh = 0; menu_presenter.Size(MenuPresenter::kView, vw, vh);
+    const std::string sizes = "picture=" + std::to_string(vw) + "x" + std::to_string(vh) + " window=" + std::to_string(pw) + "x" + std::to_string(ph) +
+      " logical=" + std::to_string(w) + "x" + std::to_string(h) + " scale=" + std::to_string(SDL_GetWindowDisplayScale(window));
+    if (result == MenuPresenter::Result::Shown && sizes != logged_sizes) { logged_sizes = sizes; std::fprintf(stderr, "QRAZY menu-picture %s\n", sizes.c_str()); }
+    if (result == MenuPresenter::Result::Shown) dirty = false;
+    /* A picture of the wrong size is stretched (blurred): tell Chromium the size and scale again, at most twice a second. */
+    if (result == MenuPresenter::Result::Shown && !menu_presenter.Fits(MenuPresenter::kView) && SDL_GetTicks() >= scale_retry_at) { scale_retry_at = SDL_GetTicks() + 500; SyncScale(); }
+    return result;
+  }
+  /* The native cards are drawn once per change, not every loop pass. */
+  std::vector<uint32_t> card_pixels;
+  std::string card_key;
+  bool card_dirty = false;
+  MenuPresenter::Result DrawCard(const char* title, const char* action, bool confirmation) {
+    int w = 0, h = 0, lw = 0, lh = 0; SDL_GetWindowSizeInPixels(window, &w, &h); SDL_GetWindowSize(window, &lw, &lh);
+    if (w <= 0 || h <= 0) return MenuPresenter::Result::Skipped;
+    const std::string key = std::string(title) + '|' + action + '|' + (confirmation ? '1' : '0') + '|' + std::to_string(w) + 'x' + std::to_string(h);
+    if (key != card_key) {
+      card_pixels.resize(static_cast<size_t>(w) * h);
+      RecoveryCard(card_pixels.data(), w, h, lw, lh, title, action, confirmation);
+      if (!menu_presenter.Upload(MenuPresenter::kCard, card_pixels.data(), w, h)) return MenuPresenter::Result::Failed;
+      card_key = key; card_dirty = true;
+    }
+    if (!card_dirty && menu_presenter.HasSurface()) return MenuPresenter::Result::Skipped;
+    const auto result = menu_presenter.Present(MenuPresenter::kCard);
+    if (result == MenuPresenter::Result::Shown) card_dirty = false;
+    return result;
+  }
+  /* Everything the page was not told while the match had the window. */
+  void BackFromMatch() {
+    held_keys.clear();
+    int count = 0; const bool* keys = SDL_GetKeyboardState(&count);
+    for (int i = 0; i < count; ++i) if (keys[i]) held_keys.push_back(static_cast<SDL_Scancode>(i));
+    const bool focused = !hidden_check && SDL_GetKeyboardFocus() == window;
+    if (focused) SDL_StartTextInput(window);
+    page_stale = true; stale_deadline = SDL_GetTicks() + 100; skipped_paints = 0;
+    return_started = SDL_GetTicks(); dirty = true; card_dirty = true;
+    if (!browser) return;
+    auto host = browser->GetHost();
+    SyncScale(); host->SetFocus(focused);
+    host->SetAudioMuted(!focused || recovering || loading);
+    FullscreenState();
+    auto data = Dict(); data->SetString("type", "focus"); data->SetBool("focused", focused); Send(data);
+    PacingKick("menu-return");
+  }
+  /* Keys already down when the menu came back (Esc): the page never saw them go down. */
+  std::vector<SDL_Scancode> held_keys;
+  bool SwallowKey(const SDL_KeyboardEvent& e) {
+    auto it = std::find(held_keys.begin(), held_keys.end(), e.scancode);
+    if (it == held_keys.end()) return false;
+    if (e.type == SDL_EVENT_KEY_DOWN && !e.repeat) { held_keys.erase(it); return false; }
+    if (e.type == SDL_EVENT_KEY_UP) held_keys.erase(it);
     return true;
   }
  private:
@@ -1030,7 +1047,7 @@ void Keyboard(Client* client, const SDL_KeyboardEvent& event) {
   }
   if(client->recovering){if(down&&!event.repeat&&event.scancode==SDL_SCANCODE_R)client->Retry();return;}
   if(client->loading)return;
-  if(down&&!event.repeat&&(event.mod&SDL_KMOD_CTRL)&&!(event.mod&(SDL_KMOD_ALT|SDL_KMOD_GUI))&&!captured&&SDL_GetKeyboardFocus()==window) {
+  if(down&&!event.repeat&&(event.mod&SDL_KMOD_CTRL)&&!(event.mod&(SDL_KMOD_ALT|SDL_KMOD_GUI))&&!captured&&PageFocused()) {
     if(event.scancode==SDL_SCANCODE_V){char* text=SDL_GetClipboardText();if(text){if(strlen(text)<=1048576)client->browser->GetHost()->ImeCommitText(text,CefRange(UINT32_MAX,UINT32_MAX),0);SDL_free(text);}return;}
     if(event.scancode==SDL_SCANCODE_C||event.scancode==SDL_SCANCODE_X){if(!client->selection.empty())SDL_SetClipboardText(client->selection.c_str());if(event.scancode==SDL_SCANCODE_X)client->browser->GetMainFrame()->Cut();return;}
   }
@@ -1065,8 +1082,9 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
   setenv("MESA_DISK_CACHE_MULTI_FILE", "false", 1);
   setenv("MESA_DISK_CACHE_DATABASE", "false", 1);
   setenv("MESA_DISK_CACHE_SINGLE_FILE", "false", 1);
+  for (int i=1;i<argc;++i) if (std::string_view(argv[i]) == "--localhost") localhost_launch = true;
   auto cache_root=getenv("QRAZY_ROOT")?std::filesystem::path(getenv("QRAZY_ROOT")):executable.parent_path();
-  setenv("XDG_CACHE_HOME", (cache_root / kProfileName / "cache-graphics").c_str(), 1);
+  setenv("XDG_CACHE_HOME", (cache_root / ProfileName() / "cache-graphics").c_str(), 1);
 #ifdef QRAZY_NATIVE_VULKAN
   if (argc == 2 && std::string_view(argv[1]) == "--native-core-check") {
     if (tc_prepare_core()) return 0;
@@ -1108,19 +1126,21 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
     }
     if (RateForRefresh(0) || RateForRefresh(-1) || RateForRefresh(std::numeric_limits<double>::infinity()) ||
         RateForRefresh(std::numeric_limits<double>::quiet_NaN())) return 24;
-    #ifdef QRAZY_LOCALHOST_SMOKE
-    const char* good[]={kOrigin,"http://localhost:5173/path?query=1"};
-    const char* bad[]={"https://qrazy-game.onrender.com/","http://localhost/","http://localhost:5174/","http://localhost.evil.example:5173/","http://user@localhost:5173/","http://127.0.0.1:5173/"};
-    #else
-    const char* good[]={kOrigin,"https://qrazy-game.onrender.com/path?query=1","https://qrazy-game.onrender.com:443/"};
-    const char* bad[]={"http://qrazy-game.onrender.com/","https://qrazy-game.onrender.com.evil.example/","https://evil.example/?q=https://qrazy-game.onrender.com/","https://user@qrazy-game.onrender.com/","https://qrazy-game.onrender.com:444/","blob:https://qrazy-game.onrender.com/test","http://localhost:5173/","file:///tmp/test.html","https://qrazy-game.onrender.com./"};
-    #endif
+    std::vector<const char*> good, bad;
+    if (Localhost()) {
+      good={Origin(),"http://localhost:5173/path?query=1"};
+      bad={"https://qrazy-game.onrender.com/","http://localhost/","http://localhost:5174/","http://localhost.evil.example:5173/","http://user@localhost:5173/","http://127.0.0.1:5173/"};
+    } else {
+      good={Origin(),"https://qrazy-game.onrender.com/path?query=1","https://qrazy-game.onrender.com:443/"};
+      bad={"http://qrazy-game.onrender.com/","https://qrazy-game.onrender.com.evil.example/","https://evil.example/?q=https://qrazy-game.onrender.com/","https://user@qrazy-game.onrender.com/","https://qrazy-game.onrender.com:444/","blob:https://qrazy-game.onrender.com/test","http://localhost:5173/","file:///tmp/test.html","https://qrazy-game.onrender.com./"};
+    }
     for(auto url:good) if(!Trusted(url)) return 20;
     for(auto url:bad) if(Trusted(url)) return 21;
     std::fprintf(stderr,"POLICY trusted-origin cases passed (no SDL or browser initialization)\n"); return 0;
   }
   for (int i=1;i<argc;++i) {
     if (std::string(argv[i]) == "--background-check") hidden_check = true;
+    else if (std::string(argv[i]) == "--localhost") continue;
     else { std::fprintf(stderr, "QRAZY unknown browser-process argument rejected: %s\n", argv[i]); return 3; }
   }
   auto profile_root=executable;
@@ -1132,7 +1152,7 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
     if(!ec&&std::filesystem::is_directory(candidate))profile_root=candidate;
     else { std::fprintf(stderr,"QRAZY invalid isolated root\n");return 4; }
   }
-  prototype_profile=profile_root/kProfileName;
+  prototype_profile=profile_root/ProfileName();
   std::error_code profile_error;std::filesystem::create_directories(prototype_profile,profile_error);
   if(profile_error||std::filesystem::is_symlink(prototype_profile)){std::fprintf(stderr,"QRAZY unsafe/unavailable profile directory\n");return 4;}
   chmod(prototype_profile.c_str(),0700);signal(SIGPIPE,SIG_IGN);
@@ -1140,11 +1160,7 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
   if(!profile_lock.Acquire(prototype_profile)){std::fprintf(stderr,"QRAZY profile already in use or unavailable; close its existing client before relaunching\n");return 4;}
 #ifdef QRAZY_NATIVE_VULKAN
   struct CoreUpdateWait { ~CoreUpdateWait() { tc_core_wait(); } } core_update_wait;
-#if defined(QRAZY_LOCALHOST_SMOKE)
-  constexpr bool core_staging = true;
-#else
-  constexpr bool core_staging = false;
-#endif
+  const bool core_staging = Localhost();
   tc_core_prepare((prototype_profile/"core-updates-v11").string().c_str(), !hidden_check, core_staging);
   if (!tc_prepare_core()) {
     char reason[512] = "Verified native core unavailable";
@@ -1172,26 +1188,21 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
   SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
   SDL_SetHint(SDL_HINT_APP_ID, "qrazy-sdl-cef");
   if (!SDL_Init(SDL_INIT_VIDEO)) return 4;
-  SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES); SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
-  auto flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | (hidden_check ? SDL_WINDOW_HIDDEN : 0);
+  auto flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | (hidden_check ? SDL_WINDOW_HIDDEN : 0);
   window = SDL_CreateWindow(installed_title.c_str(), 1280, 800, flags);
-  if (!window || !(glcontext = SDL_GL_CreateContext(window))) { std::fprintf(stderr, "QRAZY SDL: %s\n", SDL_GetError()); return 5; }
+  if (!window) { std::fprintf(stderr, "QRAZY SDL: %s\n", SDL_GetError()); return 5; }
   if(!hidden_check)saved_window.Restore();
   render_rate = DisplayRenderRate();
   if (!render_rate) { std::fprintf(stderr, "QRAZY display refresh unavailable; refusing arbitrary FPS fallback\n"); return 5; }
-  if (!hidden_check) {
-    SDL_StartTextInput(window);
-    int interval = 0; const int wanted = pacing.SwapInterval(); /* VSync stays on unless VSync-off pacing is active */
-    if (!SDL_GL_SetSwapInterval(wanted) || !SDL_GL_GetSwapInterval(&interval) || interval != wanted) {
-      std::fprintf(stderr, "QRAZY VSync swap interval %d unavailable: %s\n", wanted, SDL_GetError());
-      if (wanted == 1 || !SDL_GL_SetSwapInterval(1) || !SDL_GL_GetSwapInterval(&interval) || interval != 1) return 5;
-      pacing_clock.Stop(); pacing.active = false; /* run with VSync on this time */
-    }
-    std::fprintf(stderr, "QRAZY SDL swap interval=%d (presentation timing unmeasured)\n", interval);
-  }
-  std::fprintf(stderr, "QRAZY SDL=%s version=%d hidden=%d renderer=%s\n", SDL_GetCurrentVideoDriver(), SDL_GetVersion(), hidden_check, glGetString(GL_RENDERER));
-  const auto renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
-  amd_mesa_renderer = renderer && std::strstr(renderer, "radeonsi");
+  if (!menu_presenter.Init(window, !pacing.active)) return 5;
+  if (!hidden_check) SDL_StartTextInput(window);
+#ifdef QRAZY_NATIVE_VULKAN
+  native_view.SetWindowTaker([] { menu_presenter.Release(); });
+#endif
+  std::fprintf(stderr, "QRAZY SDL=%s version=%d hidden=%d renderer=%s vsync=%d\n", SDL_GetCurrentVideoDriver(), SDL_GetVersion(), hidden_check, menu_presenter.DeviceName(), !pacing.active);
+  amd_mesa_renderer = menu_presenter.AmdGpu();
+  memory_paint = menu_presenter.NvidiaDriver();
+  std::fprintf(stderr, "QRAZY memory-paint=%d dma-buf-import=%d\n", memory_paint, menu_presenter.CanImport());
   std::fprintf(stderr, "QRAZY graphics-candidate=gpu-sandbox-workaround-seq7 CEF-angle=%s GPU-sandbox=disabled renderer-sandbox=enabled software-rasterizer=disabled AMD-video-acceleration=%s AMD-ANGLE-async-cleanup=%s\n", amd_mesa_renderer ? "vulkan" : "gl-egl", amd_mesa_renderer ? "disabled" : "default", amd_mesa_renderer ? "disabled" : "default");
   CefSettings settings; settings.windowless_rendering_enabled = true; settings.no_sandbox = false; settings.command_line_args_disabled = true;
   CefString(&settings.root_cache_path) = prototype_profile.string();
@@ -1203,17 +1214,18 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
   int result = 0;
   {
     CefRefPtr<Client> client = new Client;
-    CefWindowInfo info; info.SetAsWindowless(0); info.shared_texture_enabled = true; info.external_begin_frame_enabled = pacing.active;
+    CefWindowInfo info; info.SetAsWindowless(0); info.shared_texture_enabled = !memory_paint; info.external_begin_frame_enabled = pacing.active;
     CefBrowserSettings bs; bs.windowless_frame_rate = pacing.active ? pacing.Target(render_rate) : render_rate; bs.background_color = CefColorSetARGB(255,0,0,0);
     auto preferences = CefDictionaryValue::Create();
     preferences->SetInt("desktopClock", QrazyDate::DesktopClock());
-    if (!CefBrowserHost::CreateBrowser(info, client, kOrigin, bs, preferences, nullptr)) return 7;
+    if (!CefBrowserHost::CreateBrowser(info, client, Origin(), bs, preferences, nullptr)) return 7;
     auto end = std::chrono::steady_clock::now() + std::chrono::seconds(25);
     auto inspect_at = std::chrono::steady_clock::now() + std::chrono::seconds(8);
     bool inspected=false;
     bool close_sent = false;
     auto last_present = std::chrono::steady_clock::now();
     auto refresh_at = std::chrono::steady_clock::now();
+    bool match_was_shown = false;
     while (!closed) {
       ++passes;
       const auto pump_begin=std::chrono::steady_clock::now();
@@ -1221,6 +1233,9 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
 #ifdef QRAZY_NATIVE_VULKAN
       if (client->browser) native_view.Pump(window, client->browser->GetMainFrame());
 #endif
+      /* Before this pass's events, so a key still held from the match never reaches the page. */
+      if (match_was_shown && !MatchShown()) client->BackFromMatch();
+      match_was_shown = MatchShown();
       pump_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-pump_begin).count();
       // Also catch refresh changes that do not move or resize the window.
       if (std::chrono::steady_clock::now() >= refresh_at) {
@@ -1242,8 +1257,18 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
         if (hidden_check) continue; // Never act on input, focus or cursor during background checks.
         if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) closing = true;
 #ifdef QRAZY_NATIVE_VULKAN
-        if (native_view.Event(event, closing)) continue;
+        if (native_view.Shown()) {
+          // The match has the window: its input goes there. The page is brought up to date on return.
+          if (SDL_GetWindowFromEvent(&event) == window) {
+            native_view.Event(window, event);
+            if (event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST) saved_window.Observe(); /* never per input event */
+          }
+          continue;
+        }
 #endif
+        if ((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) && client->SwallowKey(event.key)) continue;
+        if (event.type == SDL_EVENT_WINDOW_EXPOSED || event.type == SDL_EVENT_WINDOW_RESTORED || event.type == SDL_EVENT_WINDOW_SHOWN) client->dirty = client->card_dirty = true;
+        if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) client->dirty = true;
         if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST || event.type == SDL_EVENT_WINDOW_MINIMIZED) {
           client->ConfirmInstall(false);
           if (client->browser) { client->browser->GetHost()->SetFocus(false); client->browser->GetHost()->SetAudioMuted(true); }
@@ -1256,11 +1281,11 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
           auto data=Dict(); data->SetString("type","focus"); data->SetBool("focused",true); client->Send(data);
         }
         if (event.type == SDL_EVENT_WINDOW_RESIZED || event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
-          if (client->browser) { client->browser->GetHost()->NotifyScreenInfoChanged(); /* a fractional scale can change the pixel size without a scale event, leaving CEF rendering at the old scale (blurry) */ client->browser->GetHost()->WasResized(); }
+          if (client->browser) { client->SyncScale(); /* a fractional scale can change the pixel size without a scale event */ }
         }
         if(event.type==SDL_EVENT_WINDOW_MOVED||event.type==SDL_EVENT_WINDOW_RESIZED||event.type==SDL_EVENT_WINDOW_MAXIMIZED||event.type==SDL_EVENT_WINDOW_RESTORED||event.type==SDL_EVENT_WINDOW_ENTER_FULLSCREEN||event.type==SDL_EVENT_WINDOW_LEAVE_FULLSCREEN)saved_window.Observe();
-        if((event.type==SDL_EVENT_WINDOW_MAXIMIZED||event.type==SDL_EVENT_WINDOW_RESTORED||event.type==SDL_EVENT_WINDOW_ENTER_FULLSCREEN||event.type==SDL_EVENT_WINDOW_LEAVE_FULLSCREEN)&&client->browser){client->browser->GetHost()->NotifyScreenInfoChanged();client->browser->GetHost()->WasResized();}
-        if(event.type==SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED||event.type==SDL_EVENT_WINDOW_DISPLAY_CHANGED){if(client->browser){client->browser->GetHost()->NotifyScreenInfoChanged();client->browser->GetHost()->WasResized();}}
+        if((event.type==SDL_EVENT_WINDOW_MAXIMIZED||event.type==SDL_EVENT_WINDOW_RESTORED||event.type==SDL_EVENT_WINDOW_ENTER_FULLSCREEN||event.type==SDL_EVENT_WINDOW_LEAVE_FULLSCREEN)&&client->browser){client->SyncScale();}
+        if(event.type==SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED||event.type==SDL_EVENT_WINDOW_DISPLAY_CHANGED){if(client->browser){client->SyncScale();}}
         if(event.type==SDL_EVENT_TEXT_EDITING&&client->browser&&!captured&&!client->recovering&&!client->loading) {
           CefString text(event.edit.text);auto utf16=text.ToString16();
           auto index=[&](int points){size_t n=0;for(int i=0;i<std::max(0,points)&&n<utf16.size();++i){char16_t c=utf16[n++];if(c>=0xd800&&c<=0xdbff&&n<utf16.size()&&utf16[n]>=0xdc00&&utf16[n]<=0xdfff)++n;}return static_cast<uint32_t>(n);};
@@ -1301,10 +1326,10 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
         }
         if (event.type == SDL_EVENT_MOUSE_MOTION && client->browser) {
           if (captured) client->Motion(event.motion);
-          else { CefMouseEvent mouse; mouse.x=static_cast<int>(event.motion.x); mouse.y=static_cast<int>(event.motion.y); mouse.modifiers=MouseModifiers(); client->browser->GetHost()->SendMouseMoveEvent(mouse,false); }
+          else { CefMouseEvent mouse = PageMouse(event.motion.x, event.motion.y); mouse.modifiers=MouseModifiers(); client->browser->GetHost()->SendMouseMoveEvent(mouse,false); }
         }
         if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) && client->browser) {
-          CefMouseEvent mouse; mouse.x=static_cast<int>(event.button.x); mouse.y=static_cast<int>(event.button.y); mouse.modifiers=MouseModifiers();
+          CefMouseEvent mouse = PageMouse(event.button.x, event.button.y); mouse.modifiers=MouseModifiers();
           if (event.button.button <= SDL_BUTTON_RIGHT) {
             auto button=event.button.button==SDL_BUTTON_LEFT ? MBT_LEFT : event.button.button==SDL_BUTTON_RIGHT ? MBT_RIGHT : MBT_MIDDLE;
             client->browser->GetHost()->SendMouseClickEvent(mouse,button,event.type==SDL_EVENT_MOUSE_BUTTON_UP,std::clamp<int>(event.button.clicks,1,2));
@@ -1317,48 +1342,52 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
           }
         }
         if (event.type == SDL_EVENT_MOUSE_WHEEL && client->browser) {
-          CefMouseEvent mouse; mouse.x=static_cast<int>(event.wheel.mouse_x); mouse.y=static_cast<int>(event.wheel.mouse_y); mouse.modifiers=MouseModifiers()&~static_cast<uint32_t>(EVENTFLAG_CONTROL_DOWN);
-          float sign=event.wheel.direction==SDL_MOUSEWHEEL_FLIPPED ? -1.f : 1.f;
+          CefMouseEvent mouse = PageMouse(event.wheel.mouse_x, event.wheel.mouse_y); mouse.modifiers=MouseModifiers()&~static_cast<uint32_t>(EVENTFLAG_CONTROL_DOWN);
+          float sign=(event.wheel.direction==SDL_MOUSEWHEEL_FLIPPED ? -1.f : 1.f)*PageScale(); /* wheel distances are view pixels too */
           client->browser->GetHost()->SendMouseWheelEvent(mouse,static_cast<int>(client->wheel_x+=120*event.wheel.x*sign),static_cast<int>(client->wheel_y+=120*event.wheel.y*sign));
           client->wheel_x-=static_cast<int>(client->wheel_x);client->wheel_y-=static_cast<int>(client->wheel_y);
         }
       }
       client->FlushMotion();
       if (closing && client->browser && !close_sent) { client->Release("close"); client->browser->GetHost()->CloseBrowser(true); close_sent=true; }
-      bool native_card=!hidden_check&&(client->install_confirmation||client->recovering||client->loading);
-      if(client->install_confirmation)RecoveryCard("INSTALL VERIFIED UPDATE","QRAZY WILL CLOSE. REOPEN MANUALLY",true);
-      else if(native_card){
-        char status[160];auto now=SDL_GetTicks();
-        if(server_retry.expired)std::snprintf(status,sizeof(status),"RETRIES STOPPED AFTER 5 MINUTES");
-        else if(server_retry.active&&!server_retry.pending)std::snprintf(status,sizeof(status),"ATTEMPT %u - RETRY IN %u SECONDS",server_retry.attempt,server_retry.Countdown(now));
-        else std::snprintf(status,sizeof(status),"ATTEMPT %u - PLEASE WAIT",server_retry.attempt);
-        RecoveryCard(client->recovering?"GAME CONNECTION FAILED":"CONNECTING TO GAME",status);
-      }
+#ifdef QRAZY_NATIVE_VULKAN
+      const bool window_free = native_view.WindowFree(); /* the match releases its surface a moment after the menu opens */
+#else
+      const bool window_free = true;
+#endif
+      const bool native_card=!hidden_check&&(client->install_confirmation||client->recovering||client->loading);
       /* Level 2: present at most once per the player's own frame period; newer frames replace older ones while waiting. Not with VSync on: the display already paces presentation and the limiter would only skip frames. */
       const auto present_now=std::chrono::steady_clock::now();
       const int present_rate=pacing.Target(render_rate);
       const auto present_period=std::chrono::nanoseconds(1000000000ll/std::clamp(present_rate,30,10000));
       const bool present_due=!pacing.active||present_now-last_present>=present_period*9/10;
-#ifdef QRAZY_NATIVE_VULKAN
-      const bool show_page = !native_view.Shown() || native_view.NeedsPage();
-      if (native_view.NeedsPage()) client->dirty = true;
-#else
-      const bool show_page = true;
-#endif
-      if (show_page && (native_card || (present_due && client->Draw()))) {
+      /* Back from a match: keep its last frame up until a fresh menu picture of the window's size arrives, 100 ms at most. */
+      const bool awaiting_page = SDL_GetTicks() < client->stale_deadline && (client->page_stale || !menu_presenter.Fits(MenuPresenter::kView));
+      auto shown = MenuPresenter::Result::Skipped;
+      auto begin = std::chrono::steady_clock::now();
+      if (window_free && !hidden_check) {
+        if (client->install_confirmation) shown = client->DrawCard("INSTALL VERIFIED UPDATE","QRAZY WILL CLOSE. REOPEN MANUALLY",true);
+        else if (native_card) {
+          char status[160];auto now=SDL_GetTicks();
+          if(server_retry.expired)std::snprintf(status,sizeof(status),"RETRIES STOPPED AFTER 5 MINUTES");
+          else if(server_retry.active&&!server_retry.pending)std::snprintf(status,sizeof(status),"ATTEMPT %u - RETRY IN %u SECONDS",server_retry.attempt,server_retry.Countdown(now));
+          else std::snprintf(status,sizeof(status),"ATTEMPT %u - PLEASE WAIT",server_retry.attempt);
+          shown = client->DrawCard(client->recovering?"GAME CONNECTION FAILED":"CONNECTING TO GAME",status,false);
+        } else {
+          if (!client->card_key.empty()) { client->card_key.clear(); client->dirty = true; } /* a card just closed: bring the page back */
+          if (present_due && !awaiting_page && (client->dirty || !menu_presenter.HasSurface())) shown = client->Draw();
+        }
+      }
+      if (shown == MenuPresenter::Result::Failed) {
+        ++errors; client->Release("presentation-error"); closing=true;
+      } else if (shown == MenuPresenter::Result::Shown) {
+        swap_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
         last_present=present_now;
-        ++presentations;
-        if (!hidden_check) {
-          auto begin=std::chrono::steady_clock::now();
-          if (!SDL_GL_SwapWindow(window)) {
-            ++errors; client->Release("presentation-error"); closing=true;
-            std::fprintf(stderr, "QRAZY SDL swap failed: %s\n", SDL_GetError());
-          }
-          swap_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
-          if(errors==0){++client->presentation_count;client->NotePresent();}
-#ifdef QRAZY_NATIVE_VULKAN
-          native_view.PagePresented(window);
-#endif
+        ++presentations;++client->presentation_count;client->NotePresent();
+        if (client->return_started) {
+          std::fprintf(stderr, "QRAZY menu-return wait-ms=%llu fresh=%d\n",
+            static_cast<unsigned long long>(SDL_GetTicks() - client->return_started), !client->page_stale);
+          client->return_started = 0;
         }
       }
       client->PresentationTick();
@@ -1366,16 +1395,27 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
       if(pacing.active)pacing_clock.Wait(std::chrono::microseconds(250));
       else SDL_Delay(1);
     }
+    /* Leave the screen at once; saving and shutting Chromium down takes a while. */
+    const Uint64 quit_at = SDL_GetTicks();
+    auto quit_step = [quit_at](const char* step) { std::fprintf(stderr, "QRAZY quit %s at-ms=%llu\n", step, static_cast<unsigned long long>(SDL_GetTicks() - quit_at)); };
+    quit_step("begin");
 #ifdef QRAZY_NATIVE_VULKAN
     native_view.Stop(window);
-    native_view.ShutdownHub();
+    quit_step("match-stopped");
 #endif
-    desktop_worker.Reset();if(!hidden_check){saved_window.Observe();saved_window.Save();}
+    menu_presenter.Release();
+    if (!hidden_check) { saved_window.Observe(); SDL_HideWindow(window); SDL_SyncWindow(window); }
+#ifdef QRAZY_NATIVE_VULKAN
+    native_view.ShutdownHub();
+    quit_step("hub-closed");
+#endif
+    desktop_worker.Reset();if(!hidden_check)saved_window.Save();
     CefRefPtr<CookieFlushed> flushed=new CookieFlushed;
     bool requested=CefCookieManager::GetGlobalManager(nullptr)->FlushStore(flushed);
     auto flush_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
     while(requested&&!flushed->done&&std::chrono::steady_clock::now()<flush_deadline){CefDoMessageLoopWork();SDL_Delay(1);}
     std::fprintf(stderr,"QRAZY cookie flush completed=%d; Chromium shutdown follows\n",flushed->done);
+    quit_step("cookies-saved");
     if (client->cursor) { SDL_SetCursor(SDL_GetDefaultCursor()); SDL_DestroyCursor(client->cursor); client->cursor=nullptr; }
     std::fprintf(stderr, "QRAZY result frames=%d copies=%d draws=%d errors=%d copy-total-ms=%.3f swap-total-ms=%.3f hidden=%d\n",frames,copies,presentations,errors,copy_ms,swap_ms,hidden_check);
     result = errors || (hidden_check && !frames) ||
@@ -1384,8 +1424,10 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
       std::fprintf(stderr,"QRAZY offline action refused: cookie flush failed or timed out; runtime unchanged\n");
   }
   pacing_clock.Stop();
-  CefShutdown(); app=nullptr; SDL_GL_DestroyContext(glcontext); SDL_DestroyWindow(window); SDL_Quit();
-  desktop_worker.Stop();
+  const Uint64 shutdown_at = SDL_GetTicks();
+  auto shutdown_step = [shutdown_at](const char* step) { std::fprintf(stderr, "QRAZY quit %s after-loop-ms=%llu\n", step, static_cast<unsigned long long>(SDL_GetTicks() - shutdown_at)); };
+  CefShutdown(); shutdown_step("chromium-closed"); app=nullptr; menu_presenter.Shutdown(); SDL_DestroyWindow(window); SDL_Quit();
+  desktop_worker.Stop(); std::fprintf(stderr, "QRAZY quit worker-stopped\n");
   if(result==0)pacing.MarkClean(); /* anything else leaves the marker, which switches the experiment off next start */
   if(result==0&&!close_action.empty())return 42; // Launcher installs only after this orderly, flushed shutdown.
   return result;

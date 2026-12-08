@@ -89,6 +89,11 @@ void buildSwapchain(const Context& c, Swapchain& s, int w, int h, PresentMode pm
 void destroySwapchain(const Context& c, Swapchain& s);
 void destroyMatchGraphics(Context& c, Swapchain& s);
 void destroyContext(Context& c);
+#if !defined(NC_WINDOWS)
+// An embedding host with one window: give its surface up while the host draws there, and take it back (then buildSwapchain).
+void releaseSurface(Context& c, Swapchain& s);
+void acquireSurface(Context& c, void* nativeWindow);
+#endif
 // clearColour false: the pass keeps what the scene pass left in the image (PRESENT_SRC) and draws over it. Both variants are compatible.
 VkRenderPass makeScreenRenderPass(const Context& c, VkFormat colour, bool clearColour);
 

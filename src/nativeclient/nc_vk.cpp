@@ -51,6 +51,11 @@ void fatal(const char* fmt, ...) {
 }
 
 static PFN_vkGetInstanceProcAddr pGIPA = nullptr;
+#if !defined(NC_WINDOWS)
+// One instance for the whole process. NVIDIA's Wayland driver crashes the next surface call of any other instance in the
+// process after one is destroyed, and an embedding host draws its menu with its own instance.
+static VkInstance g_keptInstance = VK_NULL_HANDLE;
+#endif
 
 bool loadLoader() {
 #if defined(NC_WINDOWS)
@@ -91,9 +96,15 @@ bool createContext(Context& c, void* nativeWindow, void* nativeInstance) {
 #endif
   VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO}; app.apiVersion = VK_API_VERSION_1_0; app.pApplicationName = "qrazy-native";
   VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; ici.pApplicationInfo = &app; ici.enabledExtensionCount = iextCount; ici.ppEnabledExtensionNames = iext;
-  { const VkResult r = vkCreateInstance(&ici, nullptr, &c.inst);
+#if !defined(NC_WINDOWS)
+  c.inst = g_keptInstance;
+#endif
+  if (!c.inst) { const VkResult r = vkCreateInstance(&ici, nullptr, &c.inst);
     if (r == VK_ERROR_INCOMPATIBLE_DRIVER) fatal("No Vulkan graphics driver was found on this computer.");
     if (r != VK_SUCCESS) fatal("Vulkan could not start (error %d).", (int)r); }
+#if !defined(NC_WINDOWS)
+  g_keptInstance = c.inst;
+#endif
 #define NC_LOADI(n) if (!n) n = (PFN_##n)pGIPA(c.inst, #n);
   NC_VK_FUNCS(NC_LOADI)
 #undef NC_LOADI
@@ -278,11 +289,27 @@ void destroyMatchGraphics(Context& c, Swapchain& s) {
   }
   destroyContext(c);
 }
+#if !defined(NC_WINDOWS)
+void releaseSurface(Context& c, Swapchain& s) {
+  NC_CK(vkDeviceWaitIdle(c.dev));
+  const uint32_t generation = s.generation;   // keeps counting up, so framebuffers made on the old views are seen as stale
+  destroySwapchain(c, s); s.generation = generation;
+  vkDestroySurfaceKHR(c.inst, c.surf, nullptr); c.surf = VK_NULL_HANDLE;
+}
+void acquireSurface(Context& c, void* nativeWindow) {
+  if (!SDL_Vulkan_CreateSurface((SDL_Window*)nativeWindow, c.inst, nullptr, &c.surf)) fatal("Vulkan surface: %s", SDL_GetError());
+  VkBool32 ok = VK_FALSE; NC_CK(vkGetPhysicalDeviceSurfaceSupportKHR(c.pd, c.qfam, c.surf, &ok));
+  if (!ok) fatal("The GPU can no longer present to this window (Vulkan).");
+}
+#endif
 void destroyContext(Context& c) {
   if (c.dev) vkDeviceWaitIdle(c.dev);
   if (c.surf) vkDestroySurfaceKHR(c.inst, c.surf, nullptr); c.surf = VK_NULL_HANDLE;
   if (c.dev) { destroyTrackedResources(c.dev); vkDestroyDevice(c.dev, nullptr); } c.dev = VK_NULL_HANDLE;
-  if (c.inst) vkDestroyInstance(c.inst, nullptr); c.inst = VK_NULL_HANDLE;
+#if defined(NC_WINDOWS)
+  if (c.inst) vkDestroyInstance(c.inst, nullptr);
+#endif
+  c.inst = VK_NULL_HANDLE;   // Linux: the instance is kept, see g_keptInstance
 }
 
 void buildSwapchain(const Context& c, Swapchain& s, int w, int h, PresentMode pm, VkRenderPass renderPass) {

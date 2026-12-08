@@ -3,9 +3,9 @@
 #include "../native_hub.h"
 #include "nc_app.h"
 #include "nc_sha256.h"
-#include <SDL3/SDL_vulkan.h>
 
-// nc_embed owns the render thread. The host owns the Wayland window and SDL events.
+// nc_embed owns the render thread. The host owns the one Wayland window and SDL events; the window's Vulkan
+// surface belongs to the match while it is shown and to the menu presenter otherwise.
 bool tc_prepare_core();
 void tc_core_prepare(const char* cacheDir, bool fetch, bool staging);
 void tc_core_wait();
@@ -32,24 +32,11 @@ inline constexpr struct Binding {
 };
 
 class View {
-  SDL_Window* surface_ = nullptr;
+  bool running_ = false;
   bool shown_ = false;
   bool started_ = false;
-  bool captured_ = false;
-  bool text_ = false;
   Uint64 next_pose_ = 0;
-  // A Wayland window is on screen only once it has a frame. The outgoing window
-  // stays up until the incoming one has presented, so there is never none.
-  SDL_Window* retired_ = nullptr;   // a stopped match's window, kept until the page is back
-  bool native_pending_ = false;
-  bool had_focus_ = false;
-  bool page_ready_ = false;
-  bool native_ready_ = false;
-  bool handoff_wait_logged_ = false;
-  Uint64 handoff_started_ = 0;
-  Uint64 handoff_raise_at_ = 0;
-  int page_swaps_ = 0;
-  uint32_t present_base_ = 0;
+  void (*take_window_)() = nullptr;   // releases the menu presenter's surface
   std::string command_;
   std::vector<std::string> held_;
   std::atomic<bool> menu_{false};
@@ -103,93 +90,23 @@ class View {
         CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString() + ")");
   }
 
-  void Show(SDL_Window* page, CefRefPtr<CefFrame> frame, bool visible) {
-    SDL_Window* outgoing = visible ? page : surface_;
-    had_focus_ = SDL_GetKeyboardFocus() == outgoing;
-    const bool fullscreen = (SDL_GetWindowFlags(outgoing) & SDL_WINDOW_FULLSCREEN) != 0;
+  void Show(SDL_Window* window, CefRefPtr<CefFrame> frame, bool visible) {
     shown_ = visible;
+    // Mouse and text input belong to whoever draws; each side sets up its own.
+    SDL_SetWindowRelativeMouseMode(window, false);
+    SDL_StopTextInput(window);
+    if (visible && take_window_) take_window_();   // before the match may create its surface
     tc_set_visible(visible);
-    if (!visible) {
-      SDL_SetWindowRelativeMouseMode(surface_, false);
-      SDL_StopTextInput(surface_);
-      captured_ = text_ = false;
-    }
-    SDL_Window* incoming = visible ? surface_ : page;
-    handoff_started_ = SDL_GetTicks();
-    handoff_wait_logged_ = false;
-    nc::logf("window: handoff to %s outgoing flags=0x%llx incoming flags=0x%llx focused=%d",
-      visible ? "game" : "menu", (unsigned long long)SDL_GetWindowFlags(outgoing),
-      (unsigned long long)SDL_GetWindowFlags(incoming), (int)had_focus_);
-    // The menu and native view are separate Wayland windows. Fullscreen can
-    // change while either one is hidden, so copy it at every handoff.
-    if (((SDL_GetWindowFlags(incoming) & SDL_WINDOW_FULLSCREEN) != 0) != fullscreen &&
-        !SDL_SetWindowFullscreen(incoming, fullscreen))
-      nc::logf("window: could not synchronize fullscreen: %s", SDL_GetError());
-    // Otherwise the compositor picks the monitor of a newly shown window, often
-    // the one with the mouse. For fullscreen, SDL turns this into an output request.
-    if (const SDL_DisplayID display = fullscreen ? SDL_GetDisplayForWindow(outgoing) : 0) {
-      const int centered = SDL_WINDOWPOS_CENTERED_DISPLAY(display);
-      if (!SDL_SetWindowPosition(incoming, centered, centered))
-        nc::logf("window: could not keep the monitor: %s", SDL_GetError());
-    }
-    // SDL minimizes the other fullscreen window when one enters fullscreen, and
-    // SDL_ShowWindow replays that state on a window hidden while minimized.
-    // Wayland cannot unminimize a mapped window: clear it while hidden.
-    const SDL_WindowFlags stale = SDL_GetWindowFlags(incoming);
-    if (stale & SDL_WINDOW_MINIMIZED) {
-      if (!(stale & SDL_WINDOW_HIDDEN)) SDL_HideWindow(incoming);
-      SDL_RestoreWindow(incoming);
-      if (stale & SDL_WINDOW_MAXIMIZED) SDL_MaximizeWindow(incoming);
-    }
-    SDL_ShowWindow(incoming);
-    // SDL_ShowWindow already requests Wayland activation. Avoid issuing a
-    // second asynchronous request that could arrive after the next handoff.
-    handoff_raise_at_ = SDL_GetTicks();
-    native_pending_ = visible;
-    native_ready_ = page_ready_ = false;
-    if (visible) { page_swaps_ = 0; present_base_ = appPresentCount(); }
-    else page_swaps_ = 2;
+    nc::logf("window: handed to %s flags=0x%llx", visible ? "game" : "menu", (unsigned long long)SDL_GetWindowFlags(window));
     Script(frame, visible ? "window.__qtcOn=true" : "window.__qtcOn=false");
   }
 
  public:
   bool Shown() const { return shown_; }
-  bool HasKeyboardFocus() const { return shown_ && SDL_GetKeyboardFocus() == surface_; }
-  void SetFrameCap(int fps) { if (surface_) tc_set_frame_cap(fps); }
-  // The host must draw and swap the page even if CEF painted nothing new.
-  bool NeedsPage() const { return page_swaps_ > 0; }
-  void PagePresented(SDL_Window* page) {
-    if (!page_swaps_ || --page_swaps_) return;
-    if (shown_) return;
-    page_ready_ = true;
-    nc::logf("window: menu frames submitted; requesting focus=%d", (int)had_focus_);
-    FinishHandoff(page);
-  }
-
-  void FinishHandoff(SDL_Window* page) {
-    SDL_Window* incoming = shown_ ? surface_ : page;
-    if (!(shown_ ? native_ready_ : page_ready_) || !incoming) return;
-    if (had_focus_ && SDL_GetKeyboardFocus() != incoming) {
-      SDL_Window* outgoing = shown_ ? page : (surface_ ? surface_ : retired_);
-      const Uint64 now = SDL_GetTicks();
-      if (outgoing && SDL_GetKeyboardFocus() == outgoing && now - handoff_raise_at_ >= 250) {
-        SDL_RaiseWindow(incoming);
-        handoff_raise_at_ = now;
-      }
-      if (!handoff_wait_logged_ && SDL_GetTicks() - handoff_started_ >= 2000) {
-        handoff_wait_logged_ = true;
-        nc::logf("window: waiting for %s focus; incoming flags=0x%llx", shown_ ? "game" : "menu", (unsigned long long)SDL_GetWindowFlags(incoming));
-      }
-      return;
-    }
-    nc::logf("window: handoff to %s complete; incoming flags=0x%llx", shown_ ? "game" : "menu", (unsigned long long)SDL_GetWindowFlags(incoming));
-    if (shown_) { SDL_HideWindow(page); native_ready_ = false; }
-    else {
-      if (surface_) SDL_HideWindow(surface_);
-      if (retired_) { SDL_DestroyWindow(retired_); retired_ = nullptr; }
-      page_ready_ = false;
-    }
-  }
+  // False while the match renderer may still hold the window's surface.
+  bool WindowFree() const { return !shown_ && !appSurfaceHeld(); }
+  void SetWindowTaker(void (*take)()) { take_window_ = take; }
+  void SetFrameCap(int fps) { if (running_) tc_set_frame_cap(fps); }
 
   void InstallHub() {
     nc::appHub().setSink([](const nc::HubEvent& event) {
@@ -205,16 +122,11 @@ class View {
     hub_view_ = nullptr;
   }
 
-  void Stop(SDL_Window* page, CefRefPtr<CefFrame> frame = {}) {
-    if (!surface_) return;
-    if (shown_) Show(page, frame, false);
-    tc_stop();
-    if (retired_) SDL_DestroyWindow(retired_);
-    retired_ = nullptr;
-    if (page_swaps_ || page_ready_) retired_ = surface_;
-    else SDL_DestroyWindow(surface_);
-    native_pending_ = false;
-    surface_ = nullptr;
+  void Stop(SDL_Window* window, CefRefPtr<CefFrame> frame = {}) {
+    if (!running_) return;
+    if (shown_) Show(window, frame, false);
+    tc_stop();   // joins the render thread, which has then released the surface
+    running_ = false;
     started_ = false;
     command_.clear();
     held_.clear();
@@ -222,7 +134,7 @@ class View {
     instance_ = nullptr;
   }
 
-  void Message(SDL_Window* page, CefRefPtr<CefFrame> frame, const std::filesystem::path& profile,
+  void Message(SDL_Window* window, CefRefPtr<CefFrame> frame, const std::filesystem::path& profile,
       int operation, const std::string& payload, bool vsync, int cap) {
     if (operation == 1) { appSetBoard(payload); return; }
     if (operation == 2) { appSetSettings(payload); return; }
@@ -235,35 +147,26 @@ class View {
       State(frame, "refused", request.code, request.error);
       return;
     }
-    if (request.stop) { Stop(page, frame); return; }
+    if (request.stop) { Stop(window, frame); return; }
     if (request.resume) {
       if (started_ && !shown_) {
         for (const auto& pending : held_) appSimOp(pending);
         held_.clear();
-        Show(page, frame, true);
+        Show(window, frame, true);
       }
       return;
     }
     if (request.simop) {
       if (shown_ || request.soundfact || payload.find("\"runack\"") != std::string::npos) appSimOp(payload);
-      else if (surface_ && held_.size() < 256) held_.push_back(payload);
+      else if (running_ && held_.size() < 256) held_.push_back(payload);
       return;
     }
-    if (!request.start || (surface_ && command_ == request.cmdline)) return;
-    Stop(page, frame);
+    if (!request.start || (running_ && command_ == request.cmdline)) return;
+    Stop(window, frame);
     if (!tc_prepare_core()) {
       char reason[512] = "Verified native core unavailable";
       tc_take_error(reason, sizeof(reason));
       State(frame, "refused", "core", reason);
-      return;
-    }
-    int width, height;
-    SDL_GetWindowSize(page, &width, &height);
-    const auto flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY |
-        SDL_WINDOW_HIDDEN | (SDL_GetWindowFlags(page) & SDL_WINDOW_FULLSCREEN);
-    surface_ = SDL_CreateWindow("Qrazy", width, height, flags);
-    if (!surface_) {
-      State(frame, "refused", "unsupported", SDL_GetError());
       return;
     }
     instance_ = this;
@@ -282,58 +185,40 @@ class View {
     if (!SDL_WasInit(SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO))
       nc::logf("audio: SDL audio init failed: %s", SDL_GetError());
     const std::string args = command_ + (vsync ? " --pm fifo" : " --pm immediate --cap " + std::to_string(cap));
-    tc_start(surface_, args.c_str());
-    Show(page, frame, true);
+    running_ = true;
+    Show(window, frame, true);   // the menu lets go of the window before the match thread starts
+    tc_start(window, args.c_str());
   }
 
-  bool Event(const SDL_Event& event, bool& closing) {
-    if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED || event.type == SDL_EVENT_WINDOW_FOCUS_LOST ||
-        event.type == SDL_EVENT_WINDOW_MINIMIZED || event.type == SDL_EVENT_WINDOW_RESTORED ||
-        event.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || event.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) {
-      SDL_Window* w = SDL_GetWindowFromEvent(&event);
-      if (w == page_for_log_ || w == surface_)
-        nc::logf("window: %s event=%u flags=0x%llx", w == surface_ ? "game" : "menu", (unsigned)event.type, (unsigned long long)SDL_GetWindowFlags(w));
-    }
-    if (!surface_) return false;
-    const SDL_WindowID id = SDL_GetWindowID(surface_);
-    SDL_Window* event_window = SDL_GetWindowFromEvent(&event);
-    if (!event_window || SDL_GetWindowID(event_window) != id) {
-      // The page is still on screen while the first native frame is pending.
-      if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) closing = true;
-      return shown_ && event_window;
-    }
-    if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) closing = true;
+  // Input and window events while the match is shown.
+  void Event(SDL_Window* window, const SDL_Event& event) {
     if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
         event.key.scancode == SDL_SCANCODE_RETURN && (event.key.mod & SDL_KMOD_ALT)) {
-      SDL_SetWindowFullscreen(surface_, !(SDL_GetWindowFlags(surface_) & SDL_WINDOW_FULLSCREEN));
-      return true;
+      SDL_SetWindowFullscreen(window, !(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN));
+      return;
     }
-    if (shown_) {
-      if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT && !captured_) {
-        const float density = SDL_GetWindowPixelDensity(surface_);
-        int element = 0, index = 0;
-        char url[1024] = {};
-        const int result = appClickElement(static_cast<int>(event.button.x * density),
-            static_cast<int>(event.button.y * density), &element, &index, url, sizeof(url));
-        if (result == 1) {
-          Queue("window.qrazyNativeClick&&window.qrazyNativeClick({element:" +
-              std::to_string(element) + ",index:" + std::to_string(index) + "})");
-          return true;
-        }
-        if (result == 2) {
-          if (!std::strncmp(url, "https://", 8) || !std::strncmp(url, "http://", 7)) SDL_OpenURL(url);
-          return true;
-        }
+    if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT &&
+        !SDL_GetWindowRelativeMouseMode(window)) {
+      const float density = SDL_GetWindowPixelDensity(window);
+      int element = 0, index = 0;
+      char url[1024] = {};
+      const int result = appClickElement(static_cast<int>(event.button.x * density),
+          static_cast<int>(event.button.y * density), &element, &index, url, sizeof(url));
+      if (result == 1) {
+        Queue("window.qrazyNativeClick&&window.qrazyNativeClick({element:" +
+            std::to_string(element) + ",index:" + std::to_string(index) + "})");
+        return;
       }
-      appOnSdlEvent(event);
+      if (result == 2) {
+        if (!std::strncmp(url, "https://", 8) || !std::strncmp(url, "http://", 7)) SDL_OpenURL(url);
+        return;
+      }
     }
-    return true;
+    appOnSdlEvent(event);
   }
 
-  void Pump(SDL_Window* page, CefRefPtr<CefFrame> frame) {
-    page_for_log_ = page;
-    FinishHandoff(page);
-    if (!surface_) {
+  void Pump(SDL_Window* window, CefRefPtr<CefFrame> frame) {
+    if (!running_) {
       nc::appHub().service();
       Drain(frame);
       return;
@@ -341,7 +226,7 @@ class View {
     char reason[512];
     if (tc_take_error(reason, sizeof(reason))) {
       State(frame, started_ ? "ended" : "refused", tc_error_code(), reason);
-      Stop(page, frame);
+      Stop(window, frame);
       return;
     }
     if (appTakeStarted()) {
@@ -350,7 +235,7 @@ class View {
       appHudReady();
     }
     if (menu_.exchange(false) && shown_) {
-      Show(page, frame, false);
+      Show(window, frame, false);
       double p[14];
       char js[256];
       if (appGetPose(p)) {
@@ -358,18 +243,11 @@ class View {
         Script(frame, js);
       } else Script(frame, "window.dispatchEvent(new Event('qrazy-native-menu'))");
     }
-    if (native_pending_ && appPresentCount() != present_base_) {
-      native_pending_ = false;
-      native_ready_ = true;
-      nc::logf("window: game frame submitted; requesting focus=%d", (int)had_focus_);
-      FinishHandoff(page);
-    }
     if (shown_) {
-      const bool capture = appCaptureWanted() && SDL_GetKeyboardFocus() == surface_;
-      if (SDL_GetWindowRelativeMouseMode(surface_) != capture) SDL_SetWindowRelativeMouseMode(surface_, capture);
-      captured_ = SDL_GetWindowRelativeMouseMode(surface_);
+      const bool capture = appCaptureWanted() && SDL_GetKeyboardFocus() == window;
+      if (SDL_GetWindowRelativeMouseMode(window) != capture) SDL_SetWindowRelativeMouseMode(window, capture);
       const bool typing = appTextInputWanted();
-      if (text_ != typing && (typing ? SDL_StartTextInput(surface_) : SDL_StopTextInput(surface_))) text_ = typing;
+      if (SDL_TextInputActive(window) != typing) { if (typing) SDL_StartTextInput(window); else SDL_StopTextInput(window); }
       if (appTakePoseRequest() || SDL_GetTicks() >= next_pose_) {
         next_pose_ = SDL_GetTicks() + 100;
         if (appPoseScript(pose_js_)) {
@@ -380,7 +258,6 @@ class View {
     Drain(frame);
   }
  private:
-  SDL_Window* page_for_log_ = nullptr;
   inline static View* hub_view_ = nullptr;
   std::string pose_js_;   // reused between pose pushes
 };

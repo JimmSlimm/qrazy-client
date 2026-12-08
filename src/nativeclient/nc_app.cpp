@@ -136,6 +136,9 @@ void appClearOps() {
   { std::lock_guard<std::mutex> g(g_pageMu); g_hudQueue.clear(); }
 }
 static std::atomic<bool> g_started{false}; bool appTakeStarted() { return g_started.exchange(false); }
+#if !defined(NC_WINDOWS)
+static std::atomic<bool> g_surfaceHeld{false}; bool appSurfaceHeld() { return g_surfaceHeld.load(); }
+#endif
 static std::atomic<uint32_t> g_presents{0}; uint32_t appPresentCount() { return g_presents.load(); }   // frames handed to the window: the host keeps the other window up until one arrives
 static std::atomic<bool> g_hudFeed{false}, g_hudReady{false}, g_audioFeed{false};
 bool appAudioFeed() { return g_audioFeed.load(); }
@@ -423,6 +426,10 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   const auto syncCapture = [&] { g_input.setCapture(optSim && !optHidden && !g_input.mouseFree() && (!host || hostVisible->load())); };   // the one rule for grabbing the mouse: playing, shown, and no text box / clickable element wants it free
   if (!nc::loadLoader()) nc::fatal("the Vulkan loader was not found");
   nc::Context c; nc::Swapchain sc;
+#if !defined(NC_WINDOWS)
+  struct SurfaceFlag { ~SurfaceFlag() { g_surfaceHeld = false; } } surfaceFlag;
+  g_surfaceHeld = host != nullptr;
+#endif
   struct GpuGuard { nc::Context& c; nc::Swapchain& sc; bool done = false; ~GpuGuard() { if (!done) try { nc::destroyMatchGraphics(c, sc); } catch (...) {} } } gpuGuard{c, sc};   // also clean up a partially initialized context or swapchain
   if (!nc::createContext(c, hwnd, plat.instance)) nc::fatal("no GPU can present to this window");
   VkRenderPass rp = nc::makeScreenRenderPass(c, VK_FORMAT_B8G8R8A8_UNORM, true);
@@ -964,6 +971,21 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   const int64_t freq = nc::qpcFrequency(), t0 = nc::qpcNow();
   int64_t last = t0, ticksRun = 0;
   bool wasHidden = false; double hiddenPushAt = 0;
+#if !defined(NC_WINDOWS)
+  // The host's menu draws in this same window while the match is hidden.
+  const auto yieldSurface = [&] { if (c.surf) { nc::releaseSurface(c, sc); g_surfaceHeld = false; } };
+  const auto reclaimSurface = [&] {
+    if (c.surf) return;
+    g_surfaceHeld = true;
+    nc::acquireSurface(c, hwnd);
+    platSize(hwnd, g_w, g_h);
+    nc::buildSwapchain(c, sc, std::max(g_w, 1), std::max(g_h, 1), pm, rp);
+    g_resized = false;
+  };
+#else
+  const auto yieldSurface = [] {};
+  const auto reclaimSurface = [] {};
+#endif
   bool captureMenuFrame = false;
   nc::Buf shotBuf; int shotW = 0, shotH = 0; bool shotPending = false;
   if (sharedMatch || legacyAfterShared) {
@@ -1141,6 +1163,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     }   // embedded: Esc asks the host for the menu
     if (g_quit) break;
     if (host) {
+      if (!hostVisible->load()) yieldSurface();
       if (sharedMatch && !g_hudReady) {
         nc::matchOp(QC_MATCH_CLOCK, nc::inputSeconds(nc::qpcNow()));
         netService(true);
@@ -1166,6 +1189,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           g_simOut(hp);
         }
         if (!wasHidden) { wasHidden = true; const uint32_t tb = nc::tf::state(); nc::tf::close(6); textSync(tb); g_input.setCapture(false); } nc::sleepMs(4); continue; }
+      reclaimSurface();
       if (wasHidden) { wasHidden = false; last = nc::qpcNow(); if (!sharedMatch) g_input.reset(nc::inputSeconds(last)); syncCapture(); }
     }
     if (host || !NC_WIN) { int pw = 0, ph = 0; platSize(hwnd, pw, ph); if (pw != g_w || ph != g_h) { g_w = pw; g_h = ph; g_resized = true; } }
