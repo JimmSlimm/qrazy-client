@@ -35,6 +35,8 @@ for p in (cef/'Resources').iterdir():
  if p.is_dir():shutil.copytree(p,runtime/p.name)
  else:shutil.copyfile(p,runtime/p.name)
 shutil.copyfile(old/'deps/baseline/sdl/lib/libSDL3.so.0.4.18',runtime/'libSDL3.so.0')
+# Stock SDL can wait forever on a PipeWire stream (frozen client after an output change).
+if b'QRAZY: Pipewire stream did not start in time' not in (runtime/'libSDL3.so.0').read_bytes():raise SystemExit('The bundled SDL3 lacks the PipeWire timeout patch')
 if native:
  # A video-only SDL builds and runs, but every native game sound is silently lost.
  blob=(runtime/'libSDL3.so.0').read_bytes()

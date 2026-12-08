@@ -42,6 +42,7 @@
 #define NC_WIN 0
 #endif
 #include <atomic>
+#include <future>
 #include <stdexcept>
 #include <map>
 #include <set>
@@ -201,7 +202,7 @@ int appClickElement(int px, int py, int* element, int* index, char* url, int cap
   *element = c.element; *index = c.index; if (c.url.empty()) return 1; snprintf(url, (size_t)cap, "%s", c.url.c_str()); return 2;
 }
 void appLogMouse(int kind, int px, int py, bool shift) { if (g_hudPtr) g_hudPtr->logMouse(kind, px, py, shift); }   // the open chat box / console: down 0, move 1, up 2
-void appLogWheel(double notches) { if (g_hudPtr) g_hudPtr->logWheel(notches); }
+void appLogWheel(double notches, int px, int py) { if (g_hudPtr) g_hudPtr->logWheel(notches, px, py); }   // px / py: where the pointer is (the log scrolls only under it)
 
 // ---- the platform: window, event pump, size. Windows: Win32 window or the CEF host's HWND with a message-only window for raw input. Linux: an SDL3 (Wayland) window, or the host's SDL_Window with its events forwarded.
 #if defined(NC_WINDOWS)
@@ -216,7 +217,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_LBUTTONDOWN) { SetCapture(h); appLogMouse(0, x, y, shift); return 0; }
     if (m == WM_MOUSEMOVE && GetCapture() == h) { appLogMouse(1, x, y, shift); return 0; }
     if (m == WM_LBUTTONUP && GetCapture() == h) { ReleaseCapture(); appLogMouse(2, x, y, shift); return 0; }
-    if (m == WM_MOUSEWHEEL) { appLogWheel(GET_WHEEL_DELTA_WPARAM(w) / 120.0); return 0; }
+    if (m == WM_MOUSEWHEEL) { POINT at = {x, y}; ScreenToClient(h, &at); appLogWheel(GET_WHEEL_DELTA_WPARAM(w) / 120.0, at.x, at.y); return 0; }
   }
   if (m == WM_CHAR) { appTextUnit((unsigned)w); return 0; }   // standalone: the window's own text input (the embedded host's native view does the same, and the IME)
   if (g_input.handle(m, w, l)) { if (g_input.quitRequested) g_quit = true; return 0; }
@@ -271,7 +272,7 @@ static void platPointer(const SDL_Event& e) {   // the pointer on the open chat 
   switch (e.type) {
     case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP: if (e.button.button == SDL_BUTTON_LEFT) appLogMouse(e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? 0 : 2, (int)(e.button.x * d), (int)(e.button.y * d), shift); break;
     case SDL_EVENT_MOUSE_MOTION: if (e.motion.state & SDL_BUTTON_LMASK) appLogMouse(1, (int)(e.motion.x * d), (int)(e.motion.y * d), shift); break;
-    case SDL_EVENT_MOUSE_WHEEL: appLogWheel(e.wheel.y); break;
+    case SDL_EVENT_MOUSE_WHEEL: appLogWheel(e.wheel.y, (int)(e.wheel.mouse_x * d), (int)(e.wheel.mouse_y * d)); break;
     default: break;
   }
 }
@@ -797,7 +798,31 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     }
   }
   int shownFps = -1; double p_listener[3] = {0, 0, 0}; std::array<QcCue, 128> cueBuf;
+  // {op:'soundpack'}: sound archives added to the running match. A worker opens and indexes each one; this thread only appends the result.
+  std::set<std::string> soundPacks;   // files mounted or being opened
+  for (const auto& [spec, tier] : optPk3) soundPacks.insert(spec.substr(0, spec.rfind('@')));
+  std::vector<std::pair<std::string, std::future<std::unique_ptr<nc::FileSource>>>> openingPacks;
+  const auto addSoundPack = [&](const std::string& file) {
+    if (!haveAudio || file.empty() || !soundPacks.insert(file).second) return;
+    openingPacks.emplace_back(file, std::async(std::launch::async, [file]() -> std::unique_ptr<nc::FileSource> {
+      auto pack = std::make_unique<nc::FileSource>();
+      if (!pack->mountZip(file, nullptr, 4096)) return nullptr;   // the asset store's QAS1 header
+      return pack;
+    }));
+  };
+  const auto adoptSoundPacks = [&] {
+    for (auto it = openingPacks.begin(); it != openingPacks.end();) {
+      if (it->second.wait_for(std::chrono::seconds(0)) != std::future_status::ready) { ++it; continue; }
+      if (auto pack = it->second.get()) {
+        fs.append(std::move(*pack));
+        audio.forgetMissing();
+        nc::logf("sound pack added: %s", it->first.c_str());
+      } else soundPacks.erase(it->first);   // not stored (yet): a later request may succeed
+      it = openingPacks.erase(it);
+    }
+  };
   const auto drainAudio = [&] {
+    adoptSoundPacks();
     if (!sessionAudio) return;
     for (;;) {
       const int count = qc_ses_cues(cueBuf.data(), int(cueBuf.size()));
@@ -957,6 +982,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     if (op == "runack") g_runs.ack((int)j.num("serial", 0));
     else if (op == "capture") g_runs.takeCapture((int)j.num("serial", 0));
     else if (op == "watchsound") { const std::string t = j.str("text"); qc_watch_sound((int)j.num("kind", 0), (int)j.num("value", 0), t.data(), (int)t.size()); }
+    else if (op == "soundpack") addSoundPack(j.str("file"));
     else if (op == "soundfact") {
       if (pageSoundFeed) {
         const int kind = nc::soundInt(j.num("kind"));
@@ -964,9 +990,11 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           // Funny packs may finish downloading after the match starts.
           for (auto pack = funnyPacks.begin(); pack != funnyPacks.end();) {
             std::error_code ec;
-            if (std::filesystem::is_regular_file(pack->first, ec) && fs.mountZip(pack->first, nullptr, pack->second))
+            if (soundPacks.count(pack->first)) pack = funnyPacks.erase(pack);   // {op:'soundpack'} has it
+            else if (std::filesystem::is_regular_file(pack->first, ec) && fs.mountZip(pack->first, nullptr, pack->second)) {
+              soundPacks.insert(pack->first);
               pack = funnyPacks.erase(pack);
-            else ++pack;
+            } else ++pack;
           }
         }
         nc::pageSound(j);
@@ -1083,18 +1111,21 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           nc::matchOp(QC_MATCH_CHAT_RESET);
           matchChat.reset();
           shownChatEnd = UINT32_MAX;
+          nc::logf("chat: reset by the page");
         }
         if (const nc::J* append = r.get("chatAppend"); append && append->t == nc::J::Arr) {
           const double receive = nc::inputSeconds(msg.receivedAt);
+          unsigned added = 0;   // counts only: message text and names never go into the log
           for (const nc::J& entry : append->a) {
             const nc::J* line = entry.get("text");
             if (line && line->t == nc::J::Str &&
                 nc::matchOp(QC_MATCH_CHAT_APPEND, receive - std::max(0.0, entry.num("ageMs")) / 1000.0) == 0)
-              matchChat.append(line->s);
+              matchChat.append(line->s), ++added;
           }
+          nc::logf("chat: %u of %u lines from the page, view %.0f", added, (unsigned)append->a.size(), pageChatView);
         }
         if (const nc::J* view = r.get("chatView"); view && view->t == nc::J::Num)
-        { pageChatView = view->n; nc::matchOp(QC_MATCH_CHAT_VIEW, (host && tabHeld) ? (double)QC_HUD_CHAT_HISTORY : pageChatView); }
+        { pageChatView = view->n; nc::logf("chat: view %.0f", pageChatView); nc::matchOp(QC_MATCH_CHAT_VIEW, (host && tabHeld) ? (double)QC_HUD_CHAT_HISTORY : pageChatView); }
         if (const nc::J* loading = r.get("loading")) {
           const bool on = loading->t == nc::J::Obj;
           setLoading(on, on ? std::clamp(loading->num("fraction", -1), -1.0, 1.0) : -1, loading->str("text"));
@@ -1197,11 +1228,15 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           char hp[160]; snprintf(hp, sizeof hp, "{\"t\":%d,\"speed\":%d,\"tainted\":%s,\"run\":%d,\"events\":[]}", tn.timerMs, tn.speed, sim.tainted() ? "true" : "false", sim.runState());
           g_simOut(hp);
         }
-        if (!wasHidden) { wasHidden = true; const uint32_t tb = nc::tf::state(); nc::tf::close(6); textSync(tb); g_input.setCapture(false); } nc::sleepMs(4); continue; }
+        if (!wasHidden) { wasHidden = true; const uint32_t tb = nc::tf::state(); if (haveHud) nc::tf::keepConsole(); nc::tf::close(6); textSync(tb); g_input.setCapture(false); } nc::sleepMs(4); continue; }
       reclaimSurface();
       if (wasHidden) { wasHidden = false; last = nc::qpcNow(); if (!sharedMatch) g_input.reset(nc::inputSeconds(last)); syncCapture(); }
+      if (haveHud) { const uint32_t tb = nc::tf::state(); nc::tf::restoreConsole(); textSync(tb); }
     }
     if (host || !NC_WIN) { int pw = 0, ph = 0; platSize(hwnd, pw, ph); if (pw != g_w || ph != g_h) { g_w = pw; g_h = ph; g_resized = true; } }
+#if !NC_WIN
+    if (haveHud) hud.setPixelDensity(platDensity(hwnd));
+#endif
     if (g_w < 2 || g_h < 2) { pump(); if (sharedMatch) nc::matchOp(QC_MATCH_CLOCK, nc::inputSeconds(nc::qpcNow())); nc::sleepMs(10); continue; }
     if (hostFrameCap) {
       const int fps = hostFrameCap->exchange(-1);
@@ -1440,6 +1475,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           if (nc::soundEvent(QC_SOUND_TAUNT, cue) == 0 && haveNet)
             hub.sendText("{\"type\":\"taunt\",\"voice\":" + nc::jsonQuote(g_set->voice) + "}");
         } else if (name == "chat" || name == "teamChat") {
+          nc::logf("chat: %s key, hud %d", name == "chat" ? "chat" : "team chat", int(haveHud));
           if (!haveHud) continue;
           int scan = 0;
           g_input.domCode(action.code, &scan);

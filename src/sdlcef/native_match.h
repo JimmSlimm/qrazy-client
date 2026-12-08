@@ -12,7 +12,7 @@ namespace QrazyNativeMatch {
 
 inline constexpr std::size_t AssetHeader = 4096;
 
-struct NativeMatch{bool start=false;const char* code="unsupported";bool stop=false;bool resume=false;bool simop=false;bool soundfact=false;std::string cmdline;std::string error;};
+struct NativeMatch{bool start=false;const char* code="unsupported";bool stop=false;bool resume=false;bool simop=false;bool soundfact=false;std::string forward;std::string cmdline;std::string error;};
 inline bool NativeText(const std::string& s,size_t max){if(s.empty()||s.size()>max)return false;for(unsigned char c:s)if(c<32||c==127||c=='"')return false;return true;}
 inline uint64_t NativePayloadSize(const std::filesystem::path& path){   /* QAS1 header: "QAS1", u32 json length, json with "size" */
   std::ifstream in(path,std::ios::binary);unsigned char header[AssetHeader];if(!in.read(reinterpret_cast<char*>(header),sizeof(header))||memcmp(header,"QAS1",4))return 0;
@@ -26,6 +26,12 @@ bool ParseNativeMatch(const std::string& json,AssetPath assetPath,const std::fil
   auto d=value->GetDictionary();const std::string op=d->GetString("op");
   if(op=="stop"){out.stop=true;return true;}
   if(op=="soundfact"){out.simop=true;out.soundfact=true;return true;}
+  if(op=="soundpack"){   /* a sound pack for the running match; like soundfact it also applies behind the menu. The page's key becomes the stored file here: only that is forwarded. */
+    const std::string key=d->GetString("key");std::string file;
+    if(NativeText(key,2048))file=assetPath("sound",key).string();
+    out.forward=R"({"op":"soundpack","file":")";
+    if(NativeText(file,1024))for(char c:file){if(c=='\\')out.forward+='\\';out.forward+=c;}
+    out.forward+="\"}";out.simop=true;out.soundfact=true;return true;}
   if(op=="respawn"||op=="mode"||op=="giveitem"||op=="stat"||op=="removepowerups"||op=="pose"||op=="openText"||op=="closeText"||op=="runack"||op=="ghost"||op=="watchsound"||op=="follow"||op=="capture"||op=="custommodel"||op=="custompickup"||op=="spray"){out.simop=true;return true;}   /* ops for the running sim, forwarded as they are: /kill or the respawn button, a mode / physics change */
   if(op=="cmd"){   /* a practice command for the core: 16 numbers and a text */
     auto in=d->GetType("in")==VTYPE_LIST?d->GetList("in"):nullptr;bool ok=d->HasKey("cmd")&&in&&in->GetSize()==16&&d->GetType("text")==VTYPE_STRING;

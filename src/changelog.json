@@ -1,6 +1,25 @@
 {
   "releases": [
     {
+      "version": "0.8.1",
+      "date": "2026-12-08",
+      "added": [
+        "Windows and Linux: Your HUD chat settings (text size, line height, place, size, hidden, OLED) now apply to chat in matches."
+      ],
+      "changed": [
+        "Windows and Linux: Chat line height in matches is now a percentage of the text size (default 150)."
+      ],
+      "fixed": [
+        "Windows and Linux: Voice and funny sounds that finish downloading during a match now play without reconnecting.",
+        "Windows and Linux: An open console and its unsent line now stay when the map changes.",
+        "Windows and Linux: The console and chat box scroll with the mouse wheel on hover, without clicking first.",
+        "Windows and Linux: Sprays are no longer too bright.",
+        "Linux: HUD size now follows desktop scaling when you move the window to another screen.",
+        "Linux: A hand pointer left over from the menu no longer shows during a match or in the console.",
+        "Linux: Changing the sound output no longer freezes the game when you leave a match."
+      ]
+    },
+    {
       "version": "0.8.0",
       "date": "2026-12-08",
       "added": [

@@ -28,6 +28,7 @@ class Audio {
   void cue(const char* name, const double* pos, double gain, int flags, int emitter, SoundGroup group);
   void setVoice(const std::string& character);   // the character id for VOICE cues: sound/player/<character>/<name>
   void setWebHook(bool web);
+  void forgetMissing();   // an archive was added: names that were not found are looked up again
   void setVolume(float master, float footsteps = 1.f, float ambient = 1.f);
   void setMuted(bool muted);   // unfocused / minimized: silence without dropping the voices
   AudioStats stats() const;

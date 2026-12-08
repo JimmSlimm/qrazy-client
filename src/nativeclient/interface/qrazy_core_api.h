@@ -274,7 +274,7 @@ int qc_sim_pose_count(void);
 int qc_sim_poses(uint8_t* out, int capacityBytes);   // fills out and returns the pose count, or -1 when capacityBytes is too small
 // The movers as a FOLLOWED player has them (version 14), for drawing in place of qc_sim_poses; call it every frame. rows = count * 5 doubles, the "m" entries of their "world" message as sent
 // ([mover index, state, fraction, hold, health]; movers not listed are at rest; count 0 = all doors at rest); age = seconds since that message arrived. Doors / buttons / plats are advanced by age without firing
-// targets; rotators / bobbers / trains follow the live sim. The live sim is not changed. Writes the same 64-byte pose records as qc_sim_poses into poses (capacity in BYTES) and returns the pose count;
+// targets; rotators / bobbers / trains run on the clocks of that message (qc_ses_net_in keeps them; without them they follow the live sim). The live sim is not changed. Writes the same 64-byte pose records as qc_sim_poses into poses (capacity in BYTES) and returns the pose count;
 // -1 (nothing changed) for no map, bad arguments or a short buffer. It also sets the dry queries' movers to this state: call qc_dry_set_movers(NULL, 0) when you stop following.
 int qc_view_movers(const double* rows, int count, double age, void* poses, int capacity);
 
@@ -403,6 +403,7 @@ int qc_dry_slick_below(const double feet[3]);
 int qc_dry_cues(int kind, const double* args, int n, QcCue* out, int cap);
 
 // The hub wire (version 11): the position messages between the client and the hub; one implementation for the hub, the page and the client (native-core/wire.hpp). Stateless.
+// Timed variants (28 / 19 / 29 B): the same frame plus the sender's clock in ms (uint16, wrapping) at the end; negotiated by the core itself (native-core/wire.hpp), QcWireState.reserved = {1, ms} after a decode of one.
 // state (client -> hub, 26 B; 25 B accepted): 1, x y z (float32), yaw (int16, radians*10000, wrapped to +-PI), pitch (int16, radians*10000), vx vy vz (int16 ups), crouch (byte, low 2 bits), weapon (byte), teleport (byte).
 // peer (hub -> client, 17 B; 16 B accepted): 2, player number, x y z, yaw, teleport. peer full (27 B; 26 B accepted): 3, player number, x y z, yaw, pitch, vx vy vz, crouch, weapon, teleport.
 // teleport byte: the sender's teleport counter as 1-255 (wrapping), 0 = unknown (also for the shorter legacy lengths).
@@ -703,7 +704,8 @@ int qc_ses_items(double now, double dt, QcItemSpin* items, int n);   // 0, or -1
 // for the count, then provide that many rows. Returns count, or -1 for invalid/undersized buffers.
 // Rows retain map order; expected is 1 for the current next flag. taken applies to checkpoints.
 // Appearance: unlit transparent, alpha .85, depth test/write on; start 0x33ff33, checkpoint
-// 0x3399ff, finish 0xff3333, taken 0x888888. Pole: 8-sided cylinder radius 3, height 143,
+// 0x3399ff, finish 0xff3333, taken 0x888888. A checkpoint is blue ONLY while expected == 1; every other
+// checkpoint (already taken or still ahead) is gray 0x888888 (user, 2026-12-04). Pole: 8-sided cylinder radius 3, height 143,
 // centered at origin Y+56.5. Pennant: 4-sided cone radius 14, height 28, centered at Y+108.
 // Expected waypoint: octahedron radius 18 at origin Y+150, 0xffee00, alpha .85, unlit,
 // depth test/write off, drawn after the world and other overlays (browser render order 999).

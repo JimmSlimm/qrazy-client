@@ -6,8 +6,8 @@
       "surface": "1dca7ab5e8f8b3af3f03323d140351e6ce1d8a6b9eea2ec9dfd9af95aeb0ac8e"
     },
     "text_api.h": {
-      "sha256": "82a0d22b074ff0387d76c0481239379bce7a388868ef0eec4a5f67cd9d6e90b3",
-      "surface": "2fad5e61039b36649351858bd82394c7622defe246e42b96bb2f6a106417223c"
+      "sha256": "09e076bafc9b6098529d40f26d6f33e9e5dd0c8d56a6ec476be04869c64155dd",
+      "surface": "730bf612dc1a8521b33547ec01f981c431176a9df7ff9ea97fb97220e2cbba00"
     },
     "hud_list.hpp": {
       "sha256": "86dc5d3a0e7fc2cd2eb81e1bde183a6415816390ba43ad39831882ff10d4d27e",
@@ -22,7 +22,7 @@
       "surface": "2bd41a57e000063a9f05b43fca96aa93bf49743e234a5f2df1e08fed189048ba"
     },
     "qrazy_core_api.h": {
-      "sha256": "bce9135c28d3ed392e7cff8265a46211197bdbb20bd37c7dbe63cd9d7a206ba3",
+      "sha256": "dc85c63a30f81c8bcb1b345512880367f775d4ad8842b14e907b8a282c719502",
       "surface": "3043b19e84542326c286b618bfe5de219a2ebbae902a0ef80795a489c4ba55bc"
     }
   }

@@ -441,7 +441,7 @@ static void objWriteBasicVertices(const Prog& P, float* vb, const float* pos, co
     vb[at + c] = x; } at += (size_t)a.second; } }
 }
 
-static int objBasicModel(World::Impl& w, const std::vector<float>& pos, const std::vector<float>& uv, const std::vector<uint32_t>& idx, const uint8_t* rgba, int tw, int th, const double diffuse[3], double opacity, bool transparent, const Image* spriteTexture = nullptr, const Image* surfaceTexture = nullptr, const char* caller = __builtin_FUNCTION()) {
+static int objBasicModel(World::Impl& w, const std::vector<float>& pos, const std::vector<float>& uv, const std::vector<uint32_t>& idx, const uint8_t* rgba, int tw, int th, const double diffuse[3], double opacity, bool transparent, const Image* spriteTexture = nullptr, const Image* surfaceTexture = nullptr, bool srgbTexels = false, const char* caller = __builtin_FUNCTION()) {
   if (activeRouteTrace) activeRouteTrace->add("object-geometry-upload", 1, "%s vertices=%zu indices=%zu", caller, pos.size()/3, idx.size());
   World::Impl::Obj& o = *w.obj; ObjModel m; m.size = 1; m.transparent = transparent; const size_t nv = pos.size() / 3;
   const uint32_t facts = ((rgba || spriteTexture || surfaceTexture) ? o.C["FACT_MAP"] : 0u) |
@@ -450,7 +450,7 @@ static int objBasicModel(World::Impl& w, const std::vector<float>& pos, const st
   m.vb = makeBuf(w.c, nv * P.stride, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
   objWriteBasicVertices(P, reinterpret_cast<float*>(m.vb.ptr), pos.data(), uv.empty() ? nullptr : uv.data(), nv);
   m.ib = makeBuf(w.c, idx.size() * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT); memcpy(m.ib.ptr, idx.data(), idx.size() * 4);
-  GeoPart g; g.first = 0; g.count = (uint32_t)idx.size(); if (rgba) { g.tex = makeTexture(w.c, rgba, tw, th, false, false, caller); g.hasTex = true; } m.parts.push_back(std::move(g));
+  GeoPart g; g.first = 0; g.count = (uint32_t)idx.size(); if (rgba) { g.tex = makeTexture(w.c, rgba, tw, th, false, srgbTexels, caller); g.hasTex = true; } m.parts.push_back(std::move(g));
   const GeoPart& part = m.parts[0];
   const size_t matOff = w.matBump; w.matBump += 512; const size_t stageOff = w.matBump; w.matBump += 256; if (w.matBump > w.matBuf.size) fatal("material buffer full");
   VkDescriptorSet set; VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; ai.descriptorPool = w.pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &P.set2; NC_CK(vkAllocateDescriptorSets(w.c.dev, &ai, &set)); m.sets.push_back(set);

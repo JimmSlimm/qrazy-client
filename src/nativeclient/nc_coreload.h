@@ -41,6 +41,7 @@ struct ClipCore {
 };
 const ClipCore* clipCore();
 bool coreHasMatchHud();
+void chatLineSpacing(uint32_t percent);   // nothing with a core without the optional export
 int matchOp(QcMatchOp op, double a = 0, double b = 0, double c = 0, std::string_view text = {});
 int matchHud(QcHudFrame& out);
 int matchHudKeys(int followed);  // -1 if the optional core export is unavailable.

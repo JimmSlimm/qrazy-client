@@ -37,6 +37,8 @@ uint32_t state();                                    // TF_STATE_* bits as of th
 bool composing();
 void caretRect(float out[4]);                        // any thread: the caret in framebuffer px, as of the last draw
 void reset();                                        // a new match: closed, queues empty
+void keepConsole();                                  // an open console and its unsent line are remembered (the view is going away: map change)
+void restoreConsole();                               // render thread, view shown: opens the remembered console again
 void flushEvents();                                  // poll the field's events to empty (after every input call)
 void setCaret(float x, float y, float w, float h);   // the Hud keeps the caret rect (framebuffer px) for the host
 }
@@ -61,6 +63,7 @@ class Hud {
   // The player's HUD layout from the page (TextHudLayout fields by name, text_api.h; a missing name keeps the current value) and the window's pixel ratio (the page's devicePixelRatio, 0 = keep).
   void setLayout(const std::vector<std::pair<std::string, double>>& fields);
   void setUiScale(float scale);
+  void setPixelDensity(float density);   // Linux, render thread: the window moved to another desktop scale; glyphs are rasterised anew
   float uiScale() const;   // layout pixels -> framebuffer pixels (the page's devicePixelRatio)
   void setTimerStatus(const std::string& text);   // the timer's status line text from the page (runState)
   void setConsoleLook(double height, double opacity, double scale);   // con_height (0.1-1 of the picture), con_opacity, con_scale
@@ -95,7 +98,7 @@ class Hud {
   // The mouse on the open text field (chat box / console): queued from any thread, applied in prepare through text_tf_pointer. kind: 0 down, 1 move, 2 up (double / triple clicks are counted here); px / py in framebuffer pixels. wheel: notches (+1 = up, towards older lines).
   enum { LOG_DOWN = 0, LOG_MOVE = 1, LOG_UP = 2 };
   void logMouse(int kind, double px, double py, bool shift);
-  void logWheel(double notches);
+  void logWheel(double notches, double px, double py);
   // Clippy (the page decides when: its qrazyNativeHud "clippy":{ms,text}): ms since he appeared, < 0 = not shown; text = the bubble (only sent when it changes; empty keeps the last). His rect for click-to-dismiss is read from the core.
   void setClippy(double ms, const std::string& text);
   bool hitClippy(double px, double py);   // thread safe; framebuffer px

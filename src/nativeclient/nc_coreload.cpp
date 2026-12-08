@@ -30,6 +30,8 @@ static decltype(&qc_ses_match) g_match = nullptr;
 static decltype(&qc_ses_hud) g_hud = nullptr;
 static decltype(&qc_ses_hud_keys) g_hudKeys = nullptr;
 static int (*g_raceFlags)(RaceFlag*, int) = nullptr;
+static void (*g_chatSpacing)(uint32_t) = nullptr;
+void chatLineSpacing(uint32_t percent) { if (g_chatSpacing) g_chatSpacing(percent); }
 int raceFlags(RaceFlag* out, int capacity) { return g_raceFlags ? g_raceFlags(out, capacity) : 0; }
 static decltype(&rc_set_physics_mode) g_physicsMode = nullptr;
 bool renderPhysicsSupported() { return g_physicsMode != nullptr; }
@@ -142,6 +144,7 @@ bool loadCore(const std::vector<std::string>& dirs, const std::string& devPath, 
     g_hud = reinterpret_cast<decltype(g_hud)>(symbol("qc_ses_hud"));
     g_hudKeys = reinterpret_cast<decltype(g_hudKeys)>(symbol("qc_ses_hud_keys"));
     g_raceFlags = reinterpret_cast<decltype(g_raceFlags)>(symbol("qc_ses_race_flags"));
+    g_chatSpacing = reinterpret_cast<decltype(g_chatSpacing)>(symbol("text_chat_line_spacing"));
     g_physicsMode = reinterpret_cast<decltype(g_physicsMode)>(symbol("rc_set_physics_mode"));
     g_physicsVisible = reinterpret_cast<decltype(g_physicsVisible)>(symbol("rc_set_physics_visible"));
     CoreNet net;

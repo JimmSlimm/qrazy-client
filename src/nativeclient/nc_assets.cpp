@@ -59,6 +59,7 @@ bool FileSource::mountZip(const std::string& path, std::string* error, uint64_t 
   zips_.push_back(z); return true;
 }
 int FileSource::archiveCount() const { return (int)zips_.size(); }
+void FileSource::append(FileSource&& other) { zips_.insert(zips_.end(), other.zips_.begin(), other.zips_.end()); other.zips_.clear(); }
 
 bool FileSource::readFrom(int a, const std::string& rel, std::vector<uint8_t>& out) const {
   if (a < 0 || a >= (int)zips_.size()) return false; auto& z = zips_[a]; auto it = z->index.find(normName(rel)); if (it == z->index.end()) return false;

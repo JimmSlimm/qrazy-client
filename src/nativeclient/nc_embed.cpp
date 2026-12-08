@@ -131,7 +131,7 @@ bool tc_typing() { return appTyping(); }
 bool tc_cursor() { return appCursor(); }
 int tc_click(int x, int y, int* element, int* index, char* url, int cap) { return appClickElement(x, y, element, index, url, cap); }
 void tc_log_mouse(int kind, int x, int y, bool shift) { appLogMouse(kind, x, y, shift); }
-void tc_log_wheel(double notches) { appLogWheel(notches); }
+void tc_log_wheel(double notches, int x, int y) { appLogWheel(notches, x, y); }
 void tc_set_sim_out(void (*f)(const char*)) { appSetSimOut(f); }
 void tc_set_js_out(void (*f)(const char*)) { appSetJsOut(f); }
 void tc_text_unit(unsigned unit) { appTextUnit(unit); }

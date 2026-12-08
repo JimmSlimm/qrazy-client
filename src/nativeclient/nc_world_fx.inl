@@ -175,12 +175,12 @@ static bool sprayImpl(World::Impl& w, const World::SprayIn& in) {
   FxState::Spray& s = *slot;
   if (s.model < 0) {
     const double white[3] = {1, 1, 1};
-    s.model = objBasicModel(w, std::vector<float>((size_t)World::SPRAY_VERTICES * 3), {}, std::vector<uint32_t>(World::SPRAY_VERTICES), in.rgba.data(), in.w, in.h, white, 1, true);
+    s.model = objBasicModel(w, std::vector<float>((size_t)World::SPRAY_VERTICES * 3), {}, std::vector<uint32_t>(World::SPRAY_VERTICES), in.rgba.data(), in.w, in.h, white, 1, true, nullptr, nullptr, true);
     s.node = objAddNode(w, s.model, 2.0 * in.size, 3);
   } else {
     ObjModel& model = w.obj->models[s.model]; Image& tex = model.parts[0].tex;
     vkDestroyImageView(w.c.dev, tex.view, nullptr); vkDestroyImage(w.c.dev, tex.img, nullptr); vkFreeMemory(w.c.dev, tex.mem, nullptr);
-    tex = makeTexture(w.c, in.rgba.data(), in.w, in.h, false);
+    tex = makeTexture(w.c, in.rgba.data(), in.w, in.h, false, true);
     for (auto& u : w.progs[model.prog].slots) {
       if (u.block != BLK_SAMPLER) continue;
       const std::vector<VkDescriptorImageInfo> ii(u.count ? u.count : 1, VkDescriptorImageInfo{w.samp, tex.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});

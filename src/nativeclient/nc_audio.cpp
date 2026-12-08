@@ -480,6 +480,11 @@ void Audio::Impl::decodeLoop() {
 
 void Audio::setVoice(const std::string& character) { std::lock_guard<std::mutex> g(m->mu); m->voiceName = character; }
 
+void Audio::forgetMissing() {   // game thread, like load()
+  std::lock_guard<std::mutex> g(m->mu);
+  for (auto it = m->cache.begin(); it != m->cache.end();) it = it->second ? std::next(it) : m->cache.erase(it);
+}
+
 void Audio::setWebHook(bool web) {
   Impl& a = *m;
   std::lock_guard<std::mutex> g(a.mu);

@@ -1,6 +1,7 @@
 #define _USE_MATH_DEFINES
 #include "nc_hud.h"
 #include "nc_assets.h"
+#include "nc_coreload.h"
 #include "nc_shader.h"
 #include "nc_platform.h"
 #include "text_api.h"
@@ -57,7 +58,7 @@ struct Hud::Impl {
   std::map<int, Element> liveTpl; double livePitch = 0; bool liveSlick = false, livePaused = false; uint32_t liveKeys = 0; int liveLiquid = 0, liquidSent = -1;   // templates of the live elements and the state they show
   const QcMinimapOut* mmView = nullptr; TextMinimapState mm = {}; const float* mmTrail = nullptr; const float* mmGhost = nullptr;
   std::string pausedHint;
-  std::string timerStatus; double conHeight = 0.5, conOpacity = 0.9, conScale = 1.0;
+  std::string timerStatus; double conHeight = 0.5, conOpacity = 0.9, conScale = 1.0; uint32_t chatSpacing = 150, chatFont = 16, tfCfgFont = 0; double chatX = -1, chatY = -1, tfCfgX = -1, tfCfgY = -1; uint32_t chatW = 0, chatH = 0; bool chatHidden = false, chatOled = false;
   TextHudLayout hudLayout;
   int devW = 0, devH = 0;   // the target's size in device px (set by record)
   std::vector<HudDraw> draws; const uint8_t* cur = nullptr; uint32_t curBytes = 0; uint32_t serial = 0; bool haveSerial = false; uint32_t nVerts = 0;
@@ -89,6 +90,19 @@ void Hud::setLayout(const std::vector<std::pair<std::string, double>>& fields) {
     if (name == "oledRows") oledRows = static_cast<uint32_t>(static_cast<int64_t>(value));
     if (name == "oledWidgets") oledWidgets = static_cast<uint32_t>(static_cast<int64_t>(value));
   }
+  h.chatSpacing = 150;   // hud.chat.lineHeight in percent of the text size; absent = 150
+  for (const auto& [name, value] : fields) if (name == "chatLineHeight" && value >= 80 && value <= 250) h.chatSpacing = static_cast<uint32_t>(value + 0.5);
+  h.chatFont = 16;   // hud.chat.font in px; absent = 16
+  for (const auto& [name, value] : fields) if (name == "chatFont" && value >= 8 && value <= 40) h.chatFont = static_cast<uint32_t>(value + 0.5);
+  h.chatX = h.chatY = -1; h.chatW = h.chatH = 0; h.chatHidden = false;   // hud.elements.chat / hud.chat; absent = the default place and size
+  for (const auto& [name, value] : fields) {
+    if (name == "chatX" && value >= 0 && value <= 1) h.chatX = value;
+    else if (name == "chatY" && value >= 0 && value <= 1) h.chatY = value;
+    else if (name == "chatWidth" && value >= 150 && value <= 1600) h.chatW = static_cast<uint32_t>(value + 0.5);
+    else if (name == "chatHeight" && value >= 80 && value <= 1200) h.chatH = static_cast<uint32_t>(value + 0.5);
+    else if (name == "chatHidden") h.chatHidden = value != 0;
+  }
+  h.chatOled = (oledWidgets & (1u << 10)) != 0;
   h.pushLayout();
   text_hud_set_oled(oledRows, oledWidgets);
 }
@@ -96,7 +110,15 @@ void Hud::Impl::pushLayout() {   // the player's layout into the engine; with a 
   TextHudLayout L = hudLayout; if (!playerHudVisible || (speedoMode >= 1 && speedoMode <= 3)) L.speedFlags |= 1u;
   memcpy(text_hud_layout_addr(), &L, sizeof L);
 }
+static float s_uiScale = 1.f;   // the text engine's raster scale (it outlives a match)
+void Hud::setPixelDensity(float density) {
+  Impl& h = *m; if (!h.ok) return; const float s = std::min(4.f, std::max(1.f, floorf(density * 100.f + .5f) / 100.f)); if (s == h.rasterScale) return;
+  text_reset_hud(); text_set_ui_scale(s); text_hud_reset(); h.uiScale = h.rasterScale = s_uiScale = s; logf("HUD ui scale %.2f (monitor changed)", s);
+}
 void Hud::setUiScale(float scale) {
+#if !defined(NC_WINDOWS)
+  (void)scale; return;   // Linux follows the window (setPixelDensity); the hidden page's value can be from the previous monitor
+#endif
   Impl& h = *m; if (!h.ok || scale < 0.5f || scale > 8.f) return; const float s = std::floor(scale * 100.f + .5f) / 100.f; if (s == h.uiScale) return;
   h.uiScale = s; logf("HUD ui scale %.2f", s);
 }
@@ -256,7 +278,20 @@ bool open(uint32_t mode, uint32_t hostId) {
   return opened;
 }
 void close(uint32_t reason) { text_tf_close(reason); flushEvents(); }
-void reset() { { std::lock_guard<std::mutex> lk(g_mu); g_in.clear(); } g_held.clear(); g_pending.on = false; if (text_tf_state()) text_tf_close(6); flushEvents(); }
+// The console survives a map change: the field is closed with the old view (which clears its text), so the line is held here and put back. Dropped after a minute, so a much later match does not open it.
+static bool g_keptOn = false; static std::string g_kept; static int64_t g_keptAt = 0;
+void keepConsole() {
+  if (!(text_tf_state() & TF_STATE_CONSOLE)) return;
+  g_kept.assign((const char*)text_tf_bytes(0), text_tf_info(0)); g_keptAt = nowMs(); g_keptOn = true;
+}
+void restoreConsole() {
+  if (!g_keptOn) return;
+  if (nowMs() - g_keptAt > 60000 || text_tf_state()) { g_keptOn = false; return; }
+  text_tf_open(TF_CONSOLE, 0);
+  if (text_tf_state() & TF_STATE_CONSOLE) { g_keptOn = false; text_tf_paste((const uint8_t*)g_kept.data(), (uint32_t)g_kept.size()); }
+  flushEvents();
+}
+void reset() { keepConsole(); { std::lock_guard<std::mutex> lk(g_mu); g_in.clear(); } g_held.clear(); g_pending.on = false; if (text_tf_state()) text_tf_close(6); flushEvents(); }
 void frame(double dtMs) {
   std::vector<In> in; { std::lock_guard<std::mutex> lk(g_mu); in.swap(g_in); }
   const int64_t now = nowMs();
@@ -295,13 +330,13 @@ void Hud::logMouse(int kind, double px, double py, bool shift) {
   if (kind == LOG_DOWN) { clicks = (now - h.lastDownMs < 450 && std::fabs(x - h.lastDownX) < 5 && std::fabs(y - h.lastDownY) < 5) ? h.downClicks % 3 + 1 : 1; h.downClicks = clicks; h.lastDownMs = now; h.lastDownX = x; h.lastDownY = y; }   // the 2nd / 3rd press in a row: double / triple click
   if (h.logEvs.size() < 512) h.logEvs.push_back({kind, x, y, shift ? 1u : 0u, clicks, 0});
 }
-void Hud::logWheel(double notches) { std::lock_guard<std::mutex> lk(m->logMu); if (m->logEvs.size() < 512) m->logEvs.push_back({3, 0, 0, 0, 0, notches}); }
+void Hud::logWheel(double notches, double px, double py) { std::lock_guard<std::mutex> lk(m->logMu); if (m->logEvs.size() < 512) m->logEvs.push_back({3, (float)(px / m->uiScale), (float)(py / m->uiScale), 0, 0, notches}); }
 void Hud::Impl::pumpLog() {   // the mouse on the open text field: text_tf_pointer in layout px; the box draws and handles the log view, the close buttons and the field
   std::vector<LogEv> evs; { std::lock_guard<std::mutex> lk(logMu); evs.swap(logEvs); }
   if (!tf::state()) { logDrag = false; return; }   // no box open: the events are dropped
   const double now = nowMs();
   for (const LogEv& e : evs) {
-    if (e.kind != 3) { lastX = e.x; lastY = e.y; }
+    lastX = e.x; lastY = e.y;
     if (e.kind == 3) { text_tf_wheel(lastX, lastY, (float)(e.wheel * 3.0 * 20.0)); tf::flushEvents(); continue; }   // three lines a notch (a line is about 20 px)
     if (e.kind == 0) btnDown = true; else if (e.kind == 2) btnDown = false; const uint32_t buttons = btnDown ? 1u : 0u;
     uint32_t r = text_tf_pointer((uint32_t)e.kind, e.x, e.y, e.mods, buttons);
@@ -376,7 +411,7 @@ bool Hud::init(const Context& ctx, VkRenderPass renderPass, const std::string& f
   // ---- the text engine: fonts in fallback order, then the monospace and black faces
   // The text engine lives in the core library, which stays loaded for the whole process while matches come and go: it is set up ONCE (its font data must outlive every match, and text_init is once only); a later match
   // only asks it to resend every glyph and page to the new GPU objects (text_hud_reset).
-  static bool s_textReady = false; static float s_uiScale = 1.f; static std::vector<std::vector<uint8_t>> s_fonts;
+  static bool s_textReady = false; static std::vector<std::vector<uint8_t>> s_fonts;
   if (s_textReady) { h.uiScale = h.rasterScale = s_uiScale; text_hud_reset(); }
   else {
   text_init();
@@ -564,18 +599,21 @@ void Hud::prepare(VkCommandBuffer cb, int W, int H, const HudNumbers& n) {
   if (h.cgazOn) { TextCgazState* st = (TextCgazState*)h.cgazState; st->fbWidth = (uint32_t)W; st->fbHeight = (uint32_t)H; text_hud_cgaz(st); }
   {   // the chat box and the console: the core's text field draws the whole box (chrome, log view, field, close buttons); the fading feed shows while the chat box is closed
     const uint32_t st = tf::state();
-    const uint32_t boxW = (uint32_t)std::max(200, std::min(640, W - 72)), boxH = (uint32_t)std::max(120, std::min(440, H - 100));   // the chat box (640 x 440, bottom 90 px up) shrinks to fit a small window
-    if (h.conHeight != h.tfCfgH || h.conOpacity != h.tfCfgO || h.conScale != h.tfCfgS || boxW != h.tfCfgBW || boxH != h.tfCfgBH) { h.tfCfgH = h.conHeight; h.tfCfgO = h.conOpacity; h.tfCfgS = h.conScale; h.tfCfgBW = boxW; h.tfCfgBH = boxH; text_tf_config(-1, -1, boxW, boxH, 0, h.conHeight, h.conOpacity, h.conScale); }   // on change only; the chat box keeps its default place and size
+    chatLineSpacing(h.chatSpacing);   // before the chat box, the feed and the history box
+    const uint32_t boxW = (uint32_t)std::max(200, std::min(h.chatW ? (int)h.chatW : 640, W - 72)), boxH = (uint32_t)std::max(120, std::min(h.chatH ? (int)h.chatH : 440, H - 100));   // the chat box (default 640 x 440, bottom 90 px up) shrinks to fit a small window
+    if (h.conHeight != h.tfCfgH || h.conOpacity != h.tfCfgO || h.conScale != h.tfCfgS || boxW != h.tfCfgBW || boxH != h.tfCfgBH || h.chatFont != h.tfCfgFont || h.chatX != h.tfCfgX || h.chatY != h.tfCfgY) { h.tfCfgX = h.chatX; h.tfCfgY = h.chatY; h.tfCfgFont = h.chatFont; h.tfCfgH = h.conHeight; h.tfCfgO = h.conOpacity; h.tfCfgS = h.conScale; h.tfCfgBW = boxW; h.tfCfgBH = boxH; text_tf_config(h.chatX, h.chatY, boxW, boxH, h.chatFont, h.conHeight, h.conOpacity, h.conScale); }   // on change only
     if (st & (TF_STATE_CHAT | TF_STATE_TEAM | TF_STATE_CONSOLE)) text_tf_draw((uint32_t)W, (uint32_t)H, nowMs());
-    if (!(st & (TF_STATE_CHAT | TF_STATE_TEAM | TF_STATE_CONSOLE)) && !h.chat.empty()) {   // the chat feed: bottom-left at 36 / 90, at most 640 px wide (half the window minus 170), the last lines in white / green
-      const float s = 1.f; const float left = 36 * s, bottom = (float)H - 90 * s; const uint32_t width = (uint32_t)std::max(60.f, std::min(720.f * s, (float)W - 72.f * s));   // a bit wider than the open chat box (640), so wide tables such as !overalltop wrap the same in both
-      const uint32_t sz = text_size_for_px((uint32_t)(16 * s + .5f)); const uint8_t* ct = (const uint8_t*)h.chat.data(); const uint32_t cn = (uint32_t)h.chat.size();
+    if (!(st & (TF_STATE_CHAT | TF_STATE_TEAM | TF_STATE_CONSOLE)) && !h.chat.empty() && !h.chatHidden) {   // the chat feed: the HUD layout's place and size, by default bottom-left at 36 / 90, the last lines in white / green
+      const float s = 1.f; const float left = h.chatX >= 0 ? std::round((float)(h.chatX * W)) : 36 * s, bottom = h.chatY >= 0 ? std::round((float)(h.chatY * H)) : (float)H - 90 * s; const uint32_t width = h.chatW ? h.chatW : (uint32_t)std::max(60.f, std::min(720.f * s, (float)W - 72.f * s));   // a bit wider than the open chat box (640), so wide tables such as !overalltop wrap the same in both
+      const uint32_t sz = text_size_for_px((uint32_t)(h.chatFont * s + .5f)); const uint8_t* ct = (const uint8_t*)h.chat.data(); const uint32_t cn = (uint32_t)h.chat.size();
+      if (h.chatOled) text_hud_alpha_begin(153);   // hud-editor.js HUD_OLED_ALPHA
       if (h.chatHistory) {   // +chat held (hud-feed.mjs, ch.history): the same lines in a dark box, as tall as its wrapped lines (at most 440 px), padding 6 x 10, drawn with the same call inside it
-        const float hw = (float)width; text_lv_config(0, 100, 100, sz, 0, 3, 200); const uint32_t lh = text_lv_line_height(0);
+        const float hw = std::max(60.f, std::min(640.f, W / 2.f - 170.f)); text_lv_config(0, 100, 100, sz, 0, 3, 200); const uint32_t lh = text_lv_line_height(0);
         const float bh = std::min(440.f * s, (float)(text_hud_chat(0, 0, (uint32_t)(hw - 20 * s), 0, sz, 0, ct, cn, 0, 2 | 0x100) & 0xFFFF) * (float)lh + 12 * s);
         text_hud_rect(3, left, bottom - bh, hw, bh, 0xCC1C150Cu);
         text_hud_chat(left + 10 * s, bottom - 6 * s, (uint32_t)(hw - 20 * s), (uint32_t)(428 * s), sz, 0xFFFFFFFFu, ct, cn, 0, 2);
-      } else text_hud_chat(left, bottom, width, (uint32_t)(440 * s), sz, 0xFFFFFFFFu, ct, cn, 0, 2);   // bold (style 2), as the open chat box and the history view draw it
+      } else text_hud_chat(left, bottom, width, h.chatH ? h.chatH : (uint32_t)(440 * s), sz, 0xFFFFFFFFu, ct, cn, 0, 2);   // bold (style 2), as the open chat box and the history view draw it
+      if (h.chatOled) text_hud_alpha_end();
     }
     if (st & TF_STATE_COMPOSING) { float cr[4] = {}; text_tf_caret_rect(cr); tf::setCaret(cr[0] * h.uiScale, cr[1] * h.uiScale, cr[2] * h.uiScale, cr[3] * h.uiScale); }   // framebuffer px, for the IME's candidate window
   }

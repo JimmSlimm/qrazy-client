@@ -104,6 +104,7 @@ class View {
     if (!code.empty()) packet->SetString("code", code);
     if (!reason.empty()) packet->SetString("reason", reason);
     if (std::strcmp(state, "started") == 0) {
+      packet->SetInt("soundPack", 1);   // the page may send {op:'soundpack'}
       if (appHudFeed()) packet->SetInt("hudFeed", 1);
       if (appAudioFeed()) packet->SetInt("audioFeed", 1);
     }
@@ -181,7 +182,8 @@ class View {
       return;
     }
     if (request.simop) {
-      if (shown_ || request.soundfact || payload.find("\"runack\"") != std::string::npos) appSimOp(payload);
+      if (!request.forward.empty()) { if (running_) appSimOp(request.forward); }
+      else if (shown_ || request.soundfact || payload.find("\"runack\"") != std::string::npos) appSimOp(payload);
       else if (running_ && held_.size() < 256) held_.push_back(payload);
       return;
     }

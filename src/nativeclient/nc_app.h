@@ -37,7 +37,7 @@ void appSetPageHud(const std::string& json);    // embedded: chat lines and the 
 void appSetSimOut(void (*f)(const char* json));   // embedded: the sim events the page may want for its HUD texts (pickups, deaths, run events ...): {"t": timerMs, "events": [...]}
 int appClickElement(int px, int py, int* element, int* index, char* url, int cap);   // a click on a clickable element (framebuffer px): 0 nothing, 1 forward click (element, index) to the page, 2 open the address in url (map-info link)
 void appLogMouse(int kind, int px, int py, bool shift);   // the open chat box / console: kind 0 down, 1 move, 2 up (framebuffer px)
-void appLogWheel(double notches);                         // +1 = up (towards older lines)
+void appLogWheel(double notches, int px, int py);                         // +1 = up (towards older lines)
 void appSimOp(const std::string& json);   // embedded: an op of the page for the running sim (respawn, mode, cmd ...), any thread; applied before the next tick
 bool appTyping();   // a text box (chat / console) is open: the page takes the keyboard
 // The core's text field (chat / team chat / console). Text input reaches it from the host window's thread; the keys come from raw input on the render thread.

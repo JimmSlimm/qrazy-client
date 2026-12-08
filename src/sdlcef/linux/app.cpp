@@ -580,7 +580,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
   void OnPopupShow(CefRefPtr<CefBrowser>, bool show) override { popup_visible=show; dirty=true; }
   void OnPopupSize(CefRefPtr<CefBrowser>, const CefRect& rect) override { popup_rect=rect; dirty=true; }
   bool OnCursorChange(CefRefPtr<CefBrowser>, CefCursorHandle, cef_cursor_type_t type, const CefCursorInfo&) override {
-    if (hidden_check) return true;
+    if (hidden_check || MatchShown()) return true; /* the hidden page does not pick the match's cursor */
     SDL_SystemCursor shape = SDL_SYSTEM_CURSOR_DEFAULT;
     if (type == CT_HAND) shape = SDL_SYSTEM_CURSOR_POINTER;
     else if (type == CT_IBEAM) shape = SDL_SYSTEM_CURSOR_TEXT;
@@ -1277,6 +1277,7 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
         if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) closing = true;
 #ifdef QRAZY_NATIVE_VULKAN
         if (native_view.Shown()) {
+          if (client->cursor) { SDL_SetCursor(SDL_GetDefaultCursor()); SDL_DestroyCursor(client->cursor); client->cursor=nullptr; } /* a hand left over from the menu */
           // The match has the window: its input goes there. The page is brought up to date on return.
           if (SDL_GetWindowFromEvent(&event) == window) {
             native_view.Event(window, event);

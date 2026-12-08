@@ -28,6 +28,7 @@ struct FileSource {
   bool mountFile(const std::string& virtualPath, const std::string& path, uint64_t offset, uint64_t size);
   bool readFrom(int archive, const std::string& rel, std::vector<uint8_t>& out) const;
   int archiveCount() const;
+  void append(FileSource&& other);   // other's archives after the ones mounted here (lowest priority; earlier archive indices stay)
  private:
   bool readEntry(int archive, unsigned index, std::vector<uint8_t>& out) const;
   struct Zip; std::vector<std::shared_ptr<Zip>> zips_;
