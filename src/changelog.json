@@ -1,6 +1,16 @@
 {
   "releases": [
     {
+      "version": "0.8.2",
+      "date": "2026-12-09",
+      "added": [],
+      "changed": [],
+      "fixed": [
+        "Windows and Linux: Players who load a new map before you are no longer invisible and unspectatable.",
+        "Windows and Linux: Text shadows in chat and the HUD now sit at an even distance for every letter at fractional UI scales."
+      ]
+    },
+    {
       "version": "0.8.1",
       "date": "2026-12-08",
       "added": [

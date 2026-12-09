@@ -70,6 +70,16 @@ static bool mapStateFrame(bool binary, const uint8_t* data, size_t size) {
          text.rfind("{\"type\":\"world\"", 0) == 0;
 }
 
+// A passed map vote: everyone is loading until the hub says otherwise. Done on
+// arrival, because a fast peer's "loaded" can come before our old map closes.
+static bool passedMapVote(std::string_view text) {
+  if (text.rfind("{\"type\":\"voteend\"", 0) != 0) return false;
+  J msg;
+  if (!parseJson(std::string(text), msg) || msg.str("kind") != "map") return false;
+  const J* passed = msg.get("passed");
+  return passed && passed->t == J::Bool && passed->b;
+}
+
 bool Hub::sendPending() {
   while (outputOffset_ < outputSize_) {
     const uint8_t* p = output_.data() + outputOffset_;
@@ -100,7 +110,6 @@ void Hub::mapLoading() {
   readyMap_.clear();
   loadedSent_ = false;
   if (!coreNet()) return;
-  qc_peer_clear_samples();
   dropMapState();
   retryFacts_.erase(std::remove_if(retryFacts_.begin(), retryFacts_.end(), [](const HubRequest& r) {
     return r.kind == QC_NET_LOADED || r.kind == QC_NET_SPEED;
@@ -272,6 +281,7 @@ void Hub::service(const std::function<void(int, const std::string&)>& follow) {
                                 msg.str("r").c_str(), msg.num("t", -1), bits);
       }
     }
+    if (!r.binary && passedMapVote(r.data)) qc_peer_clear_samples();
     if (bits > 0) {
       if (bits & QC_NET_PUMP) drain();
       // The hub ignores everything sent before the join completes, and the core

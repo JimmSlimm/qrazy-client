@@ -32,6 +32,7 @@
 #include "include/cef_load_handler.h"
 #include "include/cef_download_handler.h"
 #include "../demo_download.h"
+#include "../freeze_log.h"
 #include "include/cef_dialog_handler.h"
 #include "include/cef_context_menu_handler.h"
 #include "desktop_worker.h"
@@ -452,6 +453,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     if(!frame->IsMain()||!loading||recovering||!Trusted(frame->GetURL()))return;
     if(code>=400){Fail("GAME SERVER UNAVAILABLE",code==502||code==503||code==504);return;}
     if(!FinishLoad(Trusted(frame->GetURL()),code))return;
+    frame->ExecuteJavaScript(kFreezeLogJs,kFreezeLogUrl,0);
     // A completed navigation ends connection recovery. Leaving its timer active
     // interrupts an already connected game when the five-minute window expires.
     server_retry.Stop();
@@ -530,8 +532,12 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
   // Website console payloads can contain user data. Keep them out of native
   // production diagnostics; loading/rendering failures have separate handlers.
-  bool OnConsoleMessage(CefRefPtr<CefBrowser>, cef_log_severity_t, const CefString&,
-                        const CefString&, int) override { return true; }
+  // The one exception: the client's own freeze log (freeze_log.h).
+  bool OnConsoleMessage(CefRefPtr<CefBrowser>, cef_log_severity_t, const CefString& message,
+                        const CefString& source, int) override {
+    if(source.ToString()==kFreezeLogUrl)std::fprintf(stderr,"%s\n",message.ToString().substr(0,600).c_str());
+    return true;
+  }
   void GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) override { int w,h; SDL_GetWindowSizeInPixels(window, &w,&h); rect = CefRect(0,0,std::max(w,1),std::max(h,1)); }
   void OnAfterCreated(CefRefPtr<CefBrowser> b) override {
     browser = b;

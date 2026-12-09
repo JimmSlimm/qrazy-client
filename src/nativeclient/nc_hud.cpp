@@ -547,7 +547,7 @@ void Hud::Impl::buildVertices(const uint8_t* wire) {
         if (m.tex != 0) break;   // the static interim atlases are not used by the engine's producers
         for (uint32_t k = 0; k < m.count; ++k) {
           const hud::Glyph& g = gl[m.first + k];
-          const float px = S != 1.f ? floorf(S * (m.x + g.dx26 / 64.f) + .5f) / S : m.x + (float)((g.dx26 + 32) >> 6), py = S != 1.f ? floorf(S * (m.y + g.dy26 / 64.f) + .5f) / S : m.y + (float)((g.dy26 + 32) >> 6);   // whole pixels, rounded per glyph (9.5)
+          const float px = (floorf(S * m.x + .5f) + floorf(S * g.dx26 / 64.f + .5f)) / S, py = (floorf(S * m.y + .5f) + floorf(S * g.dy26 / 64.f + .5f)) / S;   // run origin and glyph offset rounded separately, so a shadow copy keeps one offset for every glyph
           auto d = defs.find(g.glyphId); if (d == defs.end() || !d->second.w) continue; const hud::GlyphDef& e = d->second;
           // The core's atlas keeps its raster scale for the life of the process.
           const float st = (e.reserved ? e.reserved : 256) / (256.f * rasterScale);

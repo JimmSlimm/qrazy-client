@@ -45,6 +45,7 @@
 #include "server_retry.h"
 #include "client_destination.h"
 #include "../date_binding.h"
+#include "../freeze_log.h"
 #include "date_format.h"
 
 #ifdef QRAZY_NATIVE_CLIENT
@@ -778,6 +779,7 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
   }
   void LoadEnded(bool main,bool trusted,int code){
     if(!main||!loading||recovering||!trusted)return;
+    if(browser)browser->GetMainFrame()->ExecuteJavaScript(kFreezeLogJs,kFreezeLogUrl,0);
     if(code>=400){Fail(code==502||code==503||code==504);return;}if(FinishLoad(true,code)){server_retry.Stop();SDL_SetWindowTitle(window,client_title.c_str());const bool focused=Focused();Host([focused](CefRefPtr<CefBrowserHost> host){host->SetFocus(focused);host->SetAudioMuted(!focused);});}
   }
   void OnLoadError(CefRefPtr<CefBrowser>,CefRefPtr<CefFrame> frame,ErrorCode code,const CefString&,const CefString& url) override{
