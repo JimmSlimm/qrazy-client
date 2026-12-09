@@ -39,6 +39,8 @@ static const char* const kCoreFunctions[] = {
   "qc_ses_settings",
   "qc_ses_settings_values",
   "qc_ses_camera",
+  "qc_ses_replay_hud",
+  "qc_ses_follow_glow",
   "qc_sim_out",
   "qc_sim_weapon_held",
   "qc_sim_spawn_yaw",
@@ -125,6 +127,7 @@ static const char* const kCoreFunctions[] = {
   "qc_track_point",
   "qc_peer_fx_json",
   "qc_peer_fx_frame",
+  "qc_sim_fx_frame",
   "qc_peer_fx_events",
   "qc_peer_cues",
   "qc_avatar_frame",
@@ -206,6 +209,8 @@ static const char* const kCoreFunctions[] = {
   "rc_splash_pose",
   "rc_orient_unit",
   "rc_gauntlet_spin",
+  "rc_gun_rotors",
+  "rc_gun_rotor_angle",
   "rc_mg_spin",
   "rc_beam_build",
   "rc_ghost_path",
@@ -502,6 +507,8 @@ static void (*p_qc_ses_zoom_projection)(double viewFovY, double baseFovY);
 static int (*p_qc_ses_settings)(const char* json, int n);
 static const QcSettings* (*p_qc_ses_settings_values)(void);
 static int (*p_qc_ses_camera)(double now, const QcCameraInput* in, QcCamera* out);
+static int (*p_qc_ses_replay_hud)(int on,unsigned owned,int held,int glow,int speed,int timerMs);
+static int (*p_qc_ses_follow_glow)(void);
 static const double* (*p_qc_sim_out)(void);
 static int (*p_qc_sim_weapon_held)(void);
 static double (*p_qc_sim_spawn_yaw)(void);
@@ -588,6 +595,7 @@ static int (*p_qc_peer_state_out)(const QcWireState* s, double now, int force, u
 static int (*p_qc_track_point)(const double* samples, int count, int stride, int counterSlot, int rule, double t, int cursor, QcTrackPoint* out);
 static int (*p_qc_peer_fx_json)(const char* json, size_t n, double now);
 static int (*p_qc_peer_fx_frame)(double now, QcPeerFx* out, int capacity);
+static int (*p_qc_sim_fx_frame)(QcPeerFx* out, int capacity);
 static int (*p_qc_peer_fx_events)(double now, QcPeerFxEvent* out, int capacity);
 static int (*p_qc_peer_cues)(double now, QcCue* out, int capacity);
 static int (*p_qc_avatar_frame)(const QcAvatarIn* in, int n, const QcPeerCamera* camera, QcPeerNode* nodes, int nodeCapacity);
@@ -669,6 +677,8 @@ static const double* (*p_rc_fit_standard)(double scale);
 static const double* (*p_rc_splash_pose)(double ox, double oy, double oz, double nx, double ny, double nz, int hasNormal, double age, double qx, double qy, double qz, double qw);
 static const double* (*p_rc_orient_unit)(double fx, double fy, double fz, double tx, double ty, double tz);
 static double (*p_rc_gauntlet_spin)(double dt, int attacking);
+static void (*p_rc_gun_rotors)(double dt, int weapon, int firing, int attackHeld);
+static double (*p_rc_gun_rotor_angle)(int which);
 static double (*p_rc_mg_spin)(double dt, int firing);
 static int (*p_rc_beam_build)(double fx, double fy, double fz, double tx, double ty, double tz);
 static int (*p_rc_ghost_path)(const double* samples, int n);
@@ -952,6 +962,8 @@ void qc_ses_zoom_projection(double viewFovY, double baseFovY) { p_qc_ses_zoom_pr
 int qc_ses_settings(const char* json, int n) { return p_qc_ses_settings(json, n); }
 const QcSettings* qc_ses_settings_values(void) { return p_qc_ses_settings_values(); }
 int qc_ses_camera(double now, const QcCameraInput* in, QcCamera* out) { return p_qc_ses_camera(now, in, out); }
+int qc_ses_replay_hud(int on,unsigned owned,int held,int glow,int speed,int timerMs) { return p_qc_ses_replay_hud(on, owned, held, glow, speed, timerMs); }
+int qc_ses_follow_glow(void) { return p_qc_ses_follow_glow(); }
 const double* qc_sim_out(void) { return p_qc_sim_out(); }
 int qc_sim_weapon_held(void) { return p_qc_sim_weapon_held(); }
 double qc_sim_spawn_yaw(void) { return p_qc_sim_spawn_yaw(); }
@@ -1038,6 +1050,7 @@ int qc_peer_state_out(const QcWireState* s, double now, int force, uint8_t out26
 int qc_track_point(const double* samples, int count, int stride, int counterSlot, int rule, double t, int cursor, QcTrackPoint* out) { return p_qc_track_point(samples, count, stride, counterSlot, rule, t, cursor, out); }
 int qc_peer_fx_json(const char* json, size_t n, double now) { return p_qc_peer_fx_json(json, n, now); }
 int qc_peer_fx_frame(double now, QcPeerFx* out, int capacity) { return p_qc_peer_fx_frame(now, out, capacity); }
+int qc_sim_fx_frame(QcPeerFx* out, int capacity) { return p_qc_sim_fx_frame(out, capacity); }
 int qc_peer_fx_events(double now, QcPeerFxEvent* out, int capacity) { return p_qc_peer_fx_events(now, out, capacity); }
 int qc_peer_cues(double now, QcCue* out, int capacity) { return p_qc_peer_cues(now, out, capacity); }
 int qc_avatar_frame(const QcAvatarIn* in, int n, const QcPeerCamera* camera, QcPeerNode* nodes, int nodeCapacity) { return p_qc_avatar_frame(in, n, camera, nodes, nodeCapacity); }
@@ -1119,6 +1132,8 @@ const double* rc_fit_standard(double scale) { return p_rc_fit_standard(scale); }
 const double* rc_splash_pose(double ox, double oy, double oz, double nx, double ny, double nz, int hasNormal, double age, double qx, double qy, double qz, double qw) { return p_rc_splash_pose(ox, oy, oz, nx, ny, nz, hasNormal, age, qx, qy, qz, qw); }
 const double* rc_orient_unit(double fx, double fy, double fz, double tx, double ty, double tz) { return p_rc_orient_unit(fx, fy, fz, tx, ty, tz); }
 double rc_gauntlet_spin(double dt, int attacking) { return p_rc_gauntlet_spin(dt, attacking); }
+void rc_gun_rotors(double dt, int weapon, int firing, int attackHeld) { p_rc_gun_rotors(dt, weapon, firing, attackHeld); }
+double rc_gun_rotor_angle(int which) { return p_rc_gun_rotor_angle(which); }
 double rc_mg_spin(double dt, int firing) { return p_rc_mg_spin(dt, firing); }
 int rc_beam_build(double fx, double fy, double fz, double tx, double ty, double tz) { return p_rc_beam_build(fx, fy, fz, tx, ty, tz); }
 int rc_ghost_path(const double* samples, int n) { return p_rc_ghost_path(samples, n); }
@@ -1409,6 +1424,8 @@ bool bindCoreTable(void* library, std::string& missing, bool bind) {
     {"qc_ses_settings", (void**)&p_qc_ses_settings},
     {"qc_ses_settings_values", (void**)&p_qc_ses_settings_values},
     {"qc_ses_camera", (void**)&p_qc_ses_camera},
+    {"qc_ses_replay_hud", (void**)&p_qc_ses_replay_hud},
+    {"qc_ses_follow_glow", (void**)&p_qc_ses_follow_glow},
     {"qc_sim_out", (void**)&p_qc_sim_out},
     {"qc_sim_weapon_held", (void**)&p_qc_sim_weapon_held},
     {"qc_sim_spawn_yaw", (void**)&p_qc_sim_spawn_yaw},
@@ -1495,6 +1512,7 @@ bool bindCoreTable(void* library, std::string& missing, bool bind) {
     {"qc_track_point", (void**)&p_qc_track_point},
     {"qc_peer_fx_json", (void**)&p_qc_peer_fx_json},
     {"qc_peer_fx_frame", (void**)&p_qc_peer_fx_frame},
+    {"qc_sim_fx_frame", (void**)&p_qc_sim_fx_frame},
     {"qc_peer_fx_events", (void**)&p_qc_peer_fx_events},
     {"qc_peer_cues", (void**)&p_qc_peer_cues},
     {"qc_avatar_frame", (void**)&p_qc_avatar_frame},
@@ -1576,6 +1594,8 @@ bool bindCoreTable(void* library, std::string& missing, bool bind) {
     {"rc_splash_pose", (void**)&p_rc_splash_pose},
     {"rc_orient_unit", (void**)&p_rc_orient_unit},
     {"rc_gauntlet_spin", (void**)&p_rc_gauntlet_spin},
+    {"rc_gun_rotors", (void**)&p_rc_gun_rotors},
+    {"rc_gun_rotor_angle", (void**)&p_rc_gun_rotor_angle},
     {"rc_mg_spin", (void**)&p_rc_mg_spin},
     {"rc_beam_build", (void**)&p_rc_beam_build},
     {"rc_ghost_path", (void**)&p_rc_ghost_path},

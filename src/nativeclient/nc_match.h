@@ -134,26 +134,30 @@ class AvatarView {
 class PeerFxView {
  public:
   // followed: the player watched in first person (0 none); their cable starts at followedFrom, the first-person hook origin
-  void update(World& w, double now, bool runway, int followed, const double* followedFrom) {
-    nextMissiles_.clear(); nextHooks_.clear(); const int n = qc_peer_fx_frame(now, fx_, QC_FX_MAX);
+  void update(World& w, double now, bool runway, int followed, const double* followedFrom, bool own = false) {
+    nextMissiles_.clear(); nextHooks_.clear(); nWatched_ = 0; int n = qc_peer_fx_frame(now, fx_, QC_FX_MAX);
+    if (own) { const int no = qc_sim_fx_frame(fx_ + n, QC_SIM_FX_MAX); if (no > 0) n += no; }   // the player's own shots: the same records, always solid
+    nextBlasts_.clear();
     for (int i = 0; i < n; ++i) { const QcPeerFx& r = fx_[i];
-      if (r.kind == QC_FX_MISSILE) { const int id = World::PEER_PROJECTILE_BASE + r.id; insert(nextMissiles_, id); const bool isNew = !contains(missiles_, id); w.fxProjectile(id, r.weapon, r.pos, r.dir, isNew); }
-      else if (r.kind == QC_FX_HOOK) { const int s = r.slot + 1; insert(nextHooks_, s); w.fxHook(followed > 0 && r.id == followed ? followedFrom : r.from, r.pos, r.t, (r.flags & QC_FXF_ATTACHED) != 0, s); }
+      if (r.kind == QC_FX_BLAST && r.id >= 0x40000000) { insert(nextBlasts_, r.id); if (!contains(blasts_, r.id)) { const double* nn = (r.dir[0] * r.dir[0] + r.dir[1] * r.dir[1] + r.dir[2] * r.dir[2] > 0.5) ? r.dir : nullptr; w.fxBlast(r.reserved1 >> 1, r.pos, blastSplash(r.reserved1 >> 1, r.mode), nn, false); } continue; }
+      if (r.kind == QC_FX_MISSILE) { const int variant = r.reserved1, id = ((variant & 1) ? World::PEER_PROJECTILE_BASE : World::WATCHED_PROJECTILE_BASE) + r.id; insert(nextMissiles_, id); const bool isNew = !contains(missiles_, id); w.fxProjectile(id, variant >> 1, r.pos, r.dir, isNew); }   // the core's finished look: variant = weapon * 2 + ghost
+      else if (r.kind == QC_FX_BLAST && !(r.reserved1 & 1) && nWatched_ < 8) memcpy(watched_[nWatched_++], r.from, sizeof watched_[0]);   // the spectated player's blast: its explosion event below is drawn solid
+      else if (r.kind == QC_FX_HOOK) { const int s = r.slot + 1; insert(nextHooks_, s); w.fxHook((r.flags & QC_FXF_FIRST_PERSON) ? followedFrom : r.from, r.pos, r.t, (r.flags & QC_FXF_ATTACHED) != 0, s); }
     }
     for (int id : missiles_) if (!contains(nextMissiles_, id)) w.fxProjectileEnd(id);
     for (int s : hooks_) if (!contains(nextHooks_, s)) w.fxHookEnd(s);
-    missiles_.swap(nextMissiles_); hooks_.swap(nextHooks_);
+    blasts_.swap(nextBlasts_); missiles_.swap(nextMissiles_); hooks_.swap(nextHooks_);
     const int ne = qc_peer_fx_events(now, ev_, 64);
     for (int i = 0; i < ne; ++i) { const QcPeerFxEvent& e = ev_[i];
       if (e.kind == QC_FXE_HITSCAN) fxShot(w, QC_SESFX_HITSCAN, e.weapon, e.mode, runway, e.a, e.b, e.c, (int)e.aux0, e.fraction);   // the rail's beam is among the core's commands
-      else if (e.kind == QC_FXE_EXPLOSION) { const double* n = (e.flags & 4) ? e.c : nullptr; w.fxBlast(e.weapon, e.a, blastSplash(e.weapon, e.mode), n, true); fxShot(w, QC_SESFX_EXPLOSION, e.weapon, e.mode, runway, nullptr, e.a, n); }
+      else if (e.kind == QC_FXE_EXPLOSION) { const double* n = (e.flags & 4) ? e.c : nullptr; bool mine = false; for (int k = 0; k < nWatched_; ++k) mine = mine || (fabs(watched_[k][0] - e.a[0]) + fabs(watched_[k][1] - e.a[1]) + fabs(watched_[k][2] - e.a[2]) < 1.0); w.fxBlast(e.weapon, e.a, blastSplash(e.weapon, e.mode), n, !mine); fxShot(w, QC_SESFX_EXPLOSION, e.weapon, e.mode, runway, nullptr, e.a, n); }
       else if (e.kind == QC_FXE_HOOK_LAND) fxShot(w, QC_SESFX_HOOK_LAND, 0, e.mode, runway, e.a, e.b, nullptr);
     }
   }
  private:
-  QcPeerFx fx_[QC_FX_MAX];
+  QcPeerFx fx_[QC_FX_MAX + QC_SIM_FX_MAX]; std::vector<int> blasts_, nextBlasts_;
   QcPeerFxEvent ev_[64];
-  std::vector<int> missiles_, hooks_, nextMissiles_, nextHooks_;
+  std::vector<int> missiles_, hooks_, nextMissiles_, nextHooks_; double watched_[8][3]; int nWatched_ = 0;
 };
 
 // The followed player's run clock, as of the last HUD message (qc_ses_compose reads it).

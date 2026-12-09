@@ -1,6 +1,16 @@
 {
   "releases": [
     {
+      "version": "0.8.3",
+      "date": "2026-12-09",
+      "added": [],
+      "changed": [],
+      "fixed": [
+        "Windows and Linux: When spectating, the watched player's rockets, grenades and explosions now look solid, like your own.",
+        "Windows and Linux: Other players' grenades are now ghostly grey instead of green."
+      ]
+    },
+    {
       "version": "0.8.2",
       "date": "2026-12-09",
       "added": [],

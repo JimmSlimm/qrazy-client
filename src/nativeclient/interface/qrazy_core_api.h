@@ -204,7 +204,9 @@ typedef struct QcHudFrame {
   int32_t noticeEntities[39]; // target-pickup entity ids in event order, up to 38 and then -1
   QcHud numbers; // local-player live HUD values, in the existing qc_sim_hud layout
 } QcHudFrame;
-int qc_ses_hud(QcHudFrame* out);  // 0 on success, -1 for null. Raw values for the existing HUD recipes.
+int qc_ses_hud(QcHudFrame* out);  // 0 on success, -1 for null. Raw values for the existing HUD recipes. While a player is followed (the peer options' followedNumber) the numbers are THEIRS, made from their "inv" line, the weapon in their hand and their speed (health, armor, ammo, the bar, the powerups running); timerMs is their run's time too (from their "run" line, counting while it runs unpaused; 0 before any line).
+int qc_ses_replay_hud(int on,unsigned owned,int held,int glow,int speed,int timerMs);  // A demo / ghost replay's HUD: qc_ses_hud then returns ITS numbers (on=1; on=0 ends it). owned: bit per weapon number the recording ever holds; held: weapon in hand; glow: powerup bits (quad 1, battle suit 2, haste 4); speed, timerMs: what the viewer shows. No health, armor or ammo is recorded: the bar shows unlimited ammo. Returns 0.
+int qc_ses_follow_glow(void);  // The followed player's weapon glow bits (quad 1, battle suit 2, haste 4; 0 = none or unknown yet): what their view weapon glows with. Read after qc_ses_net_in delivered their "inv" line.
 int qc_ses_hud_keys(int followed);  // Watched movement bits 0-5 for the current hub follow. Pass the POV peer number, or <=0 outside POV.
 
 const double* qc_sim_out(void);          // the 50 doubles the last tick produced (position, velocity, crouched at 13, ...)
@@ -547,13 +549,15 @@ int qc_track_point(const double* samples, int count, int stride, int counterSlot
 // Everything is shown 0.1 s after it arrived (`now` = the host's clock in seconds, the same clock as qc_peer_frame). The shots are traced against the loaded map with the mover state set by qc_dry_set_movers when the host shows another world's doors.
 // A shot that does not fit (64 flights, 128 pending items) is not drawn. Map change / new connection: qc_peer_clear_samples / qc_peer_reset also drop every flight, hook and pending item.
 #define QC_FX_MAX 160            // capacity that always suffices for qc_peer_fx_frame
-#define QC_FX_MISSILE 1          // a flying missile: pos, dir = its unit flight direction (the rocket body points along it), weapon, mode (0 pql 1 vql), id = the flight's id (stable while it flies)
-#define QC_FX_BLAST 2            // an explosion showing: pos = the last flight sample (the blast's centre), from = the impact origin, dir = the surface normal (flags HAS_NORMAL), age 0..1 of the blast's life (0.25 s, plasma 0.12 s)
+#define QC_FX_MISSILE 1          // a flying missile: pos, dir = its unit flight direction (the rocket body points along it), weapon, mode (0 pql 1 vql), id = the flight's id (stable while it flies), reserved0 = the firing player's number (-1 unknown)
+#define QC_FX_BLAST 2            // an explosion showing: pos = the last flight sample (the blast's centre), from = the impact origin, dir = the surface normal (flags HAS_NORMAL), age 0..1 of the blast's life (0.25 s, plasma 0.12 s), reserved0 = the firing player's number (-1 unknown)
 #define QC_FX_HOOK 3             // a grappling hook: pos = the head, from = where the cable leaves the shooter's hand, id = the player's number, slot = the peer's slot, t = the drawn time, flags ATTACHED once it stuck, CROUCHED
 #define QC_FXF_HAS_NORMAL 1
 #define QC_FXF_ATTACHED 2
+#define QC_FXF_WATCHED 8         // diagnostic only: a missile / blast of the spectated player. Hosts draw by the record's `variant` (reserved1), never by this flag.
+#define QC_FXF_FIRST_PERSON 16   // a hook record of the player whose view is shown: the cable leaves the viewer's own view weapon (the host supplies that origin), not `from`
 #define QC_FXF_CROUCHED 4
-typedef struct QcPeerFx { int32_t kind, id, weapon, mode, slot, flags, reserved0, reserved1; double pos[3], dir[3], from[3], age, t, aux; } QcPeerFx;   // 128 bytes
+typedef struct QcPeerFx { int32_t kind, id, weapon, mode, slot, flags, reserved0, reserved1; double pos[3], dir[3], from[3], age, t, aux; } QcPeerFx;   // 128 bytes; reserved0 = the firing player's number for QC_FX_MISSILE / QC_FX_BLAST (the hook's id is already its owner's number); reserved1 = the `variant` (missile / blast): the finished look = weapon * 2 + ghost (the assembly template variant, qc_asm_*): draw exactly this, solid or ghost is already decided
 #define QC_FXE_HITSCAN 1         // a beam hit (machinegun / shotgun pellet / railgun): a = the eye, b = the end, c = the surface normal, fraction, aux0 = the surface's BSP flags, mover = the hit mover's index or -1, flags STARTSOLID 1 / ALLSOLID 2
 #define QC_FXE_EXPLOSION 2       // a missile exploded (at its drawn time): a = the origin, c = the normal (flags HAS_NORMAL 4), weapon, mode
 #define QC_FXE_HOOK_LAND 3       // a hook stuck: a = where the cable started, b = where it landed
@@ -562,6 +566,9 @@ typedef struct QcPeerFxEvent { int32_t kind, weapon, mode, slot, flags, mover, r
 int qc_peer_fx_json(const char* json, size_t n, double now);
 // The records to draw at `now` (missiles, blasts, hooks); also schedules what is due (an explosion's event and cue) and drops what is over. Returns the count, or -1 when capacity < QC_FX_MAX would not hold them all (nothing written).
 int qc_peer_fx_frame(double now, QcPeerFx* out, int capacity);
+#define QC_SIM_FX_MAX 272        // capacity that always suffices for qc_sim_fx_frame
+// The player's OWN missiles and explosions as finished records, the same QcPeerFx layout as qc_peer_fx_frame (kind MISSILE / BLAST, reserved1 = variant, always solid; id = 0x40000000 + the shot's number; a blast's pos and `from` are the impact point, dir its surface normal). Call once per frame after the sim ticked; draw each with qc_asm_fx_pose_peer. Returns the count, or -1 when capacity < QC_SIM_FX_MAX would not hold them all (nothing written).
+int qc_sim_fx_frame(QcPeerFx* out, int capacity);
 // The one-shot events due at `now` (impact marks, explosion marks, hook sparks), oldest first; the rest stays queued. Returns the count taken.
 int qc_peer_fx_events(double now, QcPeerFxEvent* out, int capacity);
 // The sound cues due at `now` (the shot, the wall impact, the explosion), QcCue as qc_dry_cues writes them, with positions in the world. Returns the count taken (at most 64).

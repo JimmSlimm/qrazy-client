@@ -23,7 +23,6 @@
 #include "nc_hub.h"
 #include "nc_match.h"
 #include "nc_match_hud.h"
-#include "nc_watched.h"
 #include "nc_coreload.h"
 #include "render_core.h"
 #include "frame_packet.hpp"
@@ -565,10 +564,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   std::string watchedKeysSender;
   uint32_t watchedKeys = 0;
   unsigned watchedKeysGeneration = 0;
-  uint32_t watchedGlow = 0;
-  int watchedGlowFollow = 0;
   double followEyeFrom = 50, followEyeTo = 50, followEyeChanged = -1e9; int followEyeCrouched = -1, followEyeKey = -2;   // spectator POV: the followed player's eye height eases between standing and crouched (the core's follow mode jumps)
-  nc::WatchedInv watchedInv;   // spectator POV: the followed player's health, weapons, ammo and powerups
   double pageChatView = QC_HUD_CHAT_FEED;   // the page's chat view; holding Tab shows the history instead (shared match)
   bool tabHeld = false;        // Tab is physically down: the only time the information board is drawn in a match
   const bool coreProvidesHudKeys = nc::matchHudKeys(0) >= 0;
@@ -898,15 +894,6 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         if (!watchedSound && !(bits & QC_NET_FOLLOW_STATE) && !traceFollowHud) return;
         nc::J message;
         if (!nc::parseJson(text, message)) return;
-        if ((bits & QC_NET_FOLLOW_STATE) && message.str("type") == "inv" &&
-            nc::isFollowedSender(followN, message.str("id"))) {
-          watchedInv.read(message, followN, nc::inputSeconds(nc::qpcNow()));
-          const double mask = message.num("g", -1);
-          if (mask >= 0 && mask <= 7 && std::floor(mask) == mask) {
-            watchedGlow = static_cast<uint32_t>(mask);
-            watchedGlowFollow = followN;
-          }
-        }
         if ((bits & QC_NET_FOLLOW_STATE) && followN > 0 && message.str("type") == "run" && nc::isFollowedSender(followN, message.str("id"))) {
           const std::string state = message.str("r"); const double t = message.num("t", 0);
           const double previous = trailRunTime + (trailRun == "running" && !trailRunPaused ? std::max(0.0, now - trailRunAt) : 0);
@@ -950,7 +937,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       haveNet = hub.connected();
       if (netGeneration != hub.generation()) {
         netGeneration = hub.generation();
-        watchedGlow = 0; watchedGlowFollow = 0; watchedMoversFollow = 0;
+        watchedMoversFollow = 0;
         watchedTakenFollow = 0; viewItemsDirty = true;
         followClockBoundary = nc::qpcNow();
         ghostClock = {};
@@ -1385,7 +1372,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
             else if (followN == 0) sim.setNoclip(false);
           }
           if (followN != n) {
-            watchedGlow = 0; watchedGlowFollow = 0; watchedInv = {}; watchedMoversFollow = 0;
+            watchedMoversFollow = 0;
             watchedTakenFollow = 0; viewItemsDirty = true;
             qc_sim_trail_clear(); trailRun.clear();
             // HUD deltas and sim ops drain separately. Keep a clock received after this follow op.
@@ -1875,13 +1862,6 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           nc::HudNumbers hn;
           liveNumbers(hn);
           hn.fps = g_set->showFps != 0 ? shownFps : -1;
-          if (followN > 0) {
-            hn.timerMs = following ? ghostClock.timerMs(nc::inputSeconds(nc::qpcNow())) : -1;
-            if (following) {
-              hn.speed = (int)hypot(followPose.vel[0], followPose.vel[2]);
-              watchedInv.apply(hn, followN, followPose.weapon, uint32_t(int64_t(sim.out()[8]) >> 14), nc::inputSeconds(nc::qpcNow()));
-            }
-          }
           hud.prepare(cb, sc.w, sc.h, hn);
           overlay = [&drawHud](VkCommandBuffer b) { drawHud(b); };
         }
@@ -1890,10 +1870,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           const int shotMode = optPql ? 0 : 1; const double eyeNow[3] = {cur.pos[0], cur.pos[1] + (cur.crouched ? 36 : 50), cur.pos[2]};
           for (size_t ei = 0; ei < evs.size(); ++ei) { const nc::Sim::Event& e = evs[ei]; switch (e.type) {
             case 2: nc::fxShot(world, QC_SESFX_HITSCAN, e.weapon, shotMode, optRunway, eyeNow, e.pos, e.dir, e.surface, 0.5); break;   // IMPACT: it exists only below fraction 1, which is all the core reads of it
-            case 3: world.fxProjectile(e.id, e.weapon, e.pos, e.vel, true); break;   // PROJECTILE_SPAWN
-            case 4: case 5: world.fxProjectile(e.id, e.weapon, e.pos, e.vel, false); break;   // UPDATE / BOUNCE
-            case 6: world.fxProjectileEnd(e.id); break;
-            case 7: { const double* n = e.dir[0] * e.dir[0] + e.dir[1] * e.dir[1] + e.dir[2] * e.dir[2] > 0.5 ? e.dir : nullptr; world.fxBlast(e.weapon, e.pos, e.radius, n); nc::fxShot(world, QC_SESFX_EXPLOSION, e.weapon, shotMode, optRunway, nullptr, e.pos, n); break; }   // EXPLOSION: the blast is ours, the scorches the core's
+            case 7: { const double* n = e.dir[0] * e.dir[0] + e.dir[1] * e.dir[1] + e.dir[2] * e.dir[2] > 0.5 ? e.dir : nullptr; nc::fxShot(world, QC_SESFX_EXPLOSION, e.weapon, shotMode, optRunway, nullptr, e.pos, n); break; }   // EXPLOSION: the blast is the core's record, the scorches its events
             case 8: {   // BEAM: the rail. Its IMPACT (when it hit) follows: one call for the shot, so one beam
               const nc::Sim::Event* hit = ei + 1 < evs.size() && evs[ei + 1].type == 2 && evs[ei + 1].weapon == e.weapon && !memcmp(evs[ei + 1].pos, e.to, sizeof e.to) ? &evs[ei + 1] : nullptr;
               nc::fxShot(world, QC_SESFX_HITSCAN, e.weapon, shotMode, optRunway, e.pos, e.to, hit ? hit->dir : nullptr, hit ? hit->surface : 0, hit ? 0.5 : 1.0); if (hit) ++ei; break; }
@@ -1908,7 +1885,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           if (optFxTest && frames == (optShot.empty() ? 40 : optShotFrame - 2)) {   // one of each, in front of the start: a rocket and its blast, a plasma ball, a BFG ball, a grenade, a rail beam, a plasma scorch
             const double up[3] = {0, 1, 0}, p1[3] = {-40, 30, 300}, v1[3] = {0, 0, 1}, p2[3] = {0, 30, 300}, p3[3] = {40, 30, 300}, p4[3] = {80, 30, 300}, e1[3] = {-30, 1, 400}, e2[3] = {30, 1, 400}, b0[3] = {20, 40, 20}, b1[3] = {20, 40, 700};
             world.fxProjectile(1, 5, p1, v1, true); world.fxProjectile(2, 8, p2, v1, true); world.fxProjectile(3, 9, p3, v1, true); world.fxProjectile(4, 4, p4, v1, true); world.fxBlast(5, e1, 120); world.fxMark(3, e1, up, 100, optRunway); world.fxBlast(8, e2, 60); world.fxMark(5, e2, up, 0, optRunway); world.fxMark(4, e2, up, 0, optRunway); world.fxBeam(b0, b1); const double h0[3] = {-15, 40, 10}, h1[3] = {-60, 60, 380}; world.fxHook(h0, h1, 0.5, true); }
-          peerFx.update(world, ta, optRunway, following ? followN : 0, hookFrom);
+          peerFx.update(world, ta, optRunway, following ? followN : 0, hookFrom, followN < 0);
           if (sessionAudio) {
             QcCue peerClock{};
             peerClock.gain = ta;
@@ -1931,10 +1908,10 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           if (camera.gun[0] != 0) world.viewGunUpdate(it == gunHandle.end() ? -1 : it->second, cameraDelta, attack);
           if (!attack || followN >= 0) emptyClicked = false;
           else if (!emptyClicked && it != gunHandle.end() && gunState.ammo == 0) { emptyClicked = true; world.viewGunEmptied(it->second); }
-          uint32_t glow = following && watchedGlowFollow == followN ? watchedGlow : 0;
+          uint32_t glow = following ? (uint32_t)qc_ses_follow_glow() : 0;
           if (followN < 0) for (uint32_t i = 0; i < gunState.puCount && i < 8; ++i) glow |= gunState.puIndex[i] == 0 ? 1u : gunState.puIndex[i] == 3 ? 2u : gunState.puIndex[i] == 1 ? 4u : 0u;
           world.setGunGlow(glow, ta);
-          world.spinViewRotors(cameraDelta, held == 2 && firing, held == 1 && attack);
+          world.spinViewRotors(cameraDelta, held, firing, attack ? 1 : 0);
         }
         world.record(cb, sceneFb, rw, rh, cam, t, poseBytes.data(), nPoses, usePost || useAa ? nullptr : overlay);
       }

@@ -88,6 +88,7 @@ class World {
   void fxProjectile(int id, int weapon, const double pos[3], const double vel[3], bool spawn);
   void fxProjectileEnd(int id);
   static constexpr int PEER_PROJECTILE_BASE = 1000000;
+  static constexpr int WATCHED_PROJECTILE_BASE = 2000000;   // the spectated player's missiles: ids from here are drawn solid, not ghostly
   void fxClearOwnProjectiles();
   void fxBeam(const double from[3], const double to[3]);
   void fxHook(const double from[3], const double to[3], double time, bool attached, int slot = 0);   // the hook cable from the muzzle to the hook head; slot 0 = the player's, 1.. = other players' (one cable each)
@@ -98,7 +99,7 @@ class World {
   void fxSetMarkTime(double seconds);
   int addViewWeapon(int kind);
   // Each frame: the machinegun barrel and the gauntlet rotor turn by the core's own spin (rc_mg_spin / rc_gauntlet_spin; they advance only while firing / attacking).
-  void spinViewRotors(double dt, bool machinegunFiring, bool gauntletAttacking);
+  void spinViewRotors(double dt, int weapon, bool firing, int attackHeld);   // attackHeld -1 = unknown (firing stands in)
   // The same from a contributed weapon file in the file source (+x = barrel), fitted to the built-in shape of fitKind (3 plasma, 4 rocket) like the page does; -1 when the file is not there.
   int addViewWeaponFile(const std::string& glbRel, int fitKind);
   // A file weapon's animation clips (weapon-clips.js), by the weapon's handle; nothing for one without clips. viewGunUpdate every frame the weapon is drawn: another handle than last time restarts from idle.

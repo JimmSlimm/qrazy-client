@@ -240,11 +240,12 @@ static void fxBlastImpl(World::Impl& w, int weapon, const double pos[3], double 
 static void fxProjectileImpl(World::Impl& w, int id, int weapon, const double pos[3], const double vel[3], bool spawn) {
   FxState& fx = fxOf(w); auto it = fx.projs.find(id);
   if (it == fx.projs.end()) {
-    if (!spawn && weapon == 0) return; FxState::Proj p; p.weapon = weapon; p.ghost = id >= World::PEER_PROJECTILE_BASE; auto& fl = fx.freeProj[weapon + (p.ghost ? 100 : 0)];   // another player's projectile is a ghost: its own transparent model, faint
+    if (!spawn && weapon == 0) return; FxState::Proj p; p.weapon = weapon; p.ghost = id >= World::PEER_PROJECTILE_BASE && id < World::WATCHED_PROJECTILE_BASE; auto& fl = fx.freeProj[weapon + (p.ghost ? 100 : 0)];   // another player's projectile is a ghost: its own transparent model, faint
     if (!fl.empty()) { p.node = fl.back(); fl.pop_back(); }
     else { static const char* names[16] = {}; const char* nm = weapon == 5 ? "rocket" : weapon == 4 ? "grenade" : weapon == 8 ? "plasma" : weapon == 9 ? "bfg" : nullptr; (void)names; if (!nm) return;
       const int model = objAddCoreModel(w, 12, false, 0, nullptr, nullptr, nm, nullptr, p.ghost ? 1 : 0, p.ghost ? QC_PS_TRANSPARENT : -1); if (model < 0) return;
       if (p.ghost) for (float* o : w.obj->models[(size_t)model].opacityPtrs) *o = .35f;
+      if (p.ghost && w.obj->models[(size_t)model].diffusePtr) for (int c = 0; c < 3; ++c) w.obj->models[(size_t)model].diffusePtr[c] = (float)srgbToLinear(((0xb8bcc4u >> (16 - 8 * c)) & 255) / 255.0);   // another player's missile is grey, not the weapon's own colour
       p.node = objAddNode(w, model, 30.0, w.obj->models[(size_t)model].transparent ? (p.ghost ? 6 : 2) : 1); }
     it = fx.projs.emplace(id, p).first;
   }

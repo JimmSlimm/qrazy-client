@@ -2,8 +2,8 @@
   "interfaceVersion": 14,
   "files": {
     "render_core.h": {
-      "sha256": "6eef95264d2919740c216788f5acbe5e8835807fadf9ed1dd542d561698b1c67",
-      "surface": "1dca7ab5e8f8b3af3f03323d140351e6ce1d8a6b9eea2ec9dfd9af95aeb0ac8e"
+      "sha256": "b9fbd749f322ef3e92d7562e9821bf631ac997505335501c2587ae4946561cf2",
+      "surface": "1ec057051b9fbaee5f5b6c8a12667776dd6dd3ffe701d78ca0e6fa88391acc9f"
     },
     "text_api.h": {
       "sha256": "09e076bafc9b6098529d40f26d6f33e9e5dd0c8d56a6ec476be04869c64155dd",
@@ -22,8 +22,8 @@
       "surface": "2bd41a57e000063a9f05b43fca96aa93bf49743e234a5f2df1e08fed189048ba"
     },
     "qrazy_core_api.h": {
-      "sha256": "dc85c63a30f81c8bcb1b345512880367f775d4ad8842b14e907b8a282c719502",
-      "surface": "3043b19e84542326c286b618bfe5de219a2ebbae902a0ef80795a489c4ba55bc"
+      "sha256": "8ebb3e51f31357f20e5fe04cc4cbe13983af54b420a3c8681a191bd5cbb8f97a",
+      "surface": "b3964cd3da7b1fa0c5dd1b7f6d3983ae77302aa0f7ec067db0fff7c82fdfe898"
     }
   }
 }

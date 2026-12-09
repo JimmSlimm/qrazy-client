@@ -1120,10 +1120,11 @@ int World::addViewWeapon(int kind) { ResourceScope own(&m->owned);
   }
   return h;
 }
-void World::spinViewRotors(double dt, bool machinegunFiring, bool gauntletAttacking) { ResourceScope own(&m->owned);
+void World::spinViewRotors(double dt, int weapon, bool firing, int attackHeld) { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj) return; double* quat = (double*)rc_scene_array(A_QUAT);
+  rc_gun_rotors(dt, weapon, firing ? 1 : 0, attackHeld);
   for (const auto& r : w.obj->rotors) {
-    const double a = r.machinegun ? rc_mg_spin(dt, machinegunFiring ? 1 : 0) : rc_gauntlet_spin(dt, gauntletAttacking ? 1 : 0), s = sin(a / 2), c = cos(a / 2);
+    const double a = rc_gun_rotor_angle(r.machinegun ? 0 : 1), s = sin(a / 2), c = cos(a / 2);
     for (int k = 0; k < 3; ++k) quat[r.node * 4 + k] = r.axis[k] * s;
     quat[r.node * 4 + 3] = c;
   }
