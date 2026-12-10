@@ -34,12 +34,6 @@ static std::string moduleDir() {
 #endif
 }
 
-#if defined(NC_WINDOWS)
-#include <delayimp.h>
-// The game core is a separate library (qrazy_core_api.h). It is chosen and loaded by nc::loadCore before any core call; the delay-load stub then asks for "qrazy_core.dll" by name and gets the module we loaded.
-static FARPROC WINAPI coreDelayHook(unsigned event, PDelayLoadInfo info) { if (event == dliNotePreLoadLibrary && info && info->szDll && !_stricmp(info->szDll, "qrazy_core.dll") && nc::coreModule()) return (FARPROC)nc::coreModule(); return nullptr; }
-extern "C" const PfnDliHook __pfnDliNotifyHook2 = coreDelayHook;
-#endif
 static std::string g_coreCache;   // the folder the host keeps downloaded cores in
 static bool g_coreSelectionDone;
 bool tc_prepare_core() {
@@ -151,6 +145,7 @@ void tc_stop() {
   if (g_th.joinable()) nc::logf("match stop: requested at=%lld", ms());
   g_stop = true;
   if (g_th.joinable()) { g_th.join(); nc::logf("match stop: thread-ended at=%lld", ms()); }
+  appResetReplay();
 }
 void tc_push_state(const uint8_t*, size_t) {}
 #if !defined(NC_WINDOWS)

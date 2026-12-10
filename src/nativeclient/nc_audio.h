@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string>
 
+struct QcCue;
 namespace nc {
 
 enum class SoundGroup { Effects, Footstep, Ambient };
@@ -26,6 +27,7 @@ class Audio {
   void discardShots();   // kill / restart: cut one-shot map and effect sounds; loops and funny clips play on
   // The core's sound cues (native-core/sound.hpp, NATIVE-CLIENT.md section 10): flags POS 1, LOOP_START 2, LOOP_STOP 4, LOOP_MOVE 8, VOICE 16, SYNTH 32, STOP_ALL 64. Loops are keyed by `emitter`.
   void cue(const char* name, const double* pos, double gain, int flags, int emitter, SoundGroup group);
+  void preloadCue(const QcCue& cue);
   void setVoice(const std::string& character);   // the character id for VOICE cues: sound/player/<character>/<name>
   void setWebHook(bool web);
   void forgetMissing();   // an archive was added: names that were not found are looked up again

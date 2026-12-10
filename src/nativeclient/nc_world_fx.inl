@@ -46,7 +46,8 @@ struct FxState {
   struct Blast { int model = -1, node = -1, smodel = -1, snode = -1; double age = 0, life = 0, radius = 1, at[3] = {}, normal[3] = {}; bool on = false, splash = false, hasNormal = false, ghost = false; };   // sphere (model/node) or the plasma splash (smodel/snode, the core's rc_splash_pose)
   std::vector<Blast> blasts; size_t blastNext = 0;
   struct Proj { int node = -1; int weapon = 0; bool ghost = false; };
-  std::map<int, Proj> projs; std::map<int, std::vector<int>> freeProj;   // live projectiles by id; nodes to reuse per weapon
+  std::vector<std::pair<int, Proj>> projs; std::map<int, std::vector<int>> freeProj;
+  bool replayPools = false;   // live projectiles by id; nodes to reuse per weapon
   struct Beam { std::vector<int> model, node; std::vector<float> base; std::vector<bool> spiral; double age = 0, life = 0; bool on = false; };   // one model + node per mesh of the core's beam record
   std::vector<Beam> beams; size_t beamNext = 0;
   struct HookSet { std::vector<int> links; int head = -1; bool on = false; }; std::vector<HookSet> hooks;   // the hook cables (slot 0 = the player's, one more for each other player): a node per chain link and the head
@@ -238,33 +239,100 @@ static void fxBlastImpl(World::Impl& w, int weapon, const double pos[3], double 
 }
 
 static void fxProjectileImpl(World::Impl& w, int id, int weapon, const double pos[3], const double vel[3], bool spawn) {
-  FxState& fx = fxOf(w); auto it = fx.projs.find(id);
-  if (it == fx.projs.end()) {
+  FxState& fx = fxOf(w); auto it = std::lower_bound(fx.projs.begin(), fx.projs.end(), id,
+      [](const auto& entry, int key) { return entry.first < key; });
+  if (it == fx.projs.end() || it->first != id) {
     if (!spawn && weapon == 0) return; FxState::Proj p; p.weapon = weapon; p.ghost = id >= World::PEER_PROJECTILE_BASE && id < World::WATCHED_PROJECTILE_BASE; auto& fl = fx.freeProj[weapon + (p.ghost ? 100 : 0)];   // another player's projectile is a ghost: its own transparent model, faint
     if (!fl.empty()) { p.node = fl.back(); fl.pop_back(); }
-    else { static const char* names[16] = {}; const char* nm = weapon == 5 ? "rocket" : weapon == 4 ? "grenade" : weapon == 8 ? "plasma" : weapon == 9 ? "bfg" : nullptr; (void)names; if (!nm) return;
+    else { if (fx.replayPools) return; static const char* names[16] = {}; const char* nm = weapon == 5 ? "rocket" : weapon == 4 ? "grenade" : weapon == 8 ? "plasma" : weapon == 9 ? "bfg" : nullptr; (void)names; if (!nm) return;
       const int model = objAddCoreModel(w, 12, false, 0, nullptr, nullptr, nm, nullptr, p.ghost ? 1 : 0, p.ghost ? QC_PS_TRANSPARENT : -1); if (model < 0) return;
       if (p.ghost) for (float* o : w.obj->models[(size_t)model].opacityPtrs) *o = .35f;
       if (p.ghost && w.obj->models[(size_t)model].diffusePtr) for (int c = 0; c < 3; ++c) w.obj->models[(size_t)model].diffusePtr[c] = (float)srgbToLinear(((0xb8bcc4u >> (16 - 8 * c)) & 255) / 255.0);   // another player's missile is grey, not the weapon's own colour
       p.node = objAddNode(w, model, 30.0, w.obj->models[(size_t)model].transparent ? (p.ghost ? 6 : 2) : 1); }
-    it = fx.projs.emplace(id, p).first;
+    it = fx.projs.emplace(it, id, p);
   }
   double q[4] = {0, 0, 0, 1}; if (weapon == 5 || it->second.weapon == 5) { const double l = sqrt(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]); if (l > 1e-6) quatFromUnitVectors(0, 1, 0, vel[0] / l, vel[1] / l, vel[2] / l, q); }   // the rocket's body (a cylinder along +y) points along its flight
   fxNode(w, it->second.node, pos, q, 1, 1, 1, true);
 }
 static void fxProjectileEndImpl(World::Impl& w, int id) {
-  FxState& fx = fxOf(w); auto it = fx.projs.find(id); if (it == fx.projs.end()) return; const double away[3] = {0, -1e5, 0}; fxNode(w, it->second.node, away, nullptr, 1, 1, 1, false); fx.freeProj[it->second.weapon + (it->second.ghost ? 100 : 0)].push_back(it->second.node); fx.projs.erase(it);
+  FxState& fx = fxOf(w); auto it = std::lower_bound(fx.projs.begin(), fx.projs.end(), id,
+      [](const auto& entry, int key) { return entry.first < key; }); if (it == fx.projs.end() || it->first != id) return; const double away[3] = {0, -1e5, 0}; fxNode(w, it->second.node, away, nullptr, 1, 1, 1, false); fx.freeProj[it->second.weapon + (it->second.ghost ? 100 : 0)].push_back(it->second.node); fx.projs.erase(it);
 }
 
 static void fxBeamEnd(World::Impl& w, FxState::Beam& b) {   // The slot keeps its mapped buffers and material sets for the next shot.
   const double away[3] = {0, -1e5, 0}; for (size_t k = 0; k < b.node.size(); ++k) fxNode(w, b.node[k], away, nullptr, 1, 1, 1, false); b.on = false;
 }
+// Warmed beam slots keep their GPU buffers and material. A shot only rewrites
+// the positions and indices from the core's new model record.
+static bool updateBeamMesh(World::Impl& w, ObjModel& model, const uint8_t* record,
+                           const uint8_t* mesh, const uint8_t* material) {
+  const size_t vertices = rd32(mesh + 16), indexed = rd32(mesh + 20);
+  const size_t indices = indexed ? indexed : vertices;
+  const auto& program = w.progs[model.prog];
+  if (model.parts.size() != 1 || vertices * program.stride > model.vb.size ||
+      indices * sizeof(uint32_t) > model.ib.size) return false;
+  const uint8_t* blob = record + rd32(record + 32) - rd32(record + 28);
+  const auto* positions = reinterpret_cast<const float*>(blob + rd32(mesh + 24));
+  const auto* normals = reinterpret_cast<const float*>(blob + rd32(mesh + 28));
+  const auto* uv = reinterpret_cast<const float*>(blob + rd32(mesh + 32));
+  const uint32_t normalKind = rd32(mesh + 40);
+  double matrix[16];
+  memcpy(matrix, record + 40 + 280 * rd32(mesh + 8) + 152, sizeof matrix);
+  auto* output = reinterpret_cast<float*>(model.vb.ptr);
+  for (size_t v = 0; v < vertices; ++v) {
+    double normal[3]{};
+    if (normalKind == 1) {
+      for (int c = 0; c < 3; ++c)
+        for (int axis = 0; axis < 3; ++axis) normal[c] += matrix[4 * axis + c] * normals[v * 3 + axis];
+      const double length = std::hypot(normal[0], normal[1], normal[2]);
+      if (length > 0) for (double& value : normal) value /= length;
+    }
+    for (const auto& input : program.inputs) for (int c = 0; c < input.second; ++c) {
+      float value = 0;
+      if (input.first == "position") {
+        double coordinate = matrix[12 + c];
+        for (int axis = 0; axis < 3; ++axis) coordinate += matrix[4 * axis + c] * positions[v * 3 + axis];
+        value = static_cast<float>(coordinate);
+      } else if (input.first == "normal") value = static_cast<float>(normal[c]);
+      else if (input.first == "uv" && rd32(mesh + 44)) value = uv[v * 2 + c];
+      else if (input.first == "color") value = normalKind == 2 && c < 3 ? normals[v * 3 + c] : 1;
+      *output++ = value;
+    }
+  }
+  auto* outIndices = reinterpret_cast<uint32_t*>(model.ib.ptr);
+  if (indexed) memcpy(outIndices, blob + rd32(mesh + 36), indexed * sizeof(uint32_t));
+  else for (size_t i = 0; i < indices; ++i) outIndices[i] = uint32_t(i);
+  model.parts[0].count = uint32_t(indices);
+  double opacity;
+  memcpy(&opacity, material + 72, sizeof opacity);
+  if (model.opacityPtr) *model.opacityPtr = static_cast<float>(opacity);
+  return true;
+}
+
 static void fxBeamImpl(World::Impl& w, const double from[3], const double to[3]) {
   // the page (marks.js railBeam): the core's beam record, rc_beam_build(from, to): core / glow / halo tubes and the helix line, each its own material, faded by age (core and glow k^2, spiral k)
   FxState& fx = fxOf(w); FxState::Beam& b = fx.beams[fx.beamNext]; fx.beamNext = (fx.beamNext + 1) % fx.beams.size();
   fxBeamEnd(w, b);
   const int len = rc_beam_build(from[0], from[1], from[2], to[0], to[1], to[2]); if (len <= 0) return;
-  const uint8_t* rp = rc_model_ptr(); const std::vector<uint8_t> rec(rp, rp + rd32(rp + 32)); const uint32_t nMeshes = rd32(rec.data() + 16), nNodes = rd32(rec.data() + 12), nMaterials = rd32(rec.data() + 20); const uint8_t* mshs = rec.data() + 40 + 280 * nNodes; const uint8_t* mats = mshs + 48 * nMeshes; const uint32_t matStride = rd32(rec.data() + 4) >= 2 ? 104 : 88; (void)nMaterials;
+  const uint8_t* rp = rc_model_ptr();
+  if (fx.replayPools) {
+    const uint32_t count = rd32(rp + 16);
+    const auto* meshes = rp + 40 + 280 * rd32(rp + 12);
+    const auto* materials = meshes + 48 * count;
+    const uint32_t stride = rd32(rp + 4) >= 2 ? 104 : 88;
+    const double origin[3]{};
+    for (uint32_t i = 0; i < count && i < b.model.size(); ++i) {
+      const auto* mesh = meshes + 48 * i;
+      const auto* material = materials + stride * rd32(mesh + 12);
+      if (updateBeamMesh(w, w.obj->models[b.model[i]], rp, mesh, material))
+        fxNode(w, b.node[i], origin, nullptr, 1, 1, 1, true);
+    }
+    b.age = 0;
+    b.life = .6;
+    b.on = true;
+    return;
+  }
+  const std::vector<uint8_t> rec(rp, rp + rd32(rp + 32)); const uint32_t nMeshes = rd32(rec.data() + 16), nNodes = rd32(rec.data() + 12), nMaterials = rd32(rec.data() + 20); const uint8_t* mshs = rec.data() + 40 + 280 * nNodes; const uint8_t* mats = mshs + 48 * nMeshes; const uint32_t matStride = rd32(rec.data() + 4) >= 2 ? 104 : 88; (void)nMaterials;
   const double zero[3] = {0, 0, 0};
   for (uint32_t k = 0; k < nMeshes; ++k) {
     const std::string id = "beam-" + std::to_string(fx.beamNext) + "-" + std::to_string(k);

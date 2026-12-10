@@ -1,6 +1,7 @@
 // The client application loop. Standalone: host = null (own window, Esc quits). Embedded: host = the CEF host's main window; hostVisible says when the native view is the one showing, hostStop ends the loop.
 #pragma once
 #include "nc_vk.h"
+#include "nc_replay.h"
 #include <atomic>
 #include <string>
 
@@ -48,3 +49,16 @@ void appTextPreedit(const char* utf8, unsigned curFrom, unsigned curTo, unsigned
 bool appTextComposing();
 bool appCaretRect(float out[4]);               // the caret in framebuffer px (valid while composing), false before the first draw
 int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* hostVisible, const std::atomic<bool>* hostStop, std::atomic<int>* hostFrameCap = nullptr);
+
+namespace nc { struct FileSource; }
+// The host owns view visibility. These operations are consumed by the render thread.
+void appOpenReplay(nc::ReplayOpen replay, nc::FileSource files);
+void appClockReplay(int id, nc::ReplayClock clock);
+void appCloseReplay(int id = 0);
+void appResetReplay();
+bool appReplayActive();
+bool appReplayHand();
+void appReplayPointer(int phase, double x, double y);  // 0 move, 1 down, 2 up
+void appReplayKey(int action, double seekBy = 0);
+void appReplayTextKey(int scan, bool down, bool repeat);   // the console key, and every key while appTyping()
+void appReplayLog(int id, std::string json);   // {log:[[view,op,...]]} for the replay's console

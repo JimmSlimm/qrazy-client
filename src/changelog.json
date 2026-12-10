@@ -1,6 +1,16 @@
 {
   "releases": [
     {
+      "version": "0.8.4",
+      "date": "2026-12-10",
+      "added": [
+        "Windows and Linux: HQ leaderboard replays now play in the native view, with the replay bar, timeline, speed controls, sounds and HUD.",
+        "Windows and Linux: Quick view ghosts and /record files now open in the native replay player too."
+      ],
+      "changed": [],
+      "fixed": []
+    },
+    {
       "version": "0.8.3",
       "date": "2026-12-09",
       "added": [],

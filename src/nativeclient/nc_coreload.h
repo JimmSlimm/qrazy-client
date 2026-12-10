@@ -2,8 +2,10 @@
 // Candidates are the cache folder (copies the site served) and the bundled folder (installed with the client). A file's name carries its own metadata: qrazy_core-<build>-<sha256>.<ext>.
 // Downloaded candidates are staged only after verification against the HTTPS manifest.
 #pragma once
+#include "nc_coretable.h"
 #include "qrazy_core_api.h"
 #include "render_core.h"
+#include "text_api.h"
 #include <string>
 #include <string_view>
 #include <vector>
@@ -40,6 +42,62 @@ struct ClipCore {
   decltype(&rc_clips_fired) fired; decltype(&rc_clips_emptied) emptied; decltype(&rc_clips_update) update; decltype(&rc_clips_out) out;
 };
 const ClipCore* clipCore();
+// Optional interface-14 replay exports. The live core is probed without loading a copy.
+struct ReplayCore {
+  decltype(&qc_rp_log) log = nullptr;
+  decltype(&qc_rp_begin) begin = nullptr;
+  decltype(&qc_rp_begin_track) beginTrack = nullptr;
+  decltype(&qc_rp_reproduces) reproduces = nullptr;
+  decltype(&qc_rp_step) step = nullptr;
+  decltype(&qc_rp_info) info = nullptr;
+  decltype(&qc_rp_apply) apply = nullptr;
+  decltype(&qc_rp_apply_cues) apply_cues = nullptr;
+  decltype(&qc_rp_preload) preload = nullptr;
+  decltype(&qc_rp_preload_cues) preload_cues = nullptr;
+  decltype(&qc_rp_fx_commands) fx_commands = nullptr;
+  decltype(&qc_rp_shots) shots = nullptr;
+  decltype(&qc_rp_end) end = nullptr;
+  decltype(&text_hud_replay_bar) bar = nullptr;
+  decltype(&text_hud_replay_hit) hit = nullptr;
+  decltype(&text_hud_replay_strip) strip = nullptr;
+};
+bool coreHasReplay();
+bool coreHasReplayTracks();
+bool bindReplayCore(void* module, ReplayCore& out);
+struct ReplaySetup {
+  decltype(&qc_ses_settings) settings = nullptr;
+  decltype(&qc_sim_set_voice) voice = nullptr;
+  decltype(&qc_sim_set_sound_options) soundOptions = nullptr;
+  decltype(&qc_sim_set_start_weapons) startWeapons = nullptr;
+  decltype(&qc_sim_set_mode) mode = nullptr;
+  decltype(&qc_sim_set_weapon_physics) weaponPhysics = nullptr;
+  decltype(&qc_sim_load_runway) runway = nullptr;
+  decltype(&qc_sim_load_map) map = nullptr;
+};
+
+// Owns a private copy of the loaded core. Open only when playback is requested.
+class ReplayCoreInstance {
+public:
+  ReplayCoreInstance() = default;
+  ~ReplayCoreInstance();
+  ReplayCoreInstance(const ReplayCoreInstance&) = delete;
+  ReplayCoreInstance& operator=(const ReplayCoreInstance&) = delete;
+  bool open();
+  void close();
+  void* module() const { return module_; }
+  const ReplayCore& api() const { return api_; }
+  const ReplaySetup& setup() const { return setup_; }
+  const CoreDispatch& dispatch() const { return dispatch_; }
+
+private:
+  void* module_ = nullptr;
+  ReplayCore api_;
+  ReplaySetup setup_;
+  CoreDispatch dispatch_;
+#if defined(_WIN32)
+  std::wstring copy_;
+#endif
+};
 bool coreHasMatchHud();
 void chatLineSpacing(uint32_t percent);   // nothing with a core without the optional export
 int matchOp(QcMatchOp op, double a = 0, double b = 0, double c = 0, std::string_view text = {});

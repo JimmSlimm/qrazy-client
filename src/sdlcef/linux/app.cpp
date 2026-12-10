@@ -1,3 +1,4 @@
+#include <set>
 // SDL-owned Wayland production host. No copied game simulation or input sampling.
 #include <SDL3/SDL.h>
 #include <algorithm>
@@ -289,8 +290,11 @@ class App final : public CefApp, public CefRenderProcessHandler, public CefBrows
     ResetImageBridge(frame);
     for (int i = 0; i < static_cast<int>(std::size(QrazyLinuxNative::bindings)); ++i) {
       const auto* name = QrazyLinuxNative::bindings[i].name;
+      if (i == 4 && !replay_browsers_.count(browser->GetIdentifier())) continue;
       context->GetGlobal()->SetValue(name, CefV8Value::CreateFunction(name, new NativeMatchSink(i)), V8_PROPERTY_ATTRIBUTE_READONLY);
     }
+    if (replay_track_browsers_.count(browser->GetIdentifier()))
+      context->GetGlobal()->SetValue("qrazyNativeReplayTracks", CefV8Value::CreateBool(true), V8_PROPERTY_ATTRIBUTE_READONLY);
     context->GetGlobal()->SetValue("qrazyNativeHubVersion", CefV8Value::CreateInt(1), V8_PROPERTY_ATTRIBUTE_READONLY);
 #endif
     auto native = CefV8Value::CreateFunction("qrazyNative", new Native);
@@ -306,8 +310,15 @@ class App final : public CefApp, public CefRenderProcessHandler, public CefBrows
     }
     else std::fprintf(stderr, "QRAZY bridge bootstrap failed\n");
   }
-  void OnBrowserCreated(CefRefPtr<CefBrowser>, CefRefPtr<CefDictionaryValue> extra_info) override {
+  std::set<int> replay_browsers_, replay_track_browsers_;
+  void OnBrowserCreated(CefRefPtr<CefBrowser> browser, CefRefPtr<CefDictionaryValue> extra_info) override {
+    if (extra_info && extra_info->GetBool("nativeReplay")) replay_browsers_.insert(browser->GetIdentifier());
+    if (extra_info && extra_info->GetBool("nativeReplayTracks")) replay_track_browsers_.insert(browser->GetIdentifier());
     desktop_clock_ = extra_info ? extra_info->GetInt("desktopClock") : 0;
+  }
+  void OnBrowserDestroyed(CefRefPtr<CefBrowser> browser) override {
+    replay_browsers_.erase(browser->GetIdentifier());
+    replay_track_browsers_.erase(browser->GetIdentifier());
   }
   void OnContextReleased(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefRefPtr<CefV8Context> context) override {
     auto it = bindings.find(browser->GetIdentifier());
@@ -465,7 +476,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
       // The game still decides when to request capture; menus stay uncaptured.
       const bool focused=!hidden_check&&SDL_GetKeyboardFocus()==window;
       browser->GetHost()->SetFocus(focused);
-      browser->GetHost()->SetAudioMuted(!focused);
+      browser->GetHost()->SetAudioMuted(!focused||appReplayActive());
       PacingKick("load-end");
     }
   }
@@ -1241,6 +1252,10 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
     CefWindowInfo info; info.SetAsWindowless(0); info.shared_texture_enabled = !memory_paint; info.external_begin_frame_enabled = pacing.active;
     CefBrowserSettings bs; bs.windowless_frame_rate = pacing.active ? pacing.Target(render_rate) : render_rate; bs.background_color = CefColorSetARGB(255,0,0,0);
     auto preferences = CefDictionaryValue::Create();
+#ifdef QRAZY_NATIVE_VULKAN
+    preferences->SetBool("nativeReplay", nc::coreHasReplay());
+    preferences->SetBool("nativeReplayTracks", nc::coreHasReplayTracks());
+#endif
     preferences->SetInt("desktopClock", QrazyDate::DesktopClock());
     if (!CefBrowserHost::CreateBrowser(info, client, Origin(), bs, preferences, nullptr)) return 7;
     auto end = std::chrono::steady_clock::now() + std::chrono::seconds(25);
@@ -1303,7 +1318,7 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
         }
         if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
           if(!captured)SDL_StartTextInput(window);
-          if (client->browser) { client->browser->GetHost()->SetFocus(true); client->browser->GetHost()->SetAudioMuted(client->recovering||client->loading); client->PacingKick("focus-gained"); }
+          if (client->browser) { client->browser->GetHost()->SetFocus(true); client->browser->GetHost()->SetAudioMuted(client->recovering||client->loading||appReplayActive()); client->PacingKick("focus-gained"); }
           auto data=Dict(); data->SetString("type","focus"); data->SetBool("focused",true); client->Send(data);
         }
         if (event.type == SDL_EVENT_WINDOW_RESIZED || event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {

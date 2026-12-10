@@ -89,15 +89,31 @@ uint32_t text_hud_fps(uint32_t fb_width, uint32_t fb_height, int32_t fps, float 
 /* The core-produced HUD, first slice (GOAL-NO-THREEJS.md "B3 design"): the host does not build TextHudState / TextSpeedState any more. It writes the player's layout once per change into text_hud_layout_ptr() and the
    game numbers once per frame into text_hud_frame_ptr(), then calls text_hud_frame_go(), which draws timer, vitals, crosshair, speedometer and fps exactly as text_hud_produce + text_hud_speedometer + text_hud_fps do
    with the structs the JS feed used to build (the draw list is byte-equal: render-core/text/hud-core-oracle.test.js). All fields 32 bit but the doubles, which come first. */
-typedef struct TextHudLayout {
-  uint32_t crosshair, crosshairSize, crosshairThickness, crosshairColor, crosshairHidden;   /* as TextHudState */
-  float    timerX, timerY, timerScale; uint32_t timerHidden;                                /* as TextHudState: bit 0 hidden, bit 1 status line shown */
+/* The one list of the layout's fields, in memory order: the struct, text_hud_layout_set's name table and the page's field list (text-api.gen.mjs) all come from it.
+  uint32_t crosshair, crosshairSize, crosshairThickness, crosshairColor, crosshairHidden;   -- as TextHudState 
+  float    timerX, timerY, timerScale; uint32_t timerHidden;                                -- as TextHudState: bit 0 hidden, bit 1 status line shown 
   float    vitalsX, vitalsY, vitalsScale; uint32_t vitalsFlags;
-  uint32_t speedBarMax, speedBarWidth, speedBarHeight, speedFlags; float speedX, speedY, speedScale;   /* as TextSpeedState */
+  uint32_t speedBarMax, speedBarWidth, speedBarHeight, speedFlags; float speedX, speedY, speedScale;   -- as TextSpeedState 
   float    fpsX, fpsY, fpsScale; uint32_t fpsHidden;
-  uint32_t wbLayout, wbFlags, wbOnlyOwned, wbOnlyWithAmmo; float wbX, wbY, wbScale;   /* the weapon bar: TextWeaponBar layout / flags (1 no icons, 2 no ammo, 4 hidden, 8 names, 16 only show while switching: the engine hides the bar 1500 ms after the last switch, see TextHudFrame.wbClock), which weapons it lists, placement */
-  uint32_t puLayout, puFlags; float puX, puY, puScale;                                 /* the powerups list: TextPowerups layout / flags (1 hidden, 2 no icons, 4 no time, 8 bars, 16 names, 32 plain white names), placement */
-} TextHudLayout;
+  uint32_t wbLayout, wbFlags, wbOnlyOwned, wbOnlyWithAmmo; float wbX, wbY, wbScale;   -- the weapon bar: TextWeaponBar layout / flags (1 no icons, 2 no ammo, 4 hidden, 8 names, 16 only show while switching: the engine hides the bar 1500 ms after the last switch, see TextHudFrame.wbClock), which weapons it lists, placement 
+  uint32_t puLayout, puFlags; float puX, puY, puScale;                                 -- the powerups list: TextPowerups layout / flags (1 hidden, 2 no icons, 4 no time, 8 bars, 16 names, 32 plain white names), placement  */
+#define TEXT_HUD_LAYOUT_FIELDS(U, F) \
+  U(crosshair) U(crosshairSize) U(crosshairThickness) U(crosshairColor) U(crosshairHidden) F(timerX) F(timerY) F(timerScale) U(timerHidden) F(vitalsX) F(vitalsY) F(vitalsScale) U(vitalsFlags) U(speedBarMax) U(speedBarWidth) U(speedBarHeight) U(speedFlags) F(speedX) F(speedY) F(speedScale) F(fpsX) F(fpsY) F(fpsScale) U(fpsHidden) U(wbLayout) U(wbFlags) U(wbOnlyOwned) U(wbOnlyWithAmmo) F(wbX) F(wbY) F(wbScale) U(puLayout) U(puFlags) F(puX) F(puY) F(puScale)
+#define TEXT_LAYOUT_U(n) uint32_t n;
+#define TEXT_LAYOUT_F(n) float n;
+typedef struct TextHudLayout { TEXT_HUD_LAYOUT_FIELDS(TEXT_LAYOUT_U, TEXT_LAYOUT_F) } TextHudLayout;
+#undef TEXT_LAYOUT_U
+#undef TEXT_LAYOUT_F
+/* The player's HUD settings by name (the keys of the settings' host.hud object): the engine owns the name table, the value rules and the chat box's fields. A host calls
+ * text_hud_layout_begin(), then text_hud_layout_set for every numeric key (it writes the block at text_hud_layout_addr / _ptr and the oled masks; returns 0 for an unknown name),
+ * then reads the chat box's numbers with text_hud_chat_layout. */
+typedef struct TextChatLayout { uint32_t spacing, font; float x, y; uint32_t w, h, hidden, oled; } TextChatLayout;   /* x, y < 0: the default place; w, h 0: the default size */
+void     text_hud_layout_begin(void);
+uint32_t text_hud_layout_set(const uint8_t* name, uint32_t len, double value);
+void     text_hud_chat_layout(TextChatLayout* out);
+void     text_hud_layout_view(uint32_t speedo_style, uint32_t player_hud_visible);   /* style 1-3 (a QL speedometer) or a hidden player HUD: text_hud_frame_go draws no Qrazy speedometer */
+/* Flag bits of the recipe elements the engine and the page's feed share (text-api.gen.mjs carries them to the page). */
+enum { TEXT_RECIPE_START_LABEL = 1, TEXT_RECIPE_START_UNIT = 2, TEXT_RECIPE_START_DIFF = 4, TEXT_RECIPE_INPUT_IDLE = 256, TEXT_RECIPE_INPUT_BOX = 512, TEXT_ANIM_POP = 1, TEXT_ANIM_SLIDE = 2 };
 #define TEXT_HUD_MAX_BAR 16
 #define TEXT_HUD_MAX_PU 8
 typedef struct TextHudFrame {
@@ -198,13 +214,32 @@ uint32_t text_hud_el_rects(uint32_t element, float* out, uint32_t max_runs);
 /* WHERE A HUD ELEMENT WAS DRAWN (additive, interface 11): the box of an element in the list built since the last text_hud_begin, for the HUD editor's drag / resize / snap / hit boxes (the editor does not measure page elements;
    the engine knows what it drew). id: a HUD_EL_* element (the union of its row slots' boxes), or one of the HUD_BOX_* below (the producers' own elements). out: 4 floats {x, y, width, height} in the frame's layout pixels.
    Returns 1 when the element was drawn in that list, else 0 (hidden, nothing to show, not part of the frame). Elements the editor draws dimmed (hidden in the layout) have boxes too. A list that draws an element twice keeps the last. */
-enum { HUD_BOX_TIMER = 32, HUD_BOX_SPEED = 33, HUD_BOX_VITALS = 34, HUD_BOX_WEAPONS = 35, HUD_BOX_POWERUPS = 36, HUD_BOX_FPS = 37, HUD_BOX_CROSSHAIR = 38, HUD_BOX_MINIMAP = 39, HUD_BOX_QL_SPEEDO = 40, HUD_BOX_CLIPPY = 41 };
+enum { HUD_BOX_TIMER = 32, HUD_BOX_SPEED = 33, HUD_BOX_VITALS = 34, HUD_BOX_WEAPONS = 35, HUD_BOX_POWERUPS = 36, HUD_BOX_FPS = 37, HUD_BOX_CROSSHAIR = 38, HUD_BOX_MINIMAP = 39, HUD_BOX_QL_SPEEDO = 40, HUD_BOX_CLIPPY = 41, HUD_BOX_REPLAY = 42 };
 uint32_t text_hud_box(uint32_t id, float* out);
 
 /* ENTRY ANIMATION of the pickup message (HUD_EL_PICKUP), start speed (HUD_EL_START_SPEED) and checkpoint split (HUD_EL_CP_SPLIT) (additive, interface 11): the recipe flags' bits 28-29 (TEXT_ANIM_SHIFT) pick it: 0 none, 1 pop
    (scale + fade in), 2 slide (up + fade in). The engine keeps the clock: it starts at the first frame the element is drawn after text_hud_el_set changed it (a new text / expiry replays it), the host only supplies now_ms. The draw list
    carries it as a transform: a K_GLYPHS item's w > 0 is a scale (0 = 1) the executor applies to the run's glyph offsets and quads (hud_list.hpp). */
 enum { TEXT_ANIM_SHIFT = 28 };
+
+/* THE REPLAY'S TEXT ELEMENTS (additive): the start / end speed banner, jump line and key display of a replay, composed by the engine. Per frame: copy the 184 bytes of qc_rp_texts (QcReplayTexts) to the start
+   of the block, set keys (QcReplayFrame keys, -1 = no key display), call text_hud_replay(1) BEFORE the element frame; text_hud_replay(0) clears the three when the replay ends. The option fields are the player's
+   HUD settings (HUD editor placement x / y < 0 = default, scale), set when they change. The host formats nothing. */
+enum { TEXT_RPH_BANNER_HIDDEN = 1, TEXT_RPH_LABEL = 2, TEXT_RPH_UNIT = 4, TEXT_RPH_BY_SPEED = 8, TEXT_RPH_JUMPS_HIDDEN = 16, TEXT_RPH_KEYS_HIDDEN = 32, TEXT_RPH_KEYS_IDLE = 64, TEXT_RPH_KEYS_BOX = 128 };
+enum { TEXT_RPH_ARROW_ICON = 19 };
+typedef struct TextReplayHud {
+  double bannerSpeed, bannerAge; int32_t bannerKind, jumpCount; char jumpLine[160];   /* = QcReplayTexts */
+  int32_t keys, pad;
+  double bannerX, bannerY, bannerScale, bannerSeconds, bannerGood, jumpX, jumpY, jumpScale, keysX, keysY, keysScale, keysDistance;
+  uint32_t bannerColor, keysColor, flags, anim;   /* colours RGBA8; anim 0 none, 1 pop, 2 slide */
+  double cgaz[10]; int32_t cgazFlags, pad2;   /* = QcReplayFrame cgaz / cgazFlags */
+  double fovX, ypos; int32_t cgazOn, cgazFull;   /* cgazOn: text_hud_el_frame[_part] draws the replay's CGaz itself, below the elements (qc_rp_apply sets these) */
+} TextReplayHud;
+TextReplayHud* text_hud_replay_ptr(void);
+void* text_hud_replay_addr(void);
+void text_hud_replay(int32_t on);
+/* The replay's CGaz from the block's cgaz / cgazFlags (no snapshot: draws nothing). Call it where live calls text_hud_cgaz (inside the list). ypos < 0: default; full: compass style. */
+void text_hud_replay_cgaz(uint32_t fb_width, uint32_t fb_height, double fov_x, double ypos, int32_t full);
 
 /* LOG VIEW (interface version 5, plan F2): the scrollable, selectable text view of the chat box (view 0) and the console (view 1) in the engine. The host appends entries (QL colour codes, inline RGB escapes; at most 384 bytes each,
    512 entries per view), the engine wraps them to the width, draws them bottom-up (newest at the bottom edge) clipped to the box with a scrollbar in the right-hand 10 px, scrolls (it stays at the bottom unless the reader scrolled up;
@@ -244,6 +279,29 @@ uint32_t text_hud_ql_speedo(uint32_t fb_width, uint32_t fb_height, uint32_t mode
    utf8 / len: the bubble's text (UTF-8, at most 512 bytes), given when it changes; len 0 keeps the last one. Fixed pixel sizes (not the HUD scale), layer 3, drawn as solid triangles / rectangles + wrapped text: no image to load.
    His box (for a client that wants to dismiss him by a click) is text_hud_box(HUD_BOX_CLIPPY). Returns 1 = a glyph was over budget. */
 uint32_t text_hud_clippy(uint32_t fb_width, uint32_t fb_height, double shown_ms, const uint8_t* utf8, uint32_t len);
+/* The REPLAY BAR (additive, interface 14): the clickable control bar of every replay, the same in the browser and the native client. Call once per frame while a replay shows, between text_hud_begin and text_hud_finish:
+   t / duration in seconds, flags = TEXT_REPLAY_F_*, speed = the clock's factor, info = UTF-8 text shown in the free part of the bar's first row (one line, no height of its own) (kept by the engine: pass 0 while unchanged). The host's page owns the clock; the bar only shows it.
+   Its box is text_hud_box(HUD_BOX_REPLAY). Returns 1 = a glyph was over budget.
+   text_hud_replay_hit: what is at (x, y) of the last drawn bar (same pixels as fb_width / fb_height): TEXT_REPLAY_* or -1 (a hidden button is never hit); on the timeline *fraction = 0..1. */
+/* THE ROUTE VIEWER'S LEGEND (additive). The core writes the block (qc_route_legend); per frame copy it (sizeof TextRouteLegend) to text_hud_route_addr() and call text_hud_route inside the list.
+   text_hud_route_hit: TEXT_ROUTE_* of a control at (x, y) of the last draw, TEXT_ROUTE_PANEL on the panel itself, -1 outside. text_hud_route_drag: drags the panel by its background (phase 0 down, 1 move, 2 up; 1 = taken); the engine keeps the position. */
+enum { TEXT_ROUTE_PANEL = -2, TEXT_ROUTE_MODE = 0, TEXT_ROUTE_FULL = 1, TEXT_ROUTE_WALLS = 2, TEXT_ROUTE_TOP = 3, TEXT_ROUTE_SPEEDS = 4, TEXT_ROUTE_NAMES = 5, TEXT_ROUTE_FOLLOW = 16 };
+enum { TEXT_ROUTE_F_SPEED_COLOUR = 1, TEXT_ROUTE_F_FULL = 2, TEXT_ROUTE_F_WALLS = 4, TEXT_ROUTE_F_TOP = 8, TEXT_ROUTE_F_SPEEDS = 16, TEXT_ROUTE_F_NAMES = 32 };
+typedef struct TextRouteRow { double time, delta; uint32_t rgba, pad; char label[64]; char speed[16]; } TextRouteRow;
+typedef struct TextRouteLegend { int32_t count, missing, flags, follow, mouse, slow, fast, pad; uint32_t stepRgba[12]; char title[96]; char hint[192]; TextRouteRow rows[8]; } TextRouteLegend;
+TextRouteLegend* text_hud_route_ptr(void);
+void*    text_hud_route_addr(void);   /* the same block as a full-width address: what a 64-bit host uses */
+uint32_t text_hud_route(uint32_t fb_width, uint32_t fb_height);
+int32_t text_hud_route_hit(double x, double y);
+int32_t text_hud_route_drag(int32_t phase, double x, double y);
+
+enum { TEXT_REPLAY_PLAY = 0, TEXT_REPLAY_SLOWER = 1, TEXT_REPLAY_FASTER = 2, TEXT_REPLAY_EXIT = 3, TEXT_REPLAY_TIMELINE = 4, TEXT_REPLAY_SPEED = 5, TEXT_REPLAY_KEYS = 6, TEXT_REPLAY_COPY = 7, TEXT_REPLAY_TRACK = 8 };
+enum { TEXT_REPLAY_F_PLAYING = 1, TEXT_REPLAY_F_KEYS = 2, TEXT_REPLAY_F_KEYS_ON = 4, TEXT_REPLAY_F_COPY = 8, TEXT_REPLAY_F_TRACK = 16, TEXT_REPLAY_F_TRACK_RECORDED = 32, TEXT_REPLAY_F_TRACK_SIM = 64, TEXT_REPLAY_F_LOADING = 128 };
+uint32_t text_hud_replay_bar(uint32_t fb_width, uint32_t fb_height, double t, double duration, uint32_t flags, double speed, const uint8_t* info, uint32_t info_len);
+int32_t text_hud_replay_hit(double x, double y, double* fraction);
+/* The strip at the bottom of the screen that is the bar's own (additive): while a replay shows, the host renders the 3D view into fb_width x (fb_height - strip) at the top, lays the HUD out for that height
+   (text_hud_begin keeps the full fb_height) and passes the full size to text_hud_replay_bar, which fills the strip. */
+uint32_t text_hud_replay_strip(uint32_t fb_width, uint32_t fb_height);
 
 /* THE TAB SCREEN (additive, 2026-12-02): the hold-Tab information board is decided here, not by the client. The page reports its information snapshot (information-overlay.js, layoutVersion 3) as JSON; the core formats it
    (header line, WR cards, rows per category, "0.000 vs WR" colours, spectators, footer) and lays the panel out into the list: layer 4 panel, 5 rows / rules, 6 text. Limits: 64 players, 64 groups, 64 spectators, 6 cards; unknown values show as "—".

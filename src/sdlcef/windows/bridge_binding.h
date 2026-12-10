@@ -109,17 +109,21 @@ class App final : public CefApp, public CefRenderProcessHandler {
   std::map<int, Binding> bindings;
   std::map<int, bool> native_browsers; /* browser id -> created as a windowed (native) browser; set from the host's extra_info */
  public:
-  std::map<int, bool> hub_browsers;
+  std::map<int, bool> hub_browsers, replay_browsers, replay_track_browsers;
   void OnBrowserCreated(CefRefPtr<CefBrowser> browser, CefRefPtr<CefDictionaryValue> extra_info) override {
     const int id = browser->GetIdentifier();
     // The browser host selects the origin. Sandboxed renderers need not inherit its environment.
     localhost_mode = extra_info && extra_info->GetBool("localhostMode");
     native_browsers[id] = extra_info && extra_info->GetBool("nativeWindow");
     hub_browsers[id] = extra_info && extra_info->GetBool("nativeHub");
+    replay_browsers[id] = extra_info && extra_info->GetBool("nativeReplay");
+    replay_track_browsers[id] = extra_info && extra_info->GetBool("nativeReplayTracks");
   }
   void OnBrowserDestroyed(CefRefPtr<CefBrowser> browser) override {
     native_browsers.erase(browser->GetIdentifier());
     hub_browsers.erase(browser->GetIdentifier());
+    replay_browsers.erase(browser->GetIdentifier());
+    replay_track_browsers.erase(browser->GetIdentifier());
   }
   CefRefPtr<CefRenderProcessHandler> GetRenderProcessHandler() override { return this; }
   void OnBeforeCommandLineProcessing(const CefString& process_type, CefRefPtr<CefCommandLine> line) override {
@@ -160,6 +164,12 @@ class App final : public CefApp, public CefRenderProcessHandler {
     context->GetGlobal()->SetValue("qrazyNativeInfo", CefV8Value::CreateFunction("qrazyNativeInfo", new PageSink("qrazy-native-info-v1", 262144)), V8_PROPERTY_ATTRIBUTE_READONLY);
     context->GetGlobal()->SetValue("qrazyNativeSettings", CefV8Value::CreateFunction("qrazyNativeSettings", new PageSink("qrazy-native-settings-v1", 65536)), V8_PROPERTY_ATTRIBUTE_READONLY);
     context->GetGlobal()->SetValue("qrazyNativeHud", CefV8Value::CreateFunction("qrazyNativeHud", new PageSink("qrazy-native-hud-v1", 262144)), V8_PROPERTY_ATTRIBUTE_READONLY);
+    context->GetGlobal()->SetValue("qrazyNativeCommandContext", CefV8Value::CreateFunction("qrazyNativeCommandContext", new PageSink("qrazy-native-command-context-v1", 10)), V8_PROPERTY_ATTRIBUTE_READONLY);
+    if (replay_browsers[browser->GetIdentifier()])
+      context->GetGlobal()->SetValue("qrazyNativeReplay", CefV8Value::CreateFunction(
+          "qrazyNativeReplay", new PageSink("qrazy-native-replay-v1", QrazyNativeReplay::MessageLimit)), V8_PROPERTY_ATTRIBUTE_READONLY);
+    if (replay_track_browsers[browser->GetIdentifier()])
+      context->GetGlobal()->SetValue("qrazyNativeReplayTracks", CefV8Value::CreateBool(true), V8_PROPERTY_ATTRIBUTE_READONLY);
     if (hub_browsers[browser->GetIdentifier()])
       context->GetGlobal()->SetValue("qrazyNativeHubVersion", CefV8Value::CreateInt(1), V8_PROPERTY_ATTRIBUTE_READONLY);
 #endif

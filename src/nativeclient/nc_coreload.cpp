@@ -17,6 +17,7 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <unistd.h>
 #endif
 
 namespace nc {
@@ -34,11 +35,7 @@ static void (*g_chatSpacing)(uint32_t) = nullptr;
 void chatLineSpacing(uint32_t percent) { if (g_chatSpacing) g_chatSpacing(percent); }
 int raceFlags(RaceFlag* out, int capacity) { return g_raceFlags ? g_raceFlags(out, capacity) : 0; }
 static decltype(&rc_set_physics_mode) g_physicsMode = nullptr;
-bool renderPhysicsSupported() { return g_physicsMode != nullptr; }
 static decltype(&rc_set_physics_visible) g_physicsVisible = nullptr;
-bool renderPhysicsInstant() { return g_physicsMode && g_physicsVisible; }
-void setRenderPhysicsMode(bool vql) { if (g_physicsMode) g_physicsMode(g_physicsVisible ? 3 : vql ? 2 : 1); }
-void setRenderPhysicsVisible(bool vql) { if (renderPhysicsInstant()) g_physicsVisible(vql ? 2 : 1); }
 static long long g_build = 0;
 static constexpr size_t kMaxCoreBytes = 64 * 1024 * 1024;
 #if defined(NC_WINDOWS)
@@ -47,6 +44,130 @@ static constexpr const char* kCoreExtension = ".dll";
 static constexpr const char* kCoreExtension = ".so";
 #endif
 void* coreModule() { return g_module; }
+template <typename Function>
+static bool bindSymbol(void* module, Function& function, const char* name) {
+#if defined(NC_WINDOWS)
+  function = reinterpret_cast<Function>(GetProcAddress(static_cast<HMODULE>(module), name));
+#else
+  function = reinterpret_cast<Function>(dlsym(module, name));
+#endif
+  return function != nullptr;
+}
+
+template <typename Function>
+static Function selectedRenderSymbol(Function live, const char* name) {
+  void* module = currentCoreDispatch().module;
+  if (!module || module == g_module) return live;
+  Function result = nullptr;
+  bindSymbol(module, result, name);
+  return result;
+}
+
+bool renderPhysicsSupported() {
+  return selectedRenderSymbol(g_physicsMode, "rc_set_physics_mode") != nullptr;
+}
+bool renderPhysicsInstant() {
+  return renderPhysicsSupported() && selectedRenderSymbol(g_physicsVisible, "rc_set_physics_visible");
+}
+void setRenderPhysicsMode(bool vql) {
+  if (auto set = selectedRenderSymbol(g_physicsMode, "rc_set_physics_mode"))
+    set(renderPhysicsInstant() ? 3 : vql ? 2 : 1);
+}
+void setRenderPhysicsVisible(bool vql) {
+  if (auto set = selectedRenderSymbol(g_physicsVisible, "rc_set_physics_visible"))
+    if (renderPhysicsSupported()) set(vql ? 2 : 1);
+}
+
+bool bindReplayCore(void* module, ReplayCore& out) {
+  if (!module) return false;
+  ReplayCore candidate;
+  if (!(bindSymbol(module, candidate.log, "qc_rp_log") &&
+        bindSymbol(module, candidate.begin, "qc_rp_begin") &&
+        bindSymbol(module, candidate.step, "qc_rp_step") &&
+        bindSymbol(module, candidate.info, "qc_rp_info") &&
+        bindSymbol(module, candidate.apply, "qc_rp_apply") &&
+        bindSymbol(module, candidate.apply_cues, "qc_rp_apply_cues") &&
+        bindSymbol(module, candidate.preload, "qc_rp_preload") &&
+        bindSymbol(module, candidate.preload_cues, "qc_rp_preload_cues") &&
+        bindSymbol(module, candidate.fx_commands, "qc_rp_fx_commands") &&
+        bindSymbol(module, candidate.shots, "qc_rp_shots") &&
+        bindSymbol(module, candidate.end, "qc_rp_end") &&
+        bindSymbol(module, candidate.bar, "text_hud_replay_bar") &&
+        bindSymbol(module, candidate.hit, "text_hud_replay_hit") &&
+        bindSymbol(module, candidate.strip, "text_hud_replay_strip"))) return false;
+  bindSymbol(module, candidate.beginTrack, "qc_rp_begin_track");
+  bindSymbol(module, candidate.reproduces, "qc_rp_reproduces");
+  out = candidate;
+  return true;
+}
+
+bool coreHasReplay() {
+  ReplayCore probe;
+  return bindReplayCore(coreModule(), probe);
+}
+
+bool coreHasReplayTracks() {
+  ReplayCore probe;
+  return bindReplayCore(coreModule(), probe) && probe.beginTrack;
+}
+
+ReplayCoreInstance::~ReplayCoreInstance() { close(); }
+
+bool ReplayCoreInstance::open() {
+  if (module_) return true;
+  if (!coreHasReplay()) return false;
+  std::error_code ec;
+  const fs::path directory = fs::temp_directory_path(ec);
+  if (ec) return false;
+#if defined(NC_WINDOWS)
+  wchar_t path[MAX_PATH];
+  if (!GetTempFileNameW(directory.c_str(), L"qrp", 0, path)) return false;
+  copy_ = path;
+  if (fs::copy_file(fs::path(g_used), fs::path(copy_), fs::copy_options::overwrite_existing, ec))
+    module_ = LoadLibraryExW(copy_.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+#else
+  std::string path = (directory / "qrazy-replay-XXXXXX").string();
+  const int file = mkstemp(path.data());
+  if (file < 0) return false;
+  ::close(file);
+  if (fs::copy_file(g_used, path, fs::copy_options::overwrite_existing, ec))
+    module_ = dlmopen(LM_ID_NEWLM, path.c_str(), RTLD_NOW | RTLD_LOCAL);
+  unlink(path.c_str());
+#endif
+  std::string missing;
+  if (bindReplayCore(module_, api_) && loadCoreDispatch(module_, missing, dispatch_) &&
+      bindSymbol(module_, setup_.settings, "qc_ses_settings") &&
+      bindSymbol(module_, setup_.voice, "qc_sim_set_voice") &&
+      bindSymbol(module_, setup_.soundOptions, "qc_sim_set_sound_options") &&
+      bindSymbol(module_, setup_.startWeapons, "qc_sim_set_start_weapons") &&
+      bindSymbol(module_, setup_.mode, "qc_sim_set_mode") &&
+      bindSymbol(module_, setup_.weaponPhysics, "qc_sim_set_weapon_physics") &&
+      bindSymbol(module_, setup_.runway, "qc_sim_load_runway") &&
+      bindSymbol(module_, setup_.map, "qc_sim_load_map")) return true;
+  close();
+  return false;
+}
+
+void ReplayCoreInstance::close() {
+  if (module_) {
+#if defined(NC_WINDOWS)
+    FreeLibrary(static_cast<HMODULE>(module_));
+#else
+    dlclose(module_);
+#endif
+  }
+  module_ = nullptr;
+  api_ = {};
+  setup_ = {};
+  dispatch_ = {};
+#if defined(NC_WINDOWS)
+  if (!copy_.empty()) {
+    DeleteFileW(copy_.c_str());
+    copy_.clear();
+  }
+#endif
+}
+
 bool coreHasMatchHud() { return g_match && g_hud; }
 int matchOp(QcMatchOp op, double a, double b, double c, std::string_view text) {
   const double in[4] = {a, b, c, 0};
@@ -56,24 +177,26 @@ int matchHud(QcHudFrame& out) { return coreHasMatchHud() ? g_hud(&out) : -1; }
 int matchHudKeys(int followed) { return g_hudKeys ? g_hudKeys(followed) : -1; }
 
 // Windows loads a module once per file, so the second instance is a copy under another name; Linux gives it a link namespace of its own.
-static void* openClipModule() {
+static void* openClipModule(bool replay) {
 #if defined(NC_WINDOWS)
   HMODULE core = g_module ? (HMODULE)g_module : GetModuleHandleW(L"qrazy_core.dll"); if (!core) return nullptr;
   wchar_t source[32768]; const DWORD n = GetModuleFileNameW(core, source, 32768); if (!n || n >= 32768) return nullptr;
   std::error_code ec; const fs::path dir = fs::temp_directory_path(ec); if (ec) return nullptr;
   for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))   // copies of earlier runs (one still in use stays)
     if (it->path().filename().wstring().rfind(L"qrazy-clips-", 0) == 0) { std::error_code e2; fs::remove(it->path(), e2); }
-  const fs::path copy = dir / (L"qrazy-clips-" + std::to_wstring(GetCurrentProcessId()) + L".dll");
+  const fs::path copy = dir / (L"qrazy-clips-" + std::to_wstring(GetCurrentProcessId()) + (replay ? L"-replay.dll" : L".dll"));
   ec.clear(); if (!fs::copy_file(source, copy, fs::copy_options::overwrite_existing, ec)) return nullptr;
   return LoadLibraryExW(copy.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
 #else
+  (void)replay;
   Dl_info info; void* symbol = g_module ? dlsym(g_module, "rc_clips_load") : nullptr; if (!symbol || !dladdr(symbol, &info) || !info.dli_fname) return nullptr;
   return dlmopen(LM_ID_NEWLM, info.dli_fname, RTLD_NOW | RTLD_LOCAL);
 #endif
 }
-const ClipCore* clipCore() {
+template <bool Replay>
+static const ClipCore* clipPlayer() {
   static ClipCore core; static const bool ready = [] {
-    void* m = openClipModule();
+    void* m = openClipModule(Replay);
     const auto bind = [m](auto& out, const char* name) {
 #if defined(NC_WINDOWS)
       out = m ? reinterpret_cast<std::remove_reference_t<decltype(out)>>(GetProcAddress((HMODULE)m, name)) : nullptr;
@@ -88,6 +211,11 @@ const ClipCore* clipCore() {
     return ok;
   }();
   return ready ? &core : nullptr;
+}
+
+const ClipCore* clipCore() {
+  const auto module = currentCoreDispatch().module;
+  return module && module != g_module ? clipPlayer<true>() : clipPlayer<false>();
 }
 
 // qrazy_core-<digits>-<64 lowercase hex>.<dll|so>

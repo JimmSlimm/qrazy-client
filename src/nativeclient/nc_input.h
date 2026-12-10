@@ -34,6 +34,8 @@ class Input {
   bool captureWanted() const { return wantCapture_.load(); }
   bool onSdlEvent(const SDL_Event& e);         // true = consumed
 #endif
+  // While a replay shows: the console key and, with the text field open, every key. Goes to the text field only, never to the game.
+  void replayTextKey(int scan, bool down, bool repeat);
   void setCapture(bool on);                    // hide and confine the cursor (gameplay), or release it
   bool captured() const { return captured_; }
   void cacheCodes();

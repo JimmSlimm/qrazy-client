@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define QC_INTERFACE_VERSION 14   // 14: qc_view_movers, command 17 (!goto); 13: qc_view_items; 12:qc_sim_trail_push / qc_sim_trail_clear for followed players; 11: the hub wire codec and peer table; 10: qc_dry_cues; 9: dry shot queries; 8: trigger overlay
+#define QC_INTERFACE_VERSION 15   // 15: correct the staged replay renderer ABI; 14: qc_view_movers, command 17 (!goto); 13: qc_view_items; 12:qc_sim_trail_push / qc_sim_trail_clear for followed players; 11: the hub wire codec and peer table; 10: qc_dry_cues; 9: dry shot queries; 8: trigger overlay
 
 #ifdef __cplusplus
 extern "C" {
@@ -569,6 +569,117 @@ int qc_peer_fx_frame(double now, QcPeerFx* out, int capacity);
 #define QC_SIM_FX_MAX 272        // capacity that always suffices for qc_sim_fx_frame
 // The player's OWN missiles and explosions as finished records, the same QcPeerFx layout as qc_peer_fx_frame (kind MISSILE / BLAST, reserved1 = variant, always solid; id = 0x40000000 + the shot's number; a blast's pos and `from` are the impact point, dir its surface normal). Call once per frame after the sim ticked; draw each with qc_asm_fx_pose_peer. Returns the count, or -1 when capacity < QC_SIM_FX_MAX would not hold them all (nothing written).
 int qc_sim_fx_frame(QcPeerFx* out, int capacity);
+
+// The replay player (native-core/replay.hpp): playback of a stored run, re-simulated ONCE and then answered for any time (play, pause, scrub, seek). Same calls on every host.
+// 1. Load the run's map as for any attempt (qc_sim_set_mode, qc_sim_set_weapon_physics(log version 5 ? 5 : 4), qc_sim_load_map / _runway; voice and sound options as the viewer's own).
+// 2. qc_rp_log(len): copy the packed input log (the stored bytes, unzipped) there. 3. qc_rp_begin. 4. qc_rp_step until it returns 0. 5. qc_rp_at once per frame.
+// The replay owns the loaded sim until the next map load: don't tick it. qc_rp_at writes the movers' state at t into it (qc_sim_poses then shows the replay's doors) and sets the HUD numbers (qc_ses_hud shows the replay's).
+#define QC_RP_APPLY_SPAWN 1       // QcReplayOptions.flags: put the player at `spawn` (and the clocked movers at moverTime) before the first tick
+#define QC_RP_NO_EXACT_JUMP 2     // runs stored with exact_jump = 0
+#define QC_RP_VQL 4               // qc_rp_begin_track flags: the run was VQL
+#define QC_RP_PLAYING 1           // qc_rp_at flags: the clock runs; events and sounds of the ticks passed are delivered
+#define QC_RP_SEEKED 1            // QcReplayFrame.flags: drop impact marks / beams; jumps[] is the jump-speed line
+#define QC_RP_HITSCAN 1           // QcReplayEvent.type; weapon, a = eye3, end3, mover, fraction, surface flags, normal3, activated
+#define QC_RP_EXPLODE 2           // a = origin3, hasNormal, normal3
+#define QC_RP_FIRE 3              // a = feet3, yaw, pitch
+#define QC_RP_SPEAKER 4           // a[0] = map entity
+#define QC_RP_START 5             // a[0] = horizontal speed (the start-speed banner)
+#define QC_RP_CHECKPOINT 6
+#define QC_RP_FINISH 7            // the host plays its own finish sound (and the end-speed banner); a[0] = horizontal speed
+#define QC_RP_JUMP 8              // a[0] = horizontal speed
+#define QC_RP_SHOTS 320           // capacity of the shots buffer
+typedef struct QcReplayOptions { double crouchSeconds, spawn[5], moverTime; int32_t flags, spawnGround, hasMoverTime, reserved; } QcReplayOptions;   // spawn = x y z yaw pitch
+typedef struct QcReplayInfo { int32_t ticks, finished, finishedAfterLog, running, truncated, ownedMask, earlierAttempt, rows; double elapsed, duration, startAt, finishAt, suggestedStart; } QcReplayInfo;   // startAt / finishAt -1 = none
+typedef struct QcReplayEvent { int32_t type, tick, weapon, flags; double a[13]; } QcReplayEvent;
+typedef struct QcReplayFrame { double t, pos[3], eye, yaw, pitch, speed, kick, rotor, weaponTimeMs, jumps[8]; int32_t flags, tick, weapon, weaponState, glow, run, timerMs, keys, nEvents, nCues, nLoops, nShots, nJumps, hookState; double hook[3], cgaz[10]; int32_t cgazFlags, reserved; } QcReplayFrame;   // pos = feet; eye = height above them; kick 0..1; rotor = gauntlet blade angle; keys = the input mask; hookState 0 none, 1 flying, 2 attached at hook[]; cgaz = yaw, vx, vz, movementDir, preSpeed, speed, wish, accel, opposingAccel, accelWidth, cgazFlags 1 valid | 2 keys held | 4 supported
+uint8_t* qc_rp_log(int bytes);                       // 0 when too long
+int qc_rp_begin(int logLen, const QcReplayOptions* options);   // 0, or -1 no map, -2 bad log, -3 map loaded with the wrong weapon physics, -4 too long
+// A position track instead of an input log (Quick view, additive): qc_rp_log(len) gets the unzipped bytes of /leaderboard/ghost, then this (no qc_rp_step needed). 0, -2 corrupt, -4 too long. Nothing is
+// simulated and no map is needed; with one loaded its movers follow the replay clock (qc_sim_poses), so use the replay's own instance. Every qc_rp_apply / qc_rp_at call then works as for a log, without events, keys or CGaz.
+int qc_rp_begin_track(int trackLen, int flags);
+int qc_rp_step(int maxTicks);                        // ticks still to do (0 = done), -1 nothing begun
+// For a /record file played from its input log, once stepped (additive): 1 when it still ends where it was recorded (the file's last frame, within 1 unit). 0 = play its recorded frames with qc_rp_begin_track instead.
+int qc_rp_reproduces(double x, double y, double z);
+int qc_rp_info(QcReplayInfo* out);                   // 1 once done
+// The view gun of the instant the last qc_rp_at filled (additive): gun = visible, camera-space xyz, rotation xyz (as QcCamera.gun), switch lower/raise, kick and the instance's cg_gun settings applied;
+// mgAngle (barrel, about z) and gauntletAngle (rotor, about y) follow replay time, so pause / seek are right; sinceFire = seconds since the shot (1e9 none), attacking = fire held. NULL until done.
+typedef struct QcReplayView { double gun[7], mgAngle, gauntletAngle, kick, sinceFire; int32_t weapon, attacking; } QcReplayView;
+const QcReplayView* qc_rp_view(double drawGun, int customFire);
+// Marks, beams and sparks of that instant (additive): qc_rp_fx returns the command count (call once per qc_rp_at), qc_rp_fx_commands the commands, 9 doubles each as qc_ses_fx's QcFxCmd;
+// cmd 4 = clear every mark and beam (a seek). marks = the cg_marks setting (beams come either way), runway = the built-in runway is loaded.
+int qc_rp_fx(int marks, int runway);
+const double* qc_rp_fx_commands(void);
+// The start / end speed banner (HUD_EL_START_SPEED), composed by the core; never format it in the host. flags: 1 label, 2 colour by speed, 4 END speed, 8 compare with last, 16 compare with best;
+// good = the speed that is fully green; last / best = earlier start speeds on this map, NaN = none. color "" = the player's own colour setting; diff "" = no compare line.
+typedef struct QcStartSpeed { char label[16], value[16], color[24], diff[32], diff_color[8]; } QcStartSpeed;
+const QcStartSpeed* qc_start_speed(double ups, int flags, double good, double last, double best);
+// Speed texts of that instant: jumpLine is HUD_EL_JUMP_SPEEDS' text for text_hud_el_set; the start / end speed banner as facts (bannerKind 0 none, 1 start, 2 end; bannerAge seconds), composed with qc_start_speed.
+typedef struct QcReplayTexts { double bannerSpeed, bannerAge; int32_t bannerKind, jumpCount; char jumpLine[160]; } QcReplayTexts;
+const QcReplayTexts* qc_rp_texts(void);
+// ONE CALL PER REPLAY FRAME (additive): everything above, composed. qc_rp_apply runs qc_rp_at + view + fx + cues and loops + event sounds, works out the camera and what changed among the shots, and fills the
+// HUD engine's replay block (text_hud_replay: banner, jump line, keys; CGaz is then drawn by text_hud_el_frame[_part]). The host copies and plays; it derives nothing. Options come from qc_ses_settings
+// (cg_fov, cg_gun, cg_drawGun, cg_marks, host.replayHud, host.cgaz). Handle ended[] before shots[]; cues: play all in order, emitters already final.
+typedef struct QcReplayDraw { int32_t width, viewHeight, customFireMask /* bit w: weapon w's model has its own fire clip */, runway, keysOn /* the bar's KEYS toggle */, reserved /* 1 = no HUD replay block */, fps /* the host's fps counter; < 0 none */, clockMs /* the host's own clock, for the weapon bar */; } QcReplayDraw;
+typedef struct QcReplayApply {
+  QcReplayFrame frame;
+  double eye[3], yaw, pitch, fovY, fovX /* degrees */, dt /* replay seconds since the last apply, 0..0.1: advance the gun clip and effects by it */, gun[7], mgAngle, gauntletAngle, kick;
+  int32_t attacking, fired /* > 0: play the gun model's fire clip */, resetClip, nFx, nCues, nShots, nEnded, reserved;
+  int32_t shotNew[QC_RP_SHOTS], ended[QC_RP_SHOTS];   /* per shot: 1 = first frame it exists; ended: missile ids to remove */
+  double shotSplash[QC_RP_SHOTS];   /* a new blast's splash scale */
+  uint8_t hud[288];   /* the TextHudFrame (text_api.h) of this instant, framebuffer size in; also written to the engine's own block: just call text_hud_frame_go() */
+} QcReplayApply;   /* its nFx commands: qc_rp_fx_commands(); its nShots shots: qc_rp_shots() (weapon of shot i = reserved1 >> 1); its nCues cues: */
+#define QC_REPLAY_EMITTERS 500000   /* added to every non-zero emitter of a replay's cues, so its loops never collide with live play's */
+int qc_rp_apply_cues(QcCue* out, int capacity);
+// Before the clock starts: qc_rp_preload(512) until it returns 0, then decode every cue of qc_rp_preload_cues (name, and flags & the voice bit). Playback state is untouched afterwards.
+int qc_rp_preload(int maxTicks);
+int qc_rp_preload_cues(QcCue* out, int capacity);
+int qc_rp_apply(double t, int flags, const QcReplayDraw* in, QcReplayApply* out);   // 1 once done
+// qc_rp_loops lists the loop CHANGES of that qc_rp_at (start / stop / move cues, as in live play; held weapon, flight, grapple pull, each missile's hum): play them like qc_cues, every call; stop your loops on close.
+int qc_rp_at(double t, int flags, QcReplayFrame* out);   // 1 once done
+const QcReplayEvent* qc_rp_events(void);             // the frame's nEvents
+int qc_rp_cues(QcCue* out, int capacity);            // the frame's one-shot sounds; returns the count written
+int qc_rp_loops(QcCue* out, int capacity);           // the frame's held-weapon / flight loop starts and stops
+const QcPeerFx* qc_rp_shots(void);                   // the frame's nShots missiles and blasts (draw like qc_sim_fx_frame's)
+void qc_rp_end(void);
+
+// THE ROUTE VIEWER (additive, native-core/route.hpp): up to 8 stored runs' tracks as lines and markers, with the legend, tags, top view and free camera. The host is a pure renderer.
+// Open: qc_route_begin; per run i, in the order picked: its track into the track slot 2 + i (qc_route_track on the stored ghost's unzipped bytes in qc_rp_log, or qc_track_slot_set), the raw player name
+// into qc_route_stage, then qc_route_add(rank, time, nameLen); NUL-separated map, physics profile label and the labels of the keys forward, left, back, right, jump, crouch, walk into qc_route_stage,
+// then qc_route_texts(len); qc_route_open(missing) returns the line count (it opens on the top view). Fetch each line's segments once with qc_route_line (6 floats a segment: from, to; draw them as
+// screen-space ribbons 3 px wide). Per frame: qc_route_frame, then draw what QcRouteView says: markers = qc_track_frame on slots 2 .. 2 + routes - 1 with QC_TF_VISIBLE | QC_TF_TINT and tint[i];
+// legend = copy qc_route_legend into text_hud_route_addr and call text_hud_route; its clicks (text_hud_route_hit) go to qc_route_action. Map fog and sky are off while the routes are open, and the
+// player HUD's speed / ammo / crosshair are hidden. Tags are fixed-size screen sprites (size attenuation off, no depth test), anchored tag.y above the marker's feet, plate image text_plate_bake_color
+// (name: the legend row's label, colour 0; speed: tag.speed, the route's rgba), re-baked when speedSerial changes.
+#define QC_ROUTE_FLYING 1        // QcRouteIn flags: the free camera has the mouse
+#define QC_ROUTE_TOP 1           // QcRouteView flags
+#define QC_ROUTE_SEE_THROUGH 2   // markers draw without depth test, over everything
+#define QC_ROUTE_SET_ANGLES 4    // take yaw / pitch as the free camera's view angles (spawn, POV)
+#define QC_ROUTE_POV 8           // watching through route `follow`
+typedef struct QcRouteIn { double t, delta, yaw, pitch, fov_y, aspect; int32_t keys, flags; } QcRouteIn;   // 56 bytes. keys = the qc_sim_noclip_tick mask bits; yaw / pitch = the free camera's angles (the host's mouse look)
+typedef struct QcRouteLine { int32_t route, mode, segments, count, visible, through; float rgb[3], opacity, xray_opacity; int32_t reserved0; } QcRouteLine;   // draw the first `count` segments; `through` = also the see-through copy over everything
+typedef struct QcRouteHead { int32_t visible, through; float rgb[3], xray_opacity; double pos[3], quat[4], len; } QcRouteHead;   // the segment being travelled: a unit +x segment moved, rotated, stretched to len
+typedef struct QcRouteTag { float name_center_y, speed_center_y, y, scale_x, scale_y; int32_t name_visible, speed_visible, speed_serial; char speed[16]; } QcRouteTag;   // center y = the sprite's own anchor
+typedef struct QcRouteView {
+  double pos[3], yaw, pitch, fov, near_z, far_z, pov_speed;   // fov 0: the player's own fov, near and far (otherwise vertical degrees)
+  int32_t flags, routes, lines, follow, pov_weapon, hide;     // pov_weapon -1: no view gun; hide: the route whose marker is not drawn, -1 none
+  float tint[8][3];
+  QcRouteLine line[104]; QcRouteHead head[8]; QcRouteTag tag[8];
+} QcRouteView;
+char* qc_route_stage(void);                                   // 512 bytes
+void qc_route_begin(void);
+int qc_route_track(int route, int trackLen);                  // samples, -2 corrupt, -4 too long
+int qc_route_add(int rank, double time, int nameLen);         // the route's index, or -1
+void qc_route_texts(int len);
+int qc_route_open(int missing);
+double qc_route_duration(void);                               // seconds, the longest route: the replay clock's duration (report it in the 'ready' reply)
+int qc_route_line(int line, float* out, int capacitySegments);
+const QcRouteView* qc_route_frame(const QcRouteIn* in);       // NULL when not open
+const void* qc_route_legend(int mouseHeld);                   // TextRouteLegend (text_api.h)
+int qc_route_action(int id);                                  // TEXT_ROUTE_*
+void qc_route_to_spawn(void);                                 // the kill / restart key while flying
+int qc_route_pointer(int phase, double x, double y, double height);   // top view drag: 0 down, 1 move, 2 up (view pixels); 1 while dragging
+int qc_route_wheel(double x, double y, double width, double height, double deltaY);   // top view zoom, deltaY in CSS-like pixels
+void qc_route_close(void);
 // The one-shot events due at `now` (impact marks, explosion marks, hook sparks), oldest first; the rest stays queued. Returns the count taken.
 int qc_peer_fx_events(double now, QcPeerFxEvent* out, int capacity);
 // The sound cues due at `now` (the shot, the wall impact, the explosion), QcCue as qc_dry_cues writes them, with positions in the world. Returns the count taken (at most 64).

@@ -1,0 +1,265 @@
+#include "nc_replay_view.h"
+#include "nc_assets.h"
+#include "nc_json.h"
+#include "nc_shotfx.h"
+#include "nc_sim.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+
+namespace nc {
+
+ReplayView::~ReplayView() {
+  close();
+  if (context_.dev) hudResources_.release(context_.dev);
+}
+
+bool ReplayView::open(const Context& context, VkRenderPass pass, const FileSource& files,
+                      const ReplayOpen& run, const std::string& fonts,
+                      const std::string& hudAssets, std::string& error) {
+  close();
+  std::vector<uint8_t> bsp;
+  if (!run.runway && !files.read(run.map, bsp)) {
+    error = "The replay map is missing from the asset store.";
+    return false;
+  }
+  if (!replay_.begin(run, bsp, error)) return false;
+  // The text engine retains the fork's fonts between runs. Its GPU resources
+  // are kept with the view until the host's swapchain device is destroyed.
+  CoreDispatchScope dispatch(replay_.core().dispatch());
+  context_ = context;
+  runway_ = run.runway;
+  settings_ = qc_ses_settings_values();
+  world_.setLoadOptions(int(settings_->picmip), settings_->mapFx != 0);
+  world_.setPhysics(run.vql);
+  files_ = files.snapshot();
+  int mapArchive = -1;
+  const bool loaded = runway_ ? world_.loadObjectsOnly(context, files_, pass)
+                              : world_.load(context, files_, run.map, {}, {}, pass, run.fixes, nullptr, &mapArchive);
+  if (!loaded) {
+    error = "Could not load the replay world.";
+    close();
+    return false;
+  }
+  if (runway_) {
+    const double* fog = rc_runway_fog();
+    const float color[] = {float(fog[0]), float(fog[1]), float(fog[2])};
+    const float linear[] = {float(fog[3]), float(fog[4]), float(fog[5])};
+    world_.setFog(1, linear, float(fog[6]), color);
+    const int model = world_.addCoreModel(16, 20000);
+    if (model < 0) {
+      error = "Could not build the replay runway.";
+      close();
+      return false;
+    }
+    const double origin[3]{};
+    world_.setObject(model, origin, 0, true);
+  }
+  world_.setMirrors(settings_->mirrors != 0);
+  world_.setRender(settings_->sortTranslucent != 0, settings_->volumeFog != 0, settings_->fastSky != 0);
+  world_.fxSetMarkTime(settings_->markTime);
+  traceFx_ = std::getenv("QRAZY_TRACE_REPLAY_FX") != nullptr;
+  guns_.fill(-1);
+  customFireMask_ = 0;
+  for (int weapon = 0; weapon < int(guns_.size()); ++weapon) {
+    RcViewGunChoice choice{};
+    if (!rc_view_gun(weapon, 0, &choice)) continue;
+    int handle = -1;
+    if (choice.useFile) {
+      if (files.exists(choice.path)) handle = world_.addViewWeaponFile(choice.path, choice.kind);
+      if (handle < 0 && !rc_view_gun(weapon, 1, &choice)) continue;
+    }
+    if (handle < 0) handle = world_.addViewWeapon(choice.kind);
+    guns_[weapon] = handle;
+    if (handle >= 0 && world_.viewGunAnimatesFire(handle)) customFireMask_ |= 1 << weapon;
+  }
+  world_.prepareReplayEffects();
+  const int count = qc_sim_pose_count();
+  poses_.resize(size_t(std::max(count, 0)) * 64);
+  if (!hudReady_) {
+    ResourceScope resources(&hudResources_);
+    hudReady_ = hud_.init(context, pass, fonts, hudAssets, 1, true);
+  }
+  if (!hudReady_) {
+    error = "Could not initialize the replay HUD.";
+    close();
+    return false;
+  }
+  hud_.clearAllElements();
+  audioReady_ = audio_.init(&files_, mapArchive);
+  if (audioReady_) {
+    audio_.setVoice(run.voice);
+    audio_.setVolume(float(settings_->volume), float(settings_->footstepVolume), float(settings_->ambient));
+  }
+  // The replay HUD lives in the replay core: its speedometer follows the same rules as live play.
+  J parsed;
+  double speedBarMax = 1200;
+  if (parseJson(run.settings, parsed)) {
+    const J* host = parsed.get("host");
+    const J* layout = host ? host->get("hud") : nullptr;
+    if (layout && layout->t == J::Obj) {
+      speedBarMax = layout->num("speedBarMax", speedBarMax);
+      std::vector<std::pair<std::string, double>> fields;
+      for (const auto& entry : layout->o)
+        if (entry.second.t == J::Num) fields.emplace_back(entry.first, entry.second.n);
+      hud_.setLayout(fields);
+    }
+  }
+  hud_.setConsoleLook(settings_->conHeight, settings_->conOpacity, settings_->conScale);
+  hud_.setSpeedometer(uint32_t(settings_->speedometer), speedBarMax);
+  return true;
+}
+
+int ReplayView::prepare() {
+  const int remaining = replay_.prepare();
+  if (remaining || replay_.track() || !audioReady_ || preloaded_) return remaining;
+  CoreDispatchScope dispatch(replay_.core().dispatch());
+  cues_.resize(256);
+  const int count = replay_.core().api().preload_cues(cues_.data(), int(cues_.size()));
+  for (int i = 0; i < count; ++i) {
+    // The list keeps only the voice bit: "character/clip" names another character's folder.
+    if ((cues_[i].flags & 16 /* voice */) && std::strchr(cues_[i].name, '/')) cues_[i].flags |= QC_CUE_EXPLICIT_VOICE;
+    audio_.preloadCue(cues_[i]);
+  }
+  // Room for every cue one frame can hold: a dropped loop stop would leave its loop sounding.
+  cues_.resize(2048);
+  preloaded_ = true;
+  return 0;
+}
+
+void ReplayView::setMuted(bool muted) {
+  if (audioReady_) audio_.setMuted(muted);
+}
+
+void ReplayView::recordLoading(VkCommandBuffer command, uint32_t width, uint32_t height, double fraction) {
+  if (!hudReady_) return;
+  CoreDispatchScope dispatch(replay_.core().dispatch());
+  ResourceScope resources(&hudResources_);
+  hud_.prepareLoading(command, width, height, "Preparing replay", fraction);
+  wasLoading_ = true;
+}
+
+bool ReplayView::record(VkCommandBuffer command, VkFramebuffer framebuffer, uint32_t width,
+                        uint32_t height, ReplayClock::Clock::time_point now, double& time) {
+  if (!settings_) return false;
+  replay_.resize(width, height);
+  if (!width || !replay_.viewHeight()) return false;
+  double t = 0;
+  int flags = 0;
+  if (!replay_.time(now, t, flags)) return false;
+
+  CoreDispatchScope dispatch(replay_.core().dispatch());
+  ResourceScope resources(&hudResources_);
+  if (wasLoading_) { hud_.endLoading(); wasLoading_ = false; }
+
+  ++fpsFrames_;
+  if (const double window = std::chrono::duration<double>(now - fpsSince_).count(); window >= 0.5) {
+    if (window < 2) fps_ = int(std::lround(fpsFrames_ / window));
+    fpsFrames_ = 0;
+    fpsSince_ = now;
+  }
+  QcReplayDraw draw{};
+  draw.width = int(width);
+  draw.viewHeight = int(replay_.viewHeight());
+  draw.customFireMask = customFireMask_;
+  draw.runway = runway_;
+  draw.keysOn = (replay_.pageClock().flags & TEXT_REPLAY_F_KEYS_ON) != 0;
+  draw.fps = fps_;
+  draw.clockMs = int32_t(int64_t(Hud::nowMs()) & 0x3FFFFFFF);
+  const auto& api = replay_.core().api();
+  if (api.apply(t, flags, &draw, &apply_) != 1) return false;
+  const auto& frame = apply_.frame;
+  time = frame.t;
+
+  const CameraIn camera = makeCamera(apply_.eye, apply_.yaw - 90, apply_.pitch,   // the sim's yaw 0 faces +Z, makeCamera's +X
+                                     double(width) / replay_.viewHeight(), apply_.fovY, world_.farPlane());
+  const int gun = frame.weapon >= 0 && size_t(frame.weapon) < guns_.size() ? guns_[frame.weapon] : -1;
+  world_.placeViewGun(gun, apply_.gun);
+  world_.setViewRotors(apply_.mgAngle, apply_.gauntletAngle);
+  world_.setGunGlow(frame.glow, frame.t);
+  if (gun >= 0) {
+    if (apply_.resetClip) world_.resetViewGunAnimation(gun);
+    if (apply_.gun[0] != 0) {
+      for (int i = 0; i < apply_.fired; ++i) world_.viewGunFired(gun);
+      world_.viewGunUpdate(gun, apply_.dt, apply_.attacking != 0);
+    }
+  }
+  if (frame.hookState) {
+    double from[3];
+    world_.hookOrigin(camera, apply_.gun, from);
+    world_.fxHook(from, frame.hook, frame.t, frame.hookState == 2);
+  } else world_.fxHookEnd();
+
+  if (traceFx_ && apply_.nFx)
+    logf("replay FX: t=%.3f commands=%d marks=%d", frame.t, apply_.nFx, settings_->marks != 0);
+  applyReplayFx(world_, api.fx_commands(), apply_.nFx, runway_, traceFx_);
+
+  if (audioReady_) {
+    audio_.setListener(apply_.eye, frame.yaw);
+    const int count = api.apply_cues(cues_.data(), int(cues_.size()));
+    for (int i = 0; i < count; ++i) playCue(cues_[i]);
+  }
+
+  for (int i = 0; i < apply_.nEnded; ++i) world_.fxProjectileEnd(apply_.ended[i]);
+  const auto* shots = api.shots();
+  for (int i = 0; i < apply_.nShots; ++i) {
+    const auto& shot = shots[i];
+    const int weapon = shot.reserved1 >> 1;
+    if (shot.kind == QC_FX_MISSILE) {
+      world_.fxProjectile(shot.id, weapon, shot.pos, shot.dir, apply_.shotNew[i] != 0);
+    } else if (shot.kind == QC_FX_BLAST && apply_.shotNew[i]) {
+      const auto* normal = (shot.flags & QC_FXF_HAS_NORMAL) ? shot.dir : nullptr;
+      world_.fxBlast(weapon, shot.pos, apply_.shotSplash[i], normal);
+    }
+  }
+  world_.fxUpdate(apply_.dt, camera);
+  hud_.prepareReplay(command, width, height, replay_, frame.speed);
+
+  const int count = poses_.empty() ? 0 : qc_sim_poses(poses_.data(), int(poses_.size()));
+  const struct { Hud& hud; uint32_t width, height; } target{hud_, width, height};
+  const auto overlay = [&target](VkCommandBuffer buffer) { target.hud.record(buffer, target.width, target.height); };
+  world_.record(command, framebuffer, width, replay_.viewHeight(), camera, frame.t,
+                poses_.data(), std::max(count, 0), overlay, height);
+  return true;
+}
+
+void ReplayView::log(const J& message) {
+  const J* ops = message.get("log");
+  if (!ops || ops->t != J::Arr || !hudReady_) return;
+  CoreDispatchScope dispatch(replay_.core().dispatch());
+  for (const J& op : ops->a) {   // [view, op, ...args]
+    if (op.t != J::Arr || op.a.size() < 2 || op.a[0].t != J::Num || op.a[1].t != J::Str || op.a[1].s.size() != 1) continue;
+    const auto number = [&op](size_t i) { return op.a.size() > i && op.a[i].t == J::Num ? op.a[i].n : 0.0; };
+    const int view = int(op.a[0].n);
+    const char kind = op.a[1].s[0];
+    if (kind == 'a') hud_.logOp(view, kind, op.a.size() > 2 && op.a[2].t == J::Str ? op.a[2].s : std::string(),
+                               uint32_t(int64_t(number(3))), uint32_t(number(4)), uint32_t(number(5)), 0);
+    else if (kind == 'g') hud_.logOp(view, kind, std::string(), 0, 0, uint32_t(number(2)), uint32_t(number(3)));
+    else hud_.logOp(view, kind, std::string(), 0, 0, 0, uint32_t(number(2)));
+  }
+}
+
+void ReplayView::playCue(const QcCue& cue) {
+  const auto group = cue.group == 1 ? SoundGroup::Footstep :
+                     cue.group == 2 ? SoundGroup::Ambient : SoundGroup::Effects;
+  audio_.cue(cue.name, cue.pos, cue.gain, cue.flags, cue.emitter, group);
+}
+
+void ReplayView::close() {
+  if (audioReady_) {
+    audio_.cue("", nullptr, 0, 64, 0, SoundGroup::Effects);
+    audio_.shutdown();
+  }
+  audioReady_ = false;
+  preloaded_ = false;
+  if (context_.dev) world_.unload();
+  files_ = FileSource{};
+  replay_.close();
+  settings_ = nullptr;
+  fps_ = -1;
+  fpsFrames_ = 0;
+  wasLoading_ = false;
+}
+
+}  // namespace nc

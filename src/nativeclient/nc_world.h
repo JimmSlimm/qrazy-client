@@ -90,6 +90,7 @@ class World {
   static constexpr int PEER_PROJECTILE_BASE = 1000000;
   static constexpr int WATCHED_PROJECTILE_BASE = 2000000;   // the spectated player's missiles: ids from here are drawn solid, not ghostly
   void fxClearOwnProjectiles();
+  void clearReplayMarks();
   void fxBeam(const double from[3], const double to[3]);
   void fxHook(const double from[3], const double to[3], double time, bool attached, int slot = 0);   // the hook cable from the muzzle to the hook head; slot 0 = the player's, 1.. = other players' (one cable each)
   void fxHookEnd(int slot = 0);
@@ -99,12 +100,14 @@ class World {
   void fxSetMarkTime(double seconds);
   int addViewWeapon(int kind);
   // Each frame: the machinegun barrel and the gauntlet rotor turn by the core's own spin (rc_mg_spin / rc_gauntlet_spin; they advance only while firing / attacking).
+  void setViewRotors(double machinegun, double gauntlet);
   void spinViewRotors(double dt, int weapon, bool firing, int attackHeld);   // attackHeld -1 = unknown (firing stands in)
   // The same from a contributed weapon file in the file source (+x = barrel), fitted to the built-in shape of fitKind (3 plasma, 4 rocket) like the page does; -1 when the file is not there.
   int addViewWeaponFile(const std::string& glbRel, int fitKind);
   // A file weapon's animation clips (weapon-clips.js), by the weapon's handle; nothing for one without clips. viewGunUpdate every frame the weapon is drawn: another handle than last time restarts from idle.
   bool viewGunAnimatesFire(int handle) const;   // it has a "fire" clip: no built-in recoil kick
   void viewGunUpdate(int handle, double dt, bool attacking);
+  void resetViewGunAnimation(int handle);
   void viewGunFired(int handle);
   void viewGunEmptied(int handle);   // the trigger pulled with no ammo
   // Each frame: which weapon node is held (-1 none) and the rig numbers for rc_viewgun_place (cg_drawGun, cg_gunX/Y/Z, the walk bob scale, the switch drop 0..1, the bob 0..1, the recoil 0..1).
@@ -120,7 +123,7 @@ class World {
   // Plans the frame, records every pass (mirror/portal targets first, then the world into `mainFb`). The command buffer is in the recording state. time in seconds.
   // poses: fp::Pose records (64 bytes) indexed by BSP model index, nPoses of them; null/0 = every mover at rest.
   void record(VkCommandBuffer cb, VkFramebuffer mainFb, int w, int h, const CameraIn& cam, double time, const uint8_t* poses = nullptr, int nPoses = 0,
-              const std::function<void(VkCommandBuffer)>& overlay = nullptr);   // overlay: recorded inside the screen pass after the world and objects (the HUD)
+              const std::function<void(VkCommandBuffer)>& overlay = nullptr, int framebufferHeight = 0);   // overlay: recorded inside the screen pass after the world and objects (the HUD)
   // Records inside the screen render pass, before HUD overlays.
   bool recordMinimap(VkCommandBuffer cb, int w, int h, const float box[4],
                      const QcMinimapOut& view, double playerY, double minY,
@@ -129,6 +132,7 @@ class World {
   const double* mapBounds() const;   // min xyz and max xyz in scene axes
   double farPlane() const;
   void warmPipelines();
+  void prepareReplayEffects();
 
   // Fit the pickup to size, or create its marker. setObject places the resulting handle each frame.
   int addPickup(uint32_t weapon, const std::string& glbRel, const char* icons, double size,

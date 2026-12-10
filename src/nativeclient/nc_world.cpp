@@ -171,6 +171,7 @@ struct TexturePixels {
 struct World::Impl {
   ResourceSet owned;   // every GPU object the world's calls created (unload)
   std::vector<PlanPass> passes;
+  bool replayScratch = false;
   Grabbed lists[MAX_PASS_SLOTS], objectList;
   std::vector<const PlanPass*> portalPasses;
   GunPass gun;
@@ -424,9 +425,25 @@ void World::setSceneSamples(VkRenderPass scenePass, VkSampleCountFlagBits sample
 
 // The core's lists are overwritten by the next pass: keep a copy of this pass's.
 void World::Impl::grab(Grabbed& L, bool packet) {
-  const int n = rc_frame_entry_count(); const FrameEntry* e = (const FrameEntry*)rc_frame_entries(); L.ent.assign(e, e + n);
+  const int entries = rc_frame_entry_count();
+  const int n = replayScratch ? std::min(entries, DRAW_CAP) : entries; const FrameEntry* e = (const FrameEntry*)rc_frame_entries(); L.ent.assign(e, e + n);
   const uint8_t* b = rc_frame_draw_blocks(); L.blocks.assign(b, b + (size_t)n * 192); const ObjectState* s = (const ObjectState*)rc_frame_states(); L.states.assign(s, s + n);
-  if (packet) { const uint8_t* pk = rc_packet_ptr(); const Header* h = (const Header*)pk; const DrawItem* d = (const DrawItem*)(pk + h->sec[SEC_DRAWS].offset); L.draws.assign(d, d + h->sec[SEC_DRAWS].count); }
+  if (packet) {
+    const auto* bytes = rc_packet_ptr();
+    const auto& section = reinterpret_cast<const Header*>(bytes)->sec[SEC_DRAWS];
+    const auto* items = reinterpret_cast<const DrawItem*>(bytes + section.offset);
+    if (!replayScratch) L.draws.assign(items, items + section.count);
+    else {
+      // The core's packet grows and shrinks with visibility. Retain the draws
+      // referenced by the bounded frame list rather than copying the whole table.
+      L.draws.clear();
+      for (auto& entry : L.ent) if (entry.kind == 0) {
+        const auto index = uint32_t(L.draws.size());
+        L.draws.push_back(items[entry.index]);
+        entry.index = index;
+      }
+    }
+  }
 }
 
 static void passSwitches(const World::Impl& w, uint8_t* slot) {   // the PassBlock's "fast" (r_fastSky, offset 192) and "volumeFogOn" (r_volumeFog, 224; the core set it to 1 where the map has fog)
@@ -477,6 +494,37 @@ World::~World() {
 const WorldStats& World::stats() const { return m->st; }
 const double* World::mapBounds() const { return m->mapBounds; }
 double World::farPlane() const { return std::max(rc_camera_clips()[1], m->mapFar); }
+
+void World::prepareReplayEffects() {
+  ResourceScope own(&m->owned);
+  auto& world = *m;
+  auto& effects = fxOf(world);
+  world.replayScratch = true;
+  world.passes.reserve(MAX_PASS_SLOTS);
+  world.portalPasses.reserve(size_t(std::max(1, world.nSurfaces)));
+  const auto reserve = [](Grabbed& list, bool worldDraws = false) {
+    list.ent.reserve(DRAW_CAP);
+    list.states.reserve(DRAW_CAP);
+    list.blocks.reserve(size_t(DRAW_CAP) * 192);
+    if (worldDraws) list.draws.reserve(DRAW_CAP);
+  };
+  if (world.worldless) reserve(world.objectList);
+  else {
+    for (auto& list : world.lists) reserve(list, true);
+  }
+  reserve(world.gun.list);
+  effects.projs.reserve(QC_RP_SHOTS);
+  const double origin[3]{}, direction[3]{0, 0, 1};
+  for (int weapon : {4, 5, 8, 9}) {
+    effects.freeProj[weapon].reserve(QC_RP_SHOTS);
+    for (int id = 0; id < QC_RP_SHOTS; ++id)
+      fxProjectileImpl(world, id, weapon, origin, direction, true);
+    for (int id = 0; id < QC_RP_SHOTS; ++id) fxProjectileEndImpl(world, id);
+  }
+  // warmPipelines builds the reusable mark, blast, cable and beam slots.
+  warmPipelines();
+  effects.replayPools = true;
+}
 
 void World::warmPipelines() { ResourceScope own(&m->owned);
   Impl& w = *m; w.passSamples = VK_SAMPLE_COUNT_1_BIT;   // the minimap's
@@ -817,7 +865,7 @@ bool World::loadObjectsOnly(const Context& ctx, const FileSource& fsrc, VkRender
 }
 
 // A frame with no map: the resident scene's nodes only (rc_scene_frame), one pass to the screen. The programs and pipeline state of objects come from the core's variant calls, not from a world packet.
-static void recordWorldless(World::Impl& w, VkCommandBuffer cb, VkFramebuffer mainFb, int sw, int sh, const CameraIn& cam, double time, const std::function<void(VkCommandBuffer)>& overlay) {
+static void recordWorldless(World::Impl& w, VkCommandBuffer cb, VkFramebuffer mainFb, int sw, int sh, const CameraIn& cam, double time, const std::function<void(VkCommandBuffer)>& overlay, int framebufferHeight) {
   const auto t0 = std::chrono::steady_clock::now(); ++w.frameStamp; w.st.worldDraws = 0; w.st.objectDraws = 0; w.st.passes = 1;
   rc_frame_begin();
   Camera c = {}; memcpy(c.view, cam.view, 128); memcpy(c.proj, cam.proj, 128); memcpy(c.position, cam.pos, 24); c.nearZ = cam.nearZ; c.farZ = cam.farZ; c.fovY = cam.fovY; c.flags = PASS_WORLD;
@@ -835,7 +883,7 @@ static void recordWorldless(World::Impl& w, VkCommandBuffer cb, VkFramebuffer ma
   GunPass& gun = w.gun; gun.on = false; prepareGun(w, cam, GUN_SLOT, (uint32_t)L.ent.size(), time, gun);
   const auto t1 = std::chrono::steady_clock::now();
   VkClearValue cv[2]; cv[0].color = {{w.clearColor[0], w.clearColor[1], w.clearColor[2], 1.f}}; cv[1].depthStencil = {1.0f, 0};
-  VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO}; w.passSamples = w.sceneSamples; rb.renderPass = w.passSamples == VK_SAMPLE_COUNT_1_BIT ? w.rpScreen : w.rpScene; rb.framebuffer = mainFb; rb.renderArea = {{0, 0}, {(uint32_t)sw, (uint32_t)sh}}; rb.clearValueCount = 2; rb.pClearValues = cv;
+  VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO}; w.passSamples = w.sceneSamples; rb.renderPass = w.passSamples == VK_SAMPLE_COUNT_1_BIT ? w.rpScreen : w.rpScene; rb.framebuffer = mainFb; rb.renderArea = {{0, 0}, {(uint32_t)sw, (uint32_t)framebufferHeight}}; rb.clearValueCount = 2; rb.pClearValues = cv;
   vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
   VkViewport vp = {0, 0, (float)sw, (float)sh, 0, 1}; VkRect2D sc = {{0, 0}, {(uint32_t)sw, (uint32_t)sh}}; vkCmdSetViewport(cb, 0, 1, &vp); vkCmdSetScissor(cb, 0, 1, &sc);
   const float bc0[4] = {0, 0, 0, 0}; vkCmdSetBlendConstants(cb, bc0); vkCmdSetDepthBias(cb, 0.f, 0.f, 0.f);
@@ -974,6 +1022,17 @@ void World::fxClearOwnProjectiles() { ResourceScope own(&m->owned);
   while (!projs.empty() && projs.begin()->first < PEER_PROJECTILE_BASE)
     fxProjectileEndImpl(*m, projs.begin()->first);
 }
+void World::clearReplayMarks() {
+  ResourceScope own(&m->owned);
+  if (!m->fxp || !m->obj) return;
+  auto& effects = fxOf(*m);
+  const double away[3] = {0, -1e5, 0};
+  for (auto& ring : effects.marks) for (auto& mark : ring) if (mark.on) {
+    mark.on = false;
+    fxNode(*m, mark.node, away, nullptr, 1, 1, 1, false);
+  }
+  for (auto& beam : effects.beams) if (beam.on) fxBeamEnd(*m, beam);
+}
 void World::fxBeam(const double from[3], const double to[3]) { ResourceScope own(&m->owned); if (m->obj) fxBeamImpl(*m, from, to); }
 void World::fxHook(const double from[3], const double to[3], double time, bool attached, int slot) { ResourceScope own(&m->owned); if (m->obj) fxHookImpl(*m, from, to, time, attached, slot); }
 void World::fxHookEnd(int slot) { ResourceScope own(&m->owned); if (m->obj) fxHookEndImpl(*m, slot); }
@@ -1104,6 +1163,17 @@ void World::viewGunUpdate(int handle, double dt, bool attacking) { ResourceScope
   if (!m->obj) return; Impl::Obj& o = *m->obj; selectClips(o, handle); if (!o.clipLoaded) return;
   const nc::ClipCore* core = nc::clipCore(); const int n = core->update(dt, attacking ? 1 : 0); applyClipPoses(*o.clipLoaded, core->out(), n);
 }
+void World::resetViewGunAnimation(int handle) {
+  ResourceScope own(&m->owned);
+  if (!m->obj) return;
+  auto& objects = *m->obj;
+  if (objects.clipHandle != handle) selectClips(objects, handle);
+  else if (objects.clipLoaded) {
+    const auto* core = nc::clipCore();
+    const int count = core->restart();
+    applyClipPoses(*objects.clipLoaded, core->out(), count);
+  }
+}
 void World::viewGunFired(int handle) { ResourceScope own(&m->owned); if (m->obj && m->obj->clipHandle == handle && m->obj->clipLoaded) nc::clipCore()->fired(); }
 void World::viewGunEmptied(int handle) { ResourceScope own(&m->owned); if (m->obj && m->obj->clipHandle == handle && m->obj->clipLoaded) nc::clipCore()->emptied(); }
 int World::addViewWeapon(int kind) { ResourceScope own(&m->owned);
@@ -1121,10 +1191,17 @@ int World::addViewWeapon(int kind) { ResourceScope own(&m->owned);
   return h;
 }
 void World::spinViewRotors(double dt, int weapon, bool firing, int attackHeld) { ResourceScope own(&m->owned);
-  Impl& w = *m; if (!w.obj) return; double* quat = (double*)rc_scene_array(A_QUAT);
+  if (!m->obj) return;
   rc_gun_rotors(dt, weapon, firing ? 1 : 0, attackHeld);
-  for (const auto& r : w.obj->rotors) {
-    const double a = rc_gun_rotor_angle(r.machinegun ? 0 : 1), s = sin(a / 2), c = cos(a / 2);
+  setViewRotors(rc_gun_rotor_angle(0), rc_gun_rotor_angle(1));
+}
+
+void World::setViewRotors(double machinegun, double gauntlet) {
+  ResourceScope own(&m->owned);
+  if (!m->obj) return;
+  auto* quat = reinterpret_cast<double*>(rc_scene_array(A_QUAT));
+  for (const auto& r : m->obj->rotors) {
+    const double a = r.machinegun ? machinegun : gauntlet, s = sin(a / 2), c = cos(a / 2);
     for (int k = 0; k < 3; ++k) quat[r.node * 4 + k] = r.axis[k] * s;
     quat[r.node * 4 + 3] = c;
   }
@@ -1134,17 +1211,9 @@ static void eulerXYZToQuat(double x, double y, double z, double q[4]) {
   const double c1 = cos(x / 2), c2 = cos(y / 2), c3 = cos(z / 2), s1 = sin(x / 2), s2 = sin(y / 2), s3 = sin(z / 2);
   q[0] = s1 * c2 * c3 + c1 * s2 * s3; q[1] = c1 * s2 * c3 - s1 * c2 * s3; q[2] = c1 * c2 * s3 + s1 * s2 * c3; q[3] = c1 * c2 * c3 - s1 * s2 * s3;
 }
-void World::hookOrigin(const CameraIn& cam, const double* p, double out[3]) { ResourceScope own(&m->owned);
+void World::hookOrigin(const CameraIn& cam, const double* gunPose, double out[3]) { ResourceScope own(&m->owned);
   double* b = rc_hook_origin_buffer(); invertRigid(cam.view, b);   // the camera's world matrix
-  const bool shown = p[0] != 0;
-  if (shown) {   // the grapple model to view: the rig's turn and place, then the model's offset along the rig's z
-    double q[4]; eulerXYZToQuat(p[4], p[5], p[6], q); const double x = q[0], y = q[1], z = q[2], s = q[3]; double* g = b + 16;
-    g[0] = 1 - 2 * (y * y + z * z); g[1] = 2 * (x * y + s * z); g[2] = 2 * (x * z - s * y); g[3] = 0;
-    g[4] = 2 * (x * y - s * z); g[5] = 1 - 2 * (x * x + z * z); g[6] = 2 * (y * z + s * x); g[7] = 0;
-    g[8] = 2 * (x * z + s * y); g[9] = 2 * (y * z - s * x); g[10] = 1 - 2 * (x * x + y * y); g[11] = 0;
-    const double off = rc_hook_model_z(); for (int k = 0; k < 3; ++k) g[12 + k] = p[1 + k] + g[8 + k] * off; g[15] = 1;
-  }
-  rc_hook_origin(shown ? 1 : 0); for (int k = 0; k < 3; ++k) out[k] = b[32 + k];
+  rc_hook_origin_rig(gunPose); for (int k = 0; k < 3; ++k) out[k] = b[32 + k];
 }
 void World::placeViewGun(int heldHandle, const double* p) { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj) return; const bool visible = p[0] != 0 && heldHandle >= 0;
@@ -1187,8 +1256,9 @@ static void recordDraws(World::Impl& w, VkCommandBuffer cb, int i, uint32_t base
   }
 }
 
-void World::record(VkCommandBuffer cb, VkFramebuffer mainFb, int sw, int sh, const CameraIn& cam, double time, const uint8_t* poses, int nPoses, const std::function<void(VkCommandBuffer)>& overlay) { ResourceScope own(&m->owned);
-  if (m->worldless) { recordWorldless(*m, cb, mainFb, sw, sh, cam, time, overlay); return; }
+void World::record(VkCommandBuffer cb, VkFramebuffer mainFb, int sw, int sh, const CameraIn& cam, double time, const uint8_t* poses, int nPoses, const std::function<void(VkCommandBuffer)>& overlay, int framebufferHeight) { ResourceScope own(&m->owned);
+  framebufferHeight = std::max(sh, framebufferHeight);
+  if (m->worldless) { recordWorldless(*m, cb, mainFb, sw, sh, cam, time, overlay, framebufferHeight); return; }
   Impl& w = *m; const auto t0 = std::chrono::steady_clock::now(); ++w.frameStamp; w.st.worldDraws = 0; w.st.objectDraws = 0;
   if (w.obj) sprayPoses(w, poses, nPoses);
   // ---- plan
@@ -1204,7 +1274,7 @@ void World::record(VkCommandBuffer cb, VkFramebuffer mainFb, int sw, int sh, con
 
   // ---- every pass's list and uniform blocks are written first (the core's buffers are overwritten by the next pass), then all passes are recorded
   const double* stageFrames = w.stageOk ? rc_stage_frames(time) : nullptr;
-  auto& pp = w.passes; pp.assign(passes, passes + nPass);
+  auto& pp = w.passes; pp.assign(passes, passes + (w.replayScratch ? std::min(nPass, GUN_SLOT) : nPass));
   auto& lists = w.lists;
   uint32_t drawBase[MAX_PASS_SLOTS] = {}, drawNext = 0;
   auto& portalPassOf = w.portalPasses; portalPassOf.assign((size_t)std::max(1, w.nSurfaces), nullptr); for (auto& p : pp) if (p.surface >= 0 && p.surface < w.nSurfaces) portalPassOf[p.surface] = &p;
@@ -1235,7 +1305,7 @@ void World::record(VkCommandBuffer cb, VkFramebuffer mainFb, int sw, int sh, con
     const PlanPass& P = pp[i]; const bool toScreen = P.surface < 0; const int size = toScreen ? 0 : w.targets[P.surface].size; const int rw = toScreen ? sw : size, rh = toScreen ? sh : size;
     VkClearValue cv[2]; cv[0].color = {{0.f, 0.f, 0.f, 1.f}}; cv[1].depthStencil = {1.0f, 0};
     VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO}; w.passSamples = toScreen ? w.sceneSamples : VK_SAMPLE_COUNT_1_BIT; rb.renderPass = !toScreen ? w.rpTarget : w.passSamples == VK_SAMPLE_COUNT_1_BIT ? w.rpScreen : w.rpScene; rb.framebuffer = toScreen ? mainFb : w.targets[P.surface].fb;
-    rb.renderArea = {{0, 0}, {(uint32_t)rw, (uint32_t)rh}}; rb.clearValueCount = 2; rb.pClearValues = cv; vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
+    rb.renderArea = {{0, 0}, {(uint32_t)rw, (uint32_t)(toScreen ? framebufferHeight : rh)}}; rb.clearValueCount = 2; rb.pClearValues = cv; vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
     VkViewport vp = {0, 0, (float)rw, (float)rh, 0, 1}; VkRect2D sc = {{0, 0}, {(uint32_t)rw, (uint32_t)rh}}; vkCmdSetViewport(cb, 0, 1, &vp); vkCmdSetScissor(cb, 0, 1, &sc);
     const float bc0[4] = {0, 0, 0, 0}; vkCmdSetBlendConstants(cb, bc0); vkCmdSetDepthBias(cb, 0.f, 0.f, 0.f);
     const Grabbed& L = lists[i];

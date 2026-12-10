@@ -35,6 +35,7 @@
 #include <cstdlib>
 #include <string>
 #include "nc_app.h"
+#include "nc_replay_view.h"
 #if defined(NC_WINDOWS)
 #define NC_WIN 1
 #else
@@ -243,7 +244,7 @@ static Plat platCreate(NativeWindow host, bool windowed, int w, int h) {
 static void platSize(NativeWindow win, int& w, int& h) { RECT r; GetClientRect(win, &r); w = r.right; h = r.bottom; }
 static float platDensity(NativeWindow) { return 1.f; }   // Windows takes the system DPI in Hud::init
 static void platAttachInput(const Plat& p, NativeWindow host, const std::atomic<bool>* hostVisible) {
-  if (host) g_input.attachRaw((HWND)p.aux, host, [host, hostVisible] { return hostVisible->load() && GetAncestor(GetForegroundWindow(), GA_ROOT) == GetAncestor(host, GA_ROOT); });
+  if (host) g_input.attachRaw((HWND)p.aux, host, [host, hostVisible] { return !appReplayActive() && hostVisible->load() && GetAncestor(GetForegroundWindow(), GA_ROOT) == GetAncestor(host, GA_ROOT); });
   else g_input.attach(p.win);
 }
 static void platPump(NativeWindow) { MSG msg; while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); } }
@@ -288,7 +289,7 @@ static Plat platCreate(NativeWindow host, bool windowed, int w, int h) {
 static void platSize(NativeWindow win, int& w, int& h) { SDL_GetWindowSizeInPixels(win, &w, &h); }
 static float platDensity(NativeWindow win) { const float d = win ? SDL_GetWindowPixelDensity(win) : 0.f; return d > 0.f ? d : 1.f; }
 static void platAttachInput(const Plat& p, NativeWindow host, const std::atomic<bool>* hostVisible) {
-  if (host) g_input.attachSdl(p.win, [host, hostVisible] { return hostVisible->load() && (SDL_GetWindowFlags(host) & SDL_WINDOW_INPUT_FOCUS) != 0; }, false);
+  if (host) g_input.attachSdl(p.win, [host, hostVisible] { return !appReplayActive() && hostVisible->load() && (SDL_GetWindowFlags(host) & SDL_WINDOW_INPUT_FOCUS) != 0; }, false);
   else g_input.attachSdl(p.win, [window = p.win] { return (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0; }, true);
 }
 static void platPump(NativeWindow host) {
@@ -321,6 +322,78 @@ static void writePngBgra(const std::string& path, const unsigned char* bgra, int
 }
 static std::string readText(const std::string& path) {
   FILE* f = fopen(path.c_str(), "rb"); if (!f) return {}; fseek(f, 0, SEEK_END); std::string s((size_t)ftell(f), '\0'); fseek(f, 0, SEEK_SET); if (fread(&s[0], 1, s.size(), f) != s.size()) s.clear(); fclose(f); return s;
+}
+
+namespace {
+struct ReplayMessage {
+  enum class Kind { Open, Clock, Close, Pointer, Key, TextKey, Log } kind;
+  int id;
+  nc::ReplayOpen open;
+  nc::ReplayClock clock;
+  std::unique_ptr<nc::FileSource> files;
+  int action = 0;
+  double x = 0, y = 0;
+  std::string log;
+};
+std::mutex replayMutex;
+std::vector<ReplayMessage> replayMessages;
+std::atomic<int> replayVisibleId{0};
+std::atomic<bool> replayHand{false};
+}
+void appOpenReplay(nc::ReplayOpen run, nc::FileSource files) {
+  std::lock_guard<std::mutex> lock(replayMutex);
+  replayMessages.clear();
+  const int id = run.id;
+  replayVisibleId = id;
+  replayMessages.push_back({ReplayMessage::Kind::Open, id, std::move(run), {},
+                            std::make_unique<nc::FileSource>(std::move(files))});
+}
+void appClockReplay(int id, nc::ReplayClock clock) {
+  std::lock_guard<std::mutex> lock(replayMutex);
+  if (!replayMessages.empty() && replayMessages.back().kind == ReplayMessage::Kind::Clock &&
+      replayMessages.back().id == id) {
+    replayMessages.back().clock = std::move(clock);
+  } else replayMessages.push_back({ReplayMessage::Kind::Clock, id, {}, std::move(clock), {}});
+}
+void appCloseReplay(int id) {
+  std::lock_guard<std::mutex> lock(replayMutex);
+  if (!id) replayMessages.clear();
+  if (!replayVisibleId.load()) return;
+  replayMessages.push_back({ReplayMessage::Kind::Close, id, {}, {}, {}});
+}
+
+void appResetReplay() {
+  std::lock_guard<std::mutex> lock(replayMutex);
+  replayMessages.clear();
+  replayVisibleId = 0;
+  replayHand = false;
+}
+bool appReplayActive() { return replayVisibleId.load() != 0; }
+bool appReplayHand() { return replayHand.load(); }
+void appReplayPointer(int phase, double x, double y) {
+  std::lock_guard<std::mutex> lock(replayMutex);
+  const int id = replayVisibleId.load();
+  if (!id) return;
+  if (!phase && !replayMessages.empty() && replayMessages.back().kind == ReplayMessage::Kind::Pointer &&
+      !replayMessages.back().action) {
+    replayMessages.back().x = x;
+    replayMessages.back().y = y;
+  } else replayMessages.push_back({ReplayMessage::Kind::Pointer, id, {}, {}, {}, phase, x, y});
+}
+void appReplayKey(int action, double seekBy) {
+  std::lock_guard<std::mutex> lock(replayMutex);
+  const int id = replayVisibleId.load();
+  if (id) replayMessages.push_back({ReplayMessage::Kind::Key, id, {}, {}, {}, action, seekBy});
+}
+
+void appReplayTextKey(int scan, bool down, bool repeat) {
+  std::lock_guard<std::mutex> lock(replayMutex);
+  const int id = replayVisibleId.load();
+  if (id) replayMessages.push_back({ReplayMessage::Kind::TextKey, id, {}, {}, {}, (down ? 1 : 0) | (repeat ? 2 : 0), double(scan)});
+}
+void appReplayLog(int id, std::string json) {
+  std::lock_guard<std::mutex> lock(replayMutex);
+  if (replayVisibleId.load()) replayMessages.push_back({ReplayMessage::Kind::Log, id, {}, {}, {}, 0, 0, 0, std::move(json)});
 }
 
 int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* hostVisible, const std::atomic<bool>* hostStop, std::atomic<int>* hostFrameCap) {
@@ -1044,7 +1117,209 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   g_input.motionReceipt = {};
   long frames = 0, windowFrames = 0; double windowStart = 0, worst = 0;
   int64_t resizeStarted = 0;
+  std::unique_ptr<nc::ReplayView> replay;
+  std::vector<ReplayMessage> replayBatch;
+  int replayId = 0;
+  int replayTicks = 0;
+  double replayProgress = 0;
+  bool replayReady = false, replayDrag = false;
+  double replayTime = 0;
+  auto lastDrag = nc::ReplayClock::Clock::time_point{};
+  const auto replayClick = [&](int action, double fraction) {
+    if (!g_pageJs) return;
+    char js[192];
+    snprintf(js, sizeof js, "window.qrazyNativeClick&&window.qrazyNativeClick({element:42,index:%d,x:%.17g})",
+             action, std::clamp(fraction, 0.0, 1.0));
+    g_pageJs(js);
+  };
+  int64_t replayTextAt = 0;
+  const auto clearReplay = [&] {
+    if (nc::tf::state()) {   // an open console does not leak into the menu or the match
+      nc::CoreDispatchScope dispatch(replay->session().core().dispatch());
+      const uint32_t before = nc::tf::state(); nc::tf::close(6); textSync(before);
+    }
+    replay->close();
+    replayVisibleId.compare_exchange_strong(replayId, 0);
+    replayId = 0;
+    replayDrag = false;
+    replayHand = false;
+  };
+  const auto replayState = [&](int id, const char* state, const std::string& fields = {}) {
+    if (!g_pageJs) return;
+    const std::string js = "window.qrazyNativeReplayState&&window.qrazyNativeReplayState({id:" +
+        std::to_string(id) + ",state:'" + state + "'" + fields + "})";
+    g_pageJs(js.c_str());
+  };
   while (!g_quit && (!maxFrames || frames < maxFrames) && !(hostStop && hostStop->load())) {
+    if (host) {
+      { std::lock_guard<std::mutex> lock(replayMutex); replayBatch.swap(replayMessages); }
+      for (auto& message : replayBatch) {
+        if (message.kind == ReplayMessage::Kind::Open) {
+          if (!replay) replay = std::make_unique<nc::ReplayView>();
+          if (replayId) replayState(replayId, "ended");
+          replayId = message.id;
+          replayReady = replayDrag = false;
+          replayTime = 0;
+          replayHand = false;
+          replayTicks = 0;
+          replayProgress = 0;
+          g_input.setCapture(false);
+          soundMute(false);
+          std::string reason;
+          bool opened = false;
+          try {
+            opened = replay->open(c, rp, *message.files, message.open, optFonts, optHudAssets, reason);
+          } catch (const std::exception& e) {
+            reason = e.what();
+          }
+          if (!opened) {
+            replayState(replayId, "refused", ",reason:" + nc::jsonQuote(reason));
+            clearReplay();
+          }
+        } else if (replayId && (!message.id || message.id == replayId)) {
+          if (message.kind == ReplayMessage::Kind::Clock)
+            replay->session().clock(message.id, std::move(message.clock));
+          else if (message.kind == ReplayMessage::Kind::Close) {
+            if (!message.id) replayState(replayId, "ended");
+            clearReplay();
+          } else if (message.kind == ReplayMessage::Kind::Pointer) {
+            double fraction;
+            const int index = replay->session().hit(message.x, message.y, fraction);
+            replayHand = index >= 0;
+            const auto time = nc::ReplayClock::Clock::now();
+            if (message.action == 1) {
+              replayDrag = index == TEXT_REPLAY_TIMELINE;
+              lastDrag = time;
+              replayClick(index < 0 ? TEXT_REPLAY_PLAY : index, fraction);
+            } else if (message.action == 2) replayDrag = false;
+            else if (replayDrag && index == TEXT_REPLAY_TIMELINE &&
+                     time - lastDrag >= std::chrono::milliseconds(34)) {
+              replayClick(index, fraction);
+              lastDrag = time;
+            }
+          } else if (message.kind == ReplayMessage::Kind::TextKey) {
+            nc::CoreDispatchScope dispatch(replay->session().core().dispatch());
+            const uint32_t before = nc::tf::state();
+            g_input.replayTextKey(int(message.x), (message.action & 1) != 0, (message.action & 2) != 0);
+            textSync(before);
+          } else if (message.kind == ReplayMessage::Kind::Log) {
+            nc::J parsed;
+            if (nc::parseJson(message.log, parsed)) replay->log(parsed);
+          } else if (message.kind == ReplayMessage::Kind::Key) {
+            const double duration = replay->session().info().duration;
+            const double fraction = message.x == -1e9 ? 0 : message.x == 1e9 ? 1 :
+                                    duration > 0 ? (replayTime + message.x * replay->session().pageClock().seek) / duration : 0;
+            replayClick(message.action, fraction);
+          }
+        }
+      }
+      replayBatch.clear();
+    }
+    if (replayId) {
+      const auto now = nc::ReplayClock::Clock::now();
+      {   // typed characters / IME text and the field's own tick
+        nc::CoreDispatchScope dispatch(replay->session().core().dispatch());
+        const int64_t tick = nc::qpcNow();
+        const double dt = replayTextAt ? double(tick - replayTextAt) * 1000.0 / double(nc::qpcFrequency()) : 0.0;
+        replayTextAt = tick;
+        const uint32_t before = nc::tf::state(); nc::tf::frame(std::min(dt, 100.0)); textSync(before);
+      }
+      if (!replayReady) {
+        const int remaining = replay->prepare();
+        if (remaining < 0) {
+          replayState(replayId, "refused", ",reason:'Could not prepare the replay.'");
+          clearReplay();
+          continue;
+        }
+        if (!replayTicks) replayTicks = remaining + 512;
+        if (remaining == 0) {
+          replayReady = true;
+          const auto& info = replay->session().info();
+          char fields[320];
+          snprintf(fields, sizeof fields,
+                   ",finished:%s,running:%s,elapsed:%.17g,rows:%d,duration:%.17g,suggestedStart:%.17g%s",
+                   info.finished ? "true" : "false", info.running ? "true" : "false",
+                   info.elapsed, info.rows, info.duration, info.suggestedStart,
+                   replay->session().track() ? ",track:true" : "");
+          replayState(replayId, "ready", std::string(fields) + ",consoleLog:1");   // the page may send op "log"
+        } else {
+          replayProgress = 1.0 - double(remaining) / replayTicks;
+        }
+      }
+      platPump(host);
+#if defined(NC_WINDOWS)
+      replay->setMuted(GetAncestor(GetForegroundWindow(), GA_ROOT) != GetAncestor(host, GA_ROOT));
+#else
+      replay->setMuted((SDL_GetWindowFlags(host) & SDL_WINDOW_INPUT_FOCUS) == 0);
+#endif
+      int pw = 0, ph = 0;
+      platSize(hwnd, pw, ph);
+      if (!hostVisible->load() || pw < 2 || ph < 2) { nc::sleepMs(4); continue; }
+      reclaimSurface();
+      if (pw != int(sc.w) || ph != int(sc.h))
+        nc::buildSwapchain(c, sc, pw, ph, pm, rp);
+      NC_CK(vkWaitForFences(c.dev, 1, &fence, VK_TRUE, UINT64_MAX));
+      uint32_t image = 0;
+      const auto acquired = vkAcquireNextImageKHR(c.dev, sc.sc, UINT64_MAX, acq, VK_NULL_HANDLE, &image);
+      if (acquired == VK_ERROR_OUT_OF_DATE_KHR) { nc::buildSwapchain(c, sc, pw, ph, pm, rp); continue; }
+      if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) break;
+      vkResetCommandBuffer(cb, 0);
+      VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+      NC_CK(vkBeginCommandBuffer(cb, &begin));
+      bool drawn = false;
+      try {
+        drawn = replay->record(cb, sc.fbs[image], sc.w, sc.h, now, replayTime);
+        if (!drawn) replay->recordLoading(cb, sc.w, sc.h, replayProgress);
+      } catch (const std::exception& e) {
+        NC_CK(vkResetCommandBuffer(cb, 0));
+        NC_CK(vkBeginCommandBuffer(cb, &begin));
+        if (replayReady) replayState(replayId, "ended");
+        else replayState(replayId, "refused", ",reason:" + nc::jsonQuote(e.what()));
+        clearReplay();
+      }
+      if (!drawn) {
+        VkClearValue clear[2]{};
+        clear[0].color = {{0.04f, 0.07f, 0.09f, 1}};
+        clear[1].depthStencil = {1, 0};
+        VkRenderPassBeginInfo loading = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        loading.renderPass = rp;
+        loading.framebuffer = sc.fbs[image];
+        loading.renderArea.extent = {uint32_t(sc.w), uint32_t(sc.h)};
+        loading.clearValueCount = 2;
+        loading.pClearValues = clear;
+        vkCmdBeginRenderPass(cb, &loading, VK_SUBPASS_CONTENTS_INLINE);
+        if (replayId) replay->drawHud(cb, sc.w, sc.h);
+        vkCmdEndRenderPass(cb);
+      }
+      NC_CK(vkEndCommandBuffer(cb));
+      VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+      VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+      submit.waitSemaphoreCount = 1;
+      submit.pWaitSemaphores = &acq;
+      submit.pWaitDstStageMask = &stage;
+      submit.commandBufferCount = 1;
+      submit.pCommandBuffers = &cb;
+      submit.signalSemaphoreCount = 1;
+      submit.pSignalSemaphores = &sc.done[image];
+      NC_CK(vkResetFences(c.dev, 1, &fence));
+      NC_CK(vkQueueSubmit(c.queue, 1, &submit, fence));
+      VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+      present.waitSemaphoreCount = 1;
+      present.pWaitSemaphores = &sc.done[image];
+      present.swapchainCount = 1;
+      present.pSwapchains = &sc.sc;
+      present.pImageIndices = &image;
+      const auto result = vkQueuePresentKHR(c.queue, &present);
+      if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) ++g_presents;
+      if (result == VK_ERROR_OUT_OF_DATE_KHR) nc::buildSwapchain(c, sc, pw, ph, pm, rp);
+      last = nc::qpcNow();
+      if (capFps > 0) {
+        const auto spent = std::chrono::duration<double>(nc::ReplayClock::Clock::now() - now).count();
+        const int remaining = int(1000 * (1.0 / capFps - spent));
+        if (remaining > 0) nc::sleepMs(remaining);
+      }
+      continue;
+    }
     if (latency.active()) latency.begin(ticksRun);
     if (host && g_input.tabEdge) { const int edge = g_input.tabEdge; g_input.tabEdge = 0; for (int step = 0, steps = edge == 3 ? 2 : 1; step < steps; ++step) { const bool down = edge == 3 ? step == 0 : edge == 1; tabHeld = down; if (sharedMatch) nc::matchOp(QC_MATCH_CHAT_VIEW, down ? (double)QC_HUD_CHAT_HISTORY : pageChatView); nc::logf("Tab %s (page paused %d)", down ? "down" : "up", (int)g_pagePaused); if (!down && haveHud) hud.tabSetHeld(false); if (g_tabCb) g_tabCb(down); } }   // a Tab tapped between two looks (edge 3 = down then up) still shows the board for a moment; embedded: the page owns the information data, ask it
     if (g_boardDirty.exchange(false)) { std::string j; { std::lock_guard<std::mutex> g(g_boardMu); j = g_boardJson; } if (haveHud) { hud.tabSetJson(j, host && tabHeld); if (host && !tabHeld) hud.tabSetHeld(false); } }   // the page's JSON goes straight to the core; a late "held" after Tab-up stays hidden
@@ -2039,6 +2314,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
                pct(benchMinimapGpu, .99), benchMinimapGpu.size(), (unsigned long long)benchMinimapAllocs);
   }
   vkDeviceWaitIdle(c.dev); stopStep("gpu-idle"); if (shotPending) writePngBgra(optShot, shotBuf.ptr, shotW, shotH);
+  if (replayId) clearReplay();
+  replay.reset();
   nc::destroyMatchGraphics(c, sc); gpuGuard.done = true;   // release all match resources before the next match
   stopStep("graphics-freed");
   platShutdown(plat);

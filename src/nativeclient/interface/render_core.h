@@ -64,6 +64,7 @@ int rc_runway_surface_flags(double x, double y, double z, int flags); /* Visual 
 double rc_hook_model_z(void); /* Grapple model translation along the view rig's local Z. */
 double* rc_hook_origin_buffer(void); /* 35 doubles: camera world matrix [0..15], grapple model-to-view matrix [16..31], world output [32..34]. Fixed scratch, no arena allocation. */
 void rc_hook_origin(int gunShown); /* Uses the buffer above. Both matrices are column-major affine. Needs only camera matrix when hidden. */
+void rc_hook_origin_rig(const double* gun7); /* The same from the view gun's pose (visible, position xyz, euler xyz: qc_view gun): the core places the grapple model; the host fills only the camera matrix [0..15]. */
 const double* rc_camera_clips(void); /* Four doubles: live world near/far, view weapon near/far. */
 int rc_camera_view(const double* eye, const double* quat, double* out); /* Eye XYZ and QcCamera quaternion XYZW to a 16-double column-major view matrix. Returns 0 or -1 on null. */
 int rc_model_build(int kind);   /* the game's object content by id (model_gen.hpp ModelKind: 1 machinegun view model) as a model record at rc_model_ptr(); -1 and rc_model_error() on failure */
@@ -77,6 +78,11 @@ typedef struct RcViewWeaponVisual {
   int32_t weapon, kind;
   char model[32]; /* preferred manifest key, or empty to use the built-in model */
 } RcViewWeaponVisual;
+typedef struct RcViewGunChoice { int32_t kind, useFile; char path[80]; } RcViewGunChoice;
+/* Which view gun to draw for a weapon: useFile 1 = load `path` (the contributed model); if the host has no such asset or it will not load, ask again with fileUnavailable 1 for the built-in model `kind`. */
+int rc_view_gun(int weapon, int fileUnavailable, RcViewGunChoice* out);
+typedef struct RcViewGunChoiceV2 { int32_t kind, useFile; char model[32], path[80]; } RcViewGunChoiceV2;
+int rc_view_gun_v2(int weapon, int fileUnavailable, RcViewGunChoiceV2* out); /* Same choice, plus the asset's manifest key. */
 int rc_view_weapon_visual(int index, RcViewWeaponVisual* out); /* load time: iterate from 0 until 0 is returned. kind is the built-in rc_model_build id and rc_fit_weapon kind for the optional model file. */
 int rc_hook_cable(double fx, double fy, double fz, double tx, double ty, double tz, double time, int attached);   /* the hook cable from f to t at `time`: the number of chain links (0 = too short for any), at most 64; the links' 4x4 matrices (float32, column-major, 16 per link) at rc_hook_cable_links(), the head's position (3 doubles) and orientation xyzw (4 doubles) at rc_hook_cable_head(); allocation-free */
 const float* rc_hook_cable_links(void);

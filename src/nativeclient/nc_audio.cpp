@@ -250,6 +250,8 @@ struct Audio::Impl {
     if (++missing <= 12) logf("sound not found or undecodable: %s", name.c_str());
   }
 
+  std::string cueName;
+
   // Funny clips are long: their first play is decoded on a worker thread so the game loop never waits for it.
   struct FunnyJob { FileSource files; std::string name; double gain; SoundGroup group; int flags; double limit; uint64_t epoch; };
   std::thread decoder;
@@ -325,7 +327,7 @@ Audio::~Audio() { shutdown(); delete m; }
 
 #if defined(NC_WINDOWS)
 bool Audio::init(const FileSource* files, int mapArchive) {
-  Impl& a = *m; a.files = files; a.mapArchive = mapArchive; a.voices.reserve(64); CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  Impl& a = *m; a.files = files; a.mapArchive = mapArchive; a.voices.reserve(64); a.cueName.reserve(160); CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   IMMDeviceEnumerator* en = nullptr; if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&en))) return false;
   IMMDevice* dev = nullptr; HRESULT hr = en->GetDefaultAudioEndpoint(eRender, eConsole, &dev); en->Release(); if (FAILED(hr)) { logf("audio: no output device"); return false; }
   hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&a.client); dev->Release(); if (FAILED(hr)) return false;
@@ -356,6 +358,7 @@ bool Audio::init(const FileSource* files, int mapArchive) {
 void Audio::shutdown() {
   Impl& a = *m; a.stopDecoder(); if (a.run) { a.run = false; if (a.event) SetEvent(a.event); if (a.thread.joinable()) a.thread.join(); if (a.client) a.client->Stop(); }
   if (a.render) { a.render->Release(); a.render = nullptr; } if (a.client) { a.client->Release(); a.client = nullptr; } if (a.event) { CloseHandle(a.event); a.event = nullptr; }
+  a.voices.clear(); a.cache.clear(); a.funnyCache.clear();
 }
 
 #else
@@ -367,7 +370,7 @@ static void SDLCALL sdlFeed(void* user, SDL_AudioStream* stream, int additional,
 }
 
 bool Audio::init(const FileSource* files, int mapArchive) {
-  Impl& a = *m; a.files = files; a.mapArchive = mapArchive; a.voices.reserve(64);
+  Impl& a = *m; a.files = files; a.mapArchive = mapArchive; a.voices.reserve(64); a.cueName.reserve(160);
   if (!SDL_WasInit(SDL_INIT_AUDIO)) return false;
   SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "256");   // a small buffer: about 5 ms at 48 kHz (the backend may round it)
   SDL_AudioSpec spec; SDL_zero(spec); spec.format = SDL_AUDIO_F32; spec.channels = 2; spec.freq = 48000;
@@ -388,6 +391,7 @@ bool Audio::init(const FileSource* files, int mapArchive) {
 
 void Audio::shutdown() {
   Impl& a = *m; a.stopDecoder(); a.run = false; if (a.stream) { SDL_DestroyAudioStream(a.stream); a.stream = nullptr; }
+  a.voices.clear(); a.cache.clear(); a.funnyCache.clear();
 }
 
 #endif
@@ -444,7 +448,7 @@ static int startVoice(Audio::Impl& a, const std::string& name, const double* pos
     a.jobReady.notify_one();
     return 0;
   }
-  auto s = a.load(a.webHook && webSample ? webSample : name); if (!s || s->data.empty()) return 0;
+  auto s = a.webHook && webSample ? a.load(webSample) : a.load(name); if (!s || s->data.empty()) return 0;
   std::lock_guard<std::mutex> g(a.mu);
   return addVoiceLocked(a, s, pos, gain, loop, group, emitter, flags, limit, hookPull);
 }
@@ -504,6 +508,33 @@ void Audio::setWebHook(bool web) {
   }
 }
 
+static bool cueSampleName(Audio::Impl& a, const char* name, int flags) {
+  auto& sample = a.cueName;
+  sample.clear();
+  if (flags & 16) {
+    sample = "player/";
+    if (!(flags & QC_CUE_EXPLICIT_VOICE)) {
+      if (a.voiceName.empty() || a.voiceName == "off") return false;
+      sample += a.voiceName;
+      sample += '/';
+    }
+  } else if (flags & 32) sample = "synth:";
+  else if (flags & QC_CUE_FUNNY) sample = flags & QC_CUE_SPECIAL ? "funny-special/" : "funny/";
+  if (name) sample += name;
+  return !sample.empty() && sample.front() != '/' && sample.find("..") == std::string::npos &&
+         sample.find('\\') == std::string::npos;
+}
+
+void Audio::preloadCue(const QcCue& cue) {
+  auto& a = *m;
+  if (!a.run || (cue.flags & (4 | 64 | QC_CUE_WORLD_MUTE | QC_CUE_STOP_FUNNY))) return;
+  if (!cueSampleName(a, cue.name, cue.flags)) return;
+  const auto& name = a.cueName;
+  const char* webSample = name == grapplePull ? webPull : name == grappleFire ? webFire : nullptr;
+  if (a.webHook && webSample) a.load(webSample);
+  else a.load(name);
+}
+
 void Audio::cue(const char* nameIn, const double* pos, double gain, int flags, int emitter, SoundGroup group) {
   Impl& a = *m;
   if (flags & QC_CUE_WORLD_MUTE) {
@@ -529,20 +560,8 @@ void Audio::cue(const char* nameIn, const double* pos, double gain, int flags, i
     }
     if (run) return;   // a start for a running emitter is ignored
   }
-  static thread_local std::string name;
-  name.clear();
-  if (flags & 16) {
-    name = "player/";
-    if (!(flags & QC_CUE_EXPLICIT_VOICE)) {
-      if (a.voiceName.empty() || a.voiceName == "off") return;
-      name += a.voiceName;
-      name += '/';
-    }
-  } else if (flags & 32) name = "synth:";
-  else if (flags & QC_CUE_FUNNY) name = flags & QC_CUE_SPECIAL ? "funny-special/" : "funny/";
-  name += nameIn;
-  if (name.empty() || name.front() == '/' || name.find("..") != std::string::npos ||
-      name.find_first_of("\\") != std::string::npos) return;
+  if (!cueSampleName(a, nameIn, flags)) return;
+  const auto& name = a.cueName;
   startVoice(a, name, (flags & 1) ? pos : nullptr, gain, start, group, start ? emitter : 0,
     flags, (flags & QC_CUE_WR_CLIP) ? pos[0] : 0);
 }

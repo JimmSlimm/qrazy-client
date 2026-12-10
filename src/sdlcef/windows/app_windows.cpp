@@ -99,6 +99,9 @@ static void SendNativeShortcut(CefRefPtr<CefBrowserHost> host,bool tab,bool down
 }
 void tc_tab_json(const char* json);void tc_settings(const char* json);void tc_hud(const char* json);
 #include "nc_hub.h"
+#include "nc_app.h"
+#include "command_context.h"
+#include "../native_replay.h"
 bool tc_hub_ready();
 void tc_hub_service();
 void tc_hub_shutdown();
@@ -119,10 +122,52 @@ static void NativeTab(bool down){NativeJsOut(down?"\x01tab-down":"\x01tab-up");}
 #pragma comment(lib,"imm32.lib")
 static std::string WideToUtf8(const wchar_t* w,int n){if(n<=0)return std::string();const int len=WideCharToMultiByte(CP_UTF8,0,w,n,nullptr,0,nullptr,nullptr);std::string out(static_cast<size_t>(len),'\0');if(len>0)WideCharToMultiByte(CP_UTF8,0,w,n,&out[0],len,nullptr,nullptr);return out;}
 bool tc_cursor();   /* the mouse is free: chat / console open, or a clickable element on screen */
+static bool native_replay_view = false;
+static int native_replay_id = 0;
+static std::vector<std::pair<nc::ReplayClock::Clock::time_point, std::string>> native_replay_requests;
 static bool native_drag=false;   /* a log selection drag is running (the view also holds the mouse capture while the mouse is free, so GetCapture alone no longer says it) */
 static LRESULT CALLBACK NativeViewProc(HWND h,UINT m,WPARAM w,LPARAM l){
   if(m==WM_ERASEBKGND)return 1;
   const int x=(short)LOWORD(l),y=(short)HIWORD(l);const bool shift=(w&MK_SHIFT)!=0;
+  if (native_replay_view) {
+    if (m == WM_SETCURSOR) {
+      SetCursor(LoadCursorW(nullptr, appReplayHand() ? IDC_HAND : IDC_ARROW));
+      return TRUE;
+    }
+    if (m == WM_MOUSEMOVE) { appReplayPointer(0, x, y); return 0; }
+    if (m == WM_LBUTTONDOWN || m == WM_LBUTTONUP) {
+      if (m == WM_LBUTTONDOWN) { SetFocus(h); SetCapture(h); }
+      appReplayPointer(m == WM_LBUTTONDOWN ? 1 : 2, x, y);
+      if (m == WM_LBUTTONUP && GetCapture() == h) ReleaseCapture();
+      return 0;
+    }
+    if (m == WM_KEYDOWN || m == WM_KEYUP || m == WM_SYSKEYDOWN || m == WM_SYSKEYUP) {
+      const int scan = (int)(((l >> 16) & 0xFF) | (((l >> 24) & 1) ? 0x100 : 0));
+      const bool down = m == WM_KEYDOWN || m == WM_SYSKEYDOWN;
+      if (appTyping() || scan == 0x29) {
+        appReplayTextKey(scan, down, down && (l & (1L << 30)));
+        if (m == WM_KEYDOWN || m == WM_KEYUP) return 0;
+        return DefWindowProcW(h,m,w,l);
+      }
+    }
+    if (m == WM_KEYDOWN && !(l & (1L << 30))) {
+      switch (w) {
+        case VK_SPACE: appReplayKey(TEXT_REPLAY_PLAY); break;
+        case VK_UP: appReplayKey(TEXT_REPLAY_FASTER); break;
+        case VK_DOWN: appReplayKey(TEXT_REPLAY_SLOWER); break;
+        case 'K': appReplayKey(TEXT_REPLAY_KEYS); break;
+        case 'L': appReplayKey(TEXT_REPLAY_COPY); break;
+        case VK_ESCAPE: appReplayKey(TEXT_REPLAY_EXIT); break;
+        case VK_LEFT: appReplayKey(TEXT_REPLAY_TIMELINE, -1); break;
+        case VK_RIGHT: appReplayKey(TEXT_REPLAY_TIMELINE, 1); break;
+        case VK_HOME: appReplayKey(TEXT_REPLAY_TIMELINE, -1e9); break;
+        case VK_END: appReplayKey(TEXT_REPLAY_TIMELINE, 1e9); break;
+      }
+      return 0;
+    }
+    if (m == WM_CHAR) { tc_text_unit(static_cast<unsigned>(w)); return 0; }
+    return DefWindowProcW(h,m,w,l);
+  }
   if(m==WM_LBUTTONDOWN){   /* a clickable element first (map info, race panel, race invite), else the open chat box / console log (selection) */
     char url[1024]="";int element=0,index=0;const int r=tc_click(x,y,&element,&index,url,sizeof url);
     if(r==1){std::lock_guard<std::mutex> lock(native_click_mutex);native_clicks.emplace_back(element,index);}
@@ -822,8 +867,20 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
     }
 #endif
 #ifdef QRAZY_NATIVE_CLIENT
-    if(msg->GetName()=="qrazy-native-info-v1"||msg->GetName()=="qrazy-native-settings-v1"||msg->GetName()=="qrazy-native-hud-v1"){   /* data from the page: the information board, the player's settings, the chat lines and typing line */
-      if(source==PID_RENDERER&&frame->IsMain()&&Trusted(frame->GetURL())){auto a=msg->GetArgumentList();if(a->GetSize()==1&&a->GetType(0)==VTYPE_STRING){const std::string text=a->GetString(0).ToString();const std::string n=msg->GetName();if(n=="qrazy-native-info-v1")tc_tab_json(text.c_str());else if(n=="qrazy-native-settings-v1")tc_settings(text.c_str());else tc_hud(text.c_str());}}
+    if (msg->GetName() == "qrazy-native-replay-v1") {
+      if (source == PID_RENDERER && frame->IsMain() && Trusted(frame->GetURL()) && nc::coreHasReplay()) {
+        auto args = msg->GetArgumentList();
+        if (args->GetSize() == 1 && args->GetType(0) == VTYPE_STRING &&
+            args->GetString(0).length() <= QrazyNativeReplay::MessageLimit) {
+          std::lock_guard<std::mutex> lock(native_mutex);
+          if (native_replay_requests.size() < 32)
+            native_replay_requests.emplace_back(nc::ReplayClock::Clock::now(), args->GetString(0).ToString());
+        }
+      }
+      return true;
+    }
+    if(msg->GetName()=="qrazy-native-info-v1"||msg->GetName()=="qrazy-native-settings-v1"||msg->GetName()=="qrazy-native-hud-v1"||msg->GetName()=="qrazy-native-command-context-v1"){   /* data from the page: the information board, the player's settings, the chat lines and typing line */
+      if(source==PID_RENDERER&&frame->IsMain()&&Trusted(frame->GetURL())){auto a=msg->GetArgumentList();if(a->GetSize()==1&&a->GetType(0)==VTYPE_STRING){const std::string text=a->GetString(0).ToString();const std::string n=msg->GetName();if(n=="qrazy-native-info-v1")tc_tab_json(text.c_str());else if(n=="qrazy-native-settings-v1")tc_settings(text.c_str());else if(n=="qrazy-native-command-context-v1")qrazySetCommandContext(text);else tc_hud(text.c_str());}}
       return true;
     }
 #endif
@@ -1135,6 +1192,8 @@ int Run(HINSTANCE instance,void* sandbox) {
     };
     nc::appHub().setSink(NativeHubEvent);
     mode->SetBool("nativeHub",tc_hub_ready());
+    mode->SetBool("nativeReplay", nc::coreHasReplay());
+    mode->SetBool("nativeReplayTracks", nc::coreHasReplayTracks());
 #endif
     CefBrowserSettings bs;bs.windowless_frame_rate=render_preferences.CefTarget(render_rate);bs.background_color=CefColorSetARGB(255,0,0,0);
     if(result||!CefBrowserHost::CreateBrowser(info,client,kOrigin,bs,mode,request_context)){
@@ -1218,7 +1277,7 @@ int Run(HINSTANCE instance,void* sandbox) {
           client->Release("focus");client->selection.clear();client->composing=false;client->Host([](CefRefPtr<CefBrowserHost> host){host->ImeCancelComposition();host->SetAudioMuted(true);host->SetFocus(false);});
           auto d=Dict();d->SetString("type","focus");d->SetBool("focused",false);client->Send(d);
         }
-        if(e.type==SDL_EVENT_WINDOW_FOCUS_GAINED){{const bool focus_page=!child_hidden,mute=client->loading||client->recovering;client->Host([focus_page,mute](CefRefPtr<CefBrowserHost> host){if(focus_page)host->SetFocus(true);host->SetAudioMuted(mute);});}if(!native_window)SDL_StartTextInput(window);
+        if(e.type==SDL_EVENT_WINDOW_FOCUS_GAINED){{const bool focus_page=!child_hidden,mute=client->loading||client->recovering||native_replay_view;client->Host([focus_page,mute](CefRefPtr<CefBrowserHost> host){if(focus_page)host->SetFocus(true);host->SetAudioMuted(mute);});}if(!native_window)SDL_StartTextInput(window);
           /* Chromium refuses requestPointerLock without user activation (the page's capture restore after alt-tab runs on this focus message, often seconds after the last input). A trusted F24 press (unbound, never Escape) grants activation first. */
           if(native_window)client->Host(Client::ActivateKey);
           auto d=Dict();d->SetString("type","focus");d->SetBool("focused",true);client->Send(d);}
@@ -1258,8 +1317,67 @@ int Run(HINSTANCE instance,void* sandbox) {
         {static bool f2=false;const bool down=Focused()&&(GetAsyncKeyState(VK_F2)&0x8000)!=0;if(down&&!f2&&tc_started){tc_on=!tc_on;tc_view_on=tc_on;tc_set_visible(tc_on);client->Host([on=tc_on](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(on?"window.__qtcOn=true":"window.__qtcOn=false","qrazy-tc-view",0);});}f2=down;} /* F2: native view <-> menus */
 #endif
 #ifdef QRAZY_NATIVE_CLIENT
+        static bool replay_only = false;
+        const auto end_replay = [&] {
+          if (!native_replay_view) return;
+          appCloseReplay();
+          native_replay_view = false;
+          native_replay_id = 0;
+          {const bool mute=!Focused()||client->loading||client->recovering;client->Host([mute](CefRefPtr<CefBrowserHost> host){host->SetAudioMuted(mute);});}
+          if (GetCapture() == native_child) ReleaseCapture();
+          tc_set_visible(tc_on);
+          if (replay_only) {
+            tc_stop();
+            tc_started = replay_only = false;
+          }
+        };
+        if (native_replay_view && !appReplayActive()) end_replay();
+        std::vector<std::pair<nc::ReplayClock::Clock::time_point, std::string>> replay_requests;
+        { std::lock_guard<std::mutex> replay_lock(native_mutex); replay_requests.swap(native_replay_requests); }
+        for (auto& entry : replay_requests) {
+          QrazyNativeReplay::Request request;
+          using Operation = QrazyNativeReplay::Request::Operation;
+          const auto refuse = [&](const std::string& reason) {
+            if (!request.id) return;
+            client->Host([js = QrazyNativeReplay::Refused(request.id, reason)](CefRefPtr<CefBrowserHost> host) {
+              host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(js, "qrazy-native-replay", 0);
+            });
+          };
+          if (!QrazyNativeReplay::Parse(entry.second, entry.first, request)) { refuse("Invalid replay message."); continue; }
+          if (request.operation == Operation::Clock) { appClockReplay(request.id, std::move(request.clock)); continue; }
+          if (request.operation == Operation::Log) { appReplayLog(request.id, entry.second); continue; }
+          if (request.operation == Operation::Close) { appCloseReplay(request.id); continue; }
+          nc::FileSource files;
+          std::string reason;
+          if (!QrazyNativeReplay::Mount(request,
+              [](const std::string& kind, const std::string& key) { return asset_worker.PathOf(kind,key); },
+              files, reason)) { refuse(reason); continue; }
+          if (!EnsureNativeView(hwnd)) { refuse("Could not create the replay view."); continue; }
+          if (!tc_started) {
+            tc_set_js_out(NativeJsOut);
+            const std::string replay_args = render_preferences.vsync ? "--pm fifo" :
+                "--pm immediate --cap " + std::to_string(render_preferences.max_fps);
+            appOpenReplay(std::move(request.open), std::move(files));
+            tc_start(native_child, replay_args.c_str());
+            tc_started = replay_only = true;
+          } else appOpenReplay(std::move(request.open), std::move(files));
+          client->Release("native-replay");
+          native_replay_view = true;
+          native_replay_id = request.id;
+          client->Host([](CefRefPtr<CefBrowserHost> host){host->SetAudioMuted(true);});   // the page is under the replay: its menu music stays silent
+          tc_set_visible(true);
+        }
         const auto native_state=[&](const char* state,const std::string& code,const std::string& why){const std::string js=NativeStateScript(state,code,why,std::strcmp(state,"started")==0&&tc_hud_feed(),std::strcmp(state,"started")==0&&tc_audio_feed());tc_log(js.c_str());client->Host([js](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(js,"qrazy-native-state",0);});};
         if(tc_started&&tc_take_started()&&native_match_state==1){native_match_state=2;native_state("started","","");tc_hud_ready();}
+        if (native_replay_view && replay_only) {
+          char reason[512];
+          if (tc_take_error(reason, sizeof reason)) {
+            client->Host([js = QrazyNativeReplay::Refused(native_replay_id, reason)](CefRefPtr<CefBrowserHost> host) {
+              host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(js, "qrazy-native-replay", 0);
+            });
+            end_replay();
+          }
+        }
         {char reason[512];if(tc_started&&tc_take_error(reason,sizeof reason)){   /* the native view stopped by itself: there is no other renderer, so the player is told and returned to the menus */
            tc_set_visible(false);tc_stop();tc_started=false;tc_on=false;tc_view_on=false;
            client->Host([](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(NativeMenuScript(),"qrazy-tc-view",0);});
@@ -1269,8 +1387,8 @@ int Run(HINSTANCE instance,void* sandbox) {
            {const std::string full=text+"\n\nReload the game now (RELOAD)? Choose No to stay in the menu.";const int wn=MultiByteToWideChar(CP_UTF8,0,full.c_str(),-1,nullptr,0);std::wstring wide(static_cast<size_t>(std::max(wn,1)),L'\0');MultiByteToWideChar(CP_UTF8,0,full.c_str(),-1,&wide[0],wn);
             if(MessageBoxW(hwnd,wide.c_str(),L"Qrazy",MB_YESNO|MB_ICONERROR|MB_SETFOREGROUND)==IDYES){tc_log("native view failed: RELOAD chosen");client->Host([](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->ReloadIgnoreCache();});}}}}
         {std::vector<std::pair<int,int>> clicks;{std::lock_guard<std::mutex> click_lock(native_click_mutex);clicks.swap(native_clicks);}if(!clicks.empty()&&tc_on)client->Host([clicks=std::move(clicks)](CefRefPtr<CefBrowserHost> host){for(const auto& c:clicks){if(c.first==1000){SendNativeShortcut(host,false,true);SendNativeShortcut(host,false,false);}else host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(NativeClickScript(c.first,c.second),"qrazy-native-click",0);}});}
-        {std::vector<std::string> scripts;{std::lock_guard<std::mutex> js_lock(native_js_mutex);scripts.swap(native_js);}if(!scripts.empty()&&tc_started)client->Host([scripts=std::move(scripts)](CefRefPtr<CefBrowserHost> host){for(const auto& js:scripts){if(js=="\x01tab-down"||js=="\x01tab-up"){const bool down=js=="\x01tab-down";static bool tab_is_down=false;if(down&&tab_is_down)continue;/* a held Tab repeats as fresh downs: each one re-focused the page and the game closed the board on that focus change */tab_is_down=down;if(down)host->SetFocus(true);SendNativeShortcut(host,true,down);}else host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(js,"qrazy-native-text",0);}});}
-        if(native_child&&tc_on){static bool was_typing=false;const bool typing_now=tc_typing();   /* the native view holds the keyboard focus the whole time it is shown (WM_CHAR and the IME go to it, so fast typing right after the opener is not lost) */
+        {std::vector<std::string> scripts;{std::lock_guard<std::mutex> js_lock(native_js_mutex);scripts.swap(native_js);}if(!scripts.empty())client->Host([scripts=std::move(scripts)](CefRefPtr<CefBrowserHost> host){for(const auto& js:scripts){if(js=="\x01tab-down"||js=="\x01tab-up"){const bool down=js=="\x01tab-down";static bool tab_is_down=false;if(down&&tab_is_down)continue;/* a held Tab repeats as fresh downs: each one re-focused the page and the game closed the board on that focus change */tab_is_down=down;if(down)host->SetFocus(true);SendNativeShortcut(host,true,down);}else host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(js,"qrazy-native-text",0);}});}
+        if(native_child&&(tc_on||native_replay_view)){static bool was_typing=false;const bool typing_now=!native_replay_view&&tc_typing();   /* the native view holds the keyboard focus the whole time it is shown (WM_CHAR and the IME go to it, so fast typing right after the opener is not lost) */
           if(Focused()&&GetFocus()!=native_child)SetFocus(native_child);
           was_typing=typing_now;
           if(typing_now&&tc_text_composing()){float r[4];if(tc_caret_rect(r)){if(HIMC imc=ImmGetContext(native_child)){COMPOSITIONFORM cf{};cf.dwStyle=CFS_POINT;cf.ptCurrentPos={static_cast<LONG>(r[0]),static_cast<LONG>(r[1])};ImmSetCompositionWindow(imc,&cf);CANDIDATEFORM cd{};cd.dwIndex=0;cd.dwStyle=CFS_CANDIDATEPOS;cd.ptCurrentPos={static_cast<LONG>(r[0]),static_cast<LONG>(r[1]+r[3])};ImmSetCandidateWindow(imc,&cd);ImmReleaseContext(native_child,imc);}}}}
@@ -1293,7 +1411,9 @@ int Run(HINSTANCE instance,void* sandbox) {
          for(const std::string& request:requests)if(!request.empty()){
            if(QrazyNativeMatch::HandleHub(request))continue;
            NativeMatch match;
-           if(!QrazyNativeMatch::ParseNativeMatch(request,[](const std::string& kind,const std::string& key){return asset_worker.PathOf(kind,key);},nativeFixDir,match)){std::fprintf(stderr,"native match request refused: %s\n",match.error.c_str());tc_log(("request refused: "+match.error).c_str());
+           const bool parsed = QrazyNativeMatch::ParseNativeMatch(request,[](const std::string& kind,const std::string& key){return asset_worker.PathOf(kind,key);},nativeFixDir,match);
+           if (match.start || match.resume || match.stop) end_replay();
+           if(!parsed){std::fprintf(stderr,"native match request refused: %s\n",match.error.c_str());tc_log(("request refused: "+match.error).c_str());
              if(match.start){if(tc_started){tc_set_visible(false);tc_stop();tc_started=false;}tc_on=false;tc_view_on=false;held_sim_ops.clear();native_match_state=0;native_state("refused",match.code,match.error);client->Host([](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(NativeMenuScript(),"qrazy-tc-view",0);});}}   /* no half-started match */
            else if(match.simop){if(tc_started&&(tc_on||match.soundfact||NativeReportOp(request))){tc_sim_op(match.forward.empty()?request.c_str():match.forward.c_str());}else if(tc_started&&(request.find("\"openText\"")!=std::string::npos||request.find("\"closeText\"")!=std::string::npos)){tc_log("text box op from the page while the menu is open: dropped");}else if(tc_started){if(held_sim_ops.size()<256)held_sim_ops.push_back(request);tc_log("sim op from the page while the menu is open: held until resume");}else tc_log("sim op from the page: no native match is running, ignored");}
            else if(match.resume){tc_log("page: resume");if(tc_started&&!tc_on){for(const std::string& held:held_sim_ops)tc_sim_op(held.c_str());held_sim_ops.clear();tc_on=true;tc_view_on=true;tc_set_visible(true);client->Host([](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->GetMainFrame()->ExecuteJavaScript("window.__qtcOn=true","qrazy-tc-view",0);});}}
@@ -1308,6 +1428,14 @@ int Run(HINSTANCE instance,void* sandbox) {
 #endif
         const bool card=client->recovering||client->server_retry.active;
 #if defined(QRAZY_TRUE_CLIENT)||defined(QRAZY_NATIVE_CLIENT)
+#ifdef QRAZY_NATIVE_CLIENT
+        if (native_replay_view && native_child && Focused()) {
+          if (GetFocus() != native_child) SetFocus(native_child);
+          POINT point{};
+          if (GetCursorPos(&point) && WindowFromPoint(point) == native_child)
+            SetCursor(LoadCursorW(nullptr, appReplayHand() ? IDC_HAND : IDC_ARROW));
+        }
+#endif
         {static bool was_free=false;const bool now_free=tc_cursor();if(now_free!=was_free){was_free=now_free;tc_log(now_free?"cursor: free (arrow shown)":"cursor: taken (hidden)");if(native_child)PostMessageW(native_child,WM_SETCURSOR,(WPARAM)native_child,MAKELPARAM(HTCLIENT,WM_MOUSEMOVE));}}   /* the cursor shows / hides at once, not at the next mouse move */
         /* The one free-mouse rule on this side. While the mouse is free (a text box open, or a clickable element on screen) the native view owns the pointer in every way Windows lets a window own it, so nothing the page's window or Chromium's pointer lock does can hide it: it is the topmost child (the page's window is shown under it while a text box is open for the real keyboard), it holds the mouse capture (WM_SETCURSOR and the clicks go to the capturing window whatever lies under the pointer), this thread's display counter is reset, and the arrow is set every frame. Taken: the capture is let go. */
         if(native_child&&tc_on){static bool above_logged=false;static std::string last_state;
@@ -1326,7 +1454,11 @@ int Run(HINSTANCE instance,void* sandbox) {
           }else last_state.clear();}
 #endif
 #if defined(QRAZY_TRUE_CLIENT)||defined(QRAZY_NATIVE_CLIENT)
-        const bool page_hidden=card||(tc_on&&native_child!=nullptr);   /* the core's text field takes the keyboard itself: the page window stays hidden while a chat / console box is open */   /* the page keeps running while hidden (see the renderer-backgrounding switches) */
+        bool native_display = tc_on;
+#ifdef QRAZY_NATIVE_CLIENT
+        native_display = native_display || native_replay_view;
+#endif
+        const bool page_hidden=card||(native_display&&native_child!=nullptr);   /* the core's text field takes the keyboard itself: the page window stays hidden while a chat / console box is open */   /* the page keeps running while hidden (see the renderer-backgrounding switches) */
 #else
         const bool page_hidden=card;
 #endif
@@ -1335,14 +1467,14 @@ int Run(HINSTANCE instance,void* sandbox) {
         /* Native view: its own child window is shown and the page's child window is hidden (below); the window follows the host window's size. */
         if(native_child){
           RECT area{};if(GetClientRect(hwnd,&area)&&area.right>0&&area.bottom>0){RECT mine{};GetClientRect(native_child,&mine);if(mine.right!=area.right||mine.bottom!=area.bottom)SetWindowPos(native_child,HWND_TOP,0,0,area.right,area.bottom,SWP_NOACTIVATE);}
-          if(tc_on!=tc_applied){
-            tc_applied=tc_on;
-            if(!tc_on){
+          if(native_display!=tc_applied){
+            tc_applied=native_display;
+            if(!native_display){
               native_drag=false;
               if(GetCapture()==native_child)ReleaseCapture();
             }
-            ShowWindow(native_child,tc_on?SW_SHOW:SW_HIDE);
-            if(tc_on)SetWindowPos(native_child,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+            ShowWindow(native_child,native_display?SW_SHOW:SW_HIDE);
+            if(native_display)SetWindowPos(native_child,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
           }
         }
 #endif

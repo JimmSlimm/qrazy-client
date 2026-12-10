@@ -1,7 +1,9 @@
 #pragma once
 
 #include "../native_hub.h"
+#include "../native_replay.h"
 #include "nc_app.h"
+#include "command_context.h"
 #include "nc_sha256.h"
 #include "include/cef_image.h"
 #include "include/cef_parser.h"
@@ -32,11 +34,17 @@ inline constexpr struct Binding {
   {"qrazyNativeInfo", 262144},
   {"qrazyNativeSettings", 65536},
   {"qrazyNativeHud", 262144},
+  {"qrazyNativeReplay", QrazyNativeReplay::MessageLimit},
+  {"qrazyNativeCommandContext", 10},
 };
 
 class View {
   bool running_ = false;
   bool shown_ = false;
+  bool replayShown_ = false, replayOnly_ = false;
+  int replayId_ = 0;
+  SDL_Cursor* replayArrow_ = nullptr;
+  SDL_Cursor* replayHand_ = nullptr;
   bool started_ = false;
   Uint64 next_pose_ = 0;
   void (*take_window_)() = nullptr;   // releases the menu presenter's surface
@@ -125,10 +133,83 @@ class View {
     Script(frame, visible ? "window.__qtcOn=true" : "window.__qtcOn=false");
   }
 
+  void EndReplay(SDL_Window* window, CefRefPtr<CefFrame> frame) {
+    if (!replayShown_) return;
+    appCloseReplay();
+    if (frame) frame->GetBrowser()->GetHost()->SetAudioMuted(SDL_GetKeyboardFocus() != window);
+    replayShown_ = false;
+    replayId_ = 0;
+    SDL_SetCursor(SDL_GetDefaultCursor());
+    if (replayArrow_) SDL_DestroyCursor(replayArrow_);
+    if (replayHand_) SDL_DestroyCursor(replayHand_);
+    replayArrow_ = replayHand_ = nullptr;
+    tc_set_visible(shown_);
+    if (replayOnly_) {
+      replayOnly_ = false;
+      appTakeStarted();
+      Stop(window, frame);
+    }
+  }
+
+  void ReplayMessage(SDL_Window* window, CefRefPtr<CefFrame> frame,
+                     const std::filesystem::path& profile, const std::string& json,
+                     bool vsync, int cap) {
+    if (!nc::coreHasReplay()) return;
+    QrazyNativeReplay::Request request;
+    using Operation = QrazyNativeReplay::Request::Operation;
+    if (!QrazyNativeReplay::Parse(json, nc::ReplayClock::Clock::now(), request)) {
+      if (request.id) Script(frame, QrazyNativeReplay::Refused(request.id, "Invalid replay message."));
+      return;
+    }
+    if (request.operation == Operation::Clock) {
+      appClockReplay(request.id, std::move(request.clock));
+      return;
+    }
+    if (request.operation == Operation::Log) {
+      appReplayLog(request.id, json);
+      return;
+    }
+    if (request.operation == Operation::Close) {
+      appCloseReplay(request.id);
+      return;
+    }
+    nc::FileSource files;
+    std::string reason;
+    if (!QrazyNativeReplay::Mount(request,
+        [&](const std::string& kind, const std::string& key) { return Asset(profile, kind, key); },
+        files, reason)) {
+      Script(frame, QrazyNativeReplay::Refused(request.id, reason));
+      return;
+    }
+    if (!replayShown_) {
+      if (take_window_) take_window_();
+      SDL_SetWindowRelativeMouseMode(window, false);
+      SDL_StopTextInput(window);
+      replayArrow_ = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
+      replayHand_ = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
+      if (replayArrow_) SDL_SetCursor(replayArrow_);
+      SDL_ShowCursor();
+      replayShown_ = true;
+    }
+    replayId_ = request.id;
+    appOpenReplay(std::move(request.open), std::move(files));
+    tc_set_visible(true);
+    if (frame) frame->GetBrowser()->GetHost()->SetAudioMuted(true);   // the page is under the replay: its menu music stays silent
+    if (!running_) {
+      replayOnly_ = running_ = true;
+      if (!SDL_WasInit(SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO))
+        nc::logf("audio: SDL audio init failed: %s", SDL_GetError());
+      instance_ = this;
+      tc_set_js_out([](const char* js) { instance_->Queue(js); });
+      const std::string args = vsync ? "--pm fifo" : "--pm immediate --cap " + std::to_string(cap);
+      tc_start(window, args.c_str());
+    }
+  }
+
  public:
-  bool Shown() const { return shown_; }
+  bool Shown() const { return replayShown_ || shown_; }
   // False while the match renderer may still hold the window's surface.
-  bool WindowFree() const { return !shown_ && !appSurfaceHeld(); }
+  bool WindowFree() const { return !Shown() && !appSurfaceHeld(); }
   void SetWindowTaker(void (*take)()) { take_window_ = take; }
   void SetFrameCap(int fps) { if (running_) tc_set_frame_cap(fps); }
 
@@ -148,6 +229,7 @@ class View {
 
   void Stop(SDL_Window* window, CefRefPtr<CefFrame> frame = {}) {
     if (!running_) return;
+    if (replayShown_) { replayOnly_ = false; EndReplay(window, frame); }
     if (shown_) Show(window, frame, false);
     tc_stop();   // joins the render thread, which has then released the surface
     running_ = false;
@@ -164,6 +246,8 @@ class View {
     if (operation == 1) { appSetBoard(payload); return; }
     if (operation == 2) { appSetSettings(payload); return; }
     if (operation == 3) { appSetPageHud(payload); return; }
+    if (operation == 5) { qrazySetCommandContext(payload); return; }
+    if (operation == 4) { ReplayMessage(window, frame, profile, payload, vsync, cap); return; }
     if (QrazyNativeMatch::HandleHub(payload)) return;
     QrazyNativeMatch::NativeMatch request;
     if (!QrazyNativeMatch::ParseNativeMatch(payload,
@@ -172,6 +256,7 @@ class View {
       State(frame, "refused", request.code, request.error);
       return;
     }
+    if (request.start || request.resume || request.stop) EndReplay(window, frame);
     if (request.stop) { Stop(window, frame); return; }
     if (request.resume) {
       if (started_ && !shown_) {
@@ -224,6 +309,37 @@ class View {
       SDL_SetWindowFullscreen(window, !(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN));
       return;
     }
+    if (replayShown_) {
+      const double scale = SDL_GetWindowPixelDensity(window);
+      if (event.type == SDL_EVENT_MOUSE_MOTION)
+        appReplayPointer(0, event.motion.x * scale, event.motion.y * scale);
+      if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+          event.button.button == SDL_BUTTON_LEFT)
+        appReplayPointer(event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? 1 : 2,
+                         event.button.x * scale, event.button.y * scale);
+      if (event.type == SDL_EVENT_TEXT_INPUT || event.type == SDL_EVENT_TEXT_EDITING) appOnSdlEvent(event);
+      if ((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) &&
+          (appTyping() || event.key.scancode == SDL_SCANCODE_GRAVE)) {
+        appReplayTextKey(event.key.scancode, event.type == SDL_EVENT_KEY_DOWN, event.key.repeat);
+        return;
+      }
+      if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) {
+        switch (event.key.scancode) {
+          case SDL_SCANCODE_SPACE: appReplayKey(TEXT_REPLAY_PLAY); break;
+          case SDL_SCANCODE_UP: appReplayKey(TEXT_REPLAY_FASTER); break;
+          case SDL_SCANCODE_DOWN: appReplayKey(TEXT_REPLAY_SLOWER); break;
+          case SDL_SCANCODE_K: appReplayKey(TEXT_REPLAY_KEYS); break;
+          case SDL_SCANCODE_L: appReplayKey(TEXT_REPLAY_COPY); break;
+          case SDL_SCANCODE_ESCAPE: appReplayKey(TEXT_REPLAY_EXIT); break;
+          case SDL_SCANCODE_LEFT: appReplayKey(TEXT_REPLAY_TIMELINE, -1); break;
+          case SDL_SCANCODE_RIGHT: appReplayKey(TEXT_REPLAY_TIMELINE, 1); break;
+          case SDL_SCANCODE_HOME: appReplayKey(TEXT_REPLAY_TIMELINE, -1e9); break;
+          case SDL_SCANCODE_END: appReplayKey(TEXT_REPLAY_TIMELINE, 1e9); break;
+          default: break;
+        }
+      }
+      return;
+    }
     if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT &&
         !SDL_GetWindowRelativeMouseMode(window)) {
       const float density = SDL_GetWindowPixelDensity(window);
@@ -252,8 +368,22 @@ class View {
     }
     char reason[512];
     if (tc_take_error(reason, sizeof(reason))) {
-      State(frame, started_ ? "ended" : "refused", tc_error_code(), reason);
+      if (replayShown_) Script(frame, QrazyNativeReplay::Refused(replayId_, reason));
+      if (!replayOnly_) State(frame, started_ ? "ended" : "refused", tc_error_code(), reason);
       Stop(window, frame);
+      return;
+    }
+    if (replayShown_) {
+      if (!appReplayActive()) {
+        Drain(frame);
+        EndReplay(window, frame);
+      } else {
+        SDL_Cursor* cursor = appReplayHand() ? replayHand_ : replayArrow_;
+        if (cursor && cursor != SDL_GetCursor()) SDL_SetCursor(cursor);
+        const bool typing = appTextInputWanted();
+        if (SDL_TextInputActive(window) != typing) { if (typing) SDL_StartTextInput(window); else SDL_StopTextInput(window); }
+        Drain(frame);
+      }
       return;
     }
     if (appTakeStarted()) {

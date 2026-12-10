@@ -1,7 +1,10 @@
 #define _USE_MATH_DEFINES
 #include "nc_hud.h"
+#include "nc_replay.h"
 #include "nc_assets.h"
 #include "nc_coreload.h"
+#include "nc_coretable.h"
+#include "command_context.h"
 #include "nc_shader.h"
 #include "nc_platform.h"
 #include "text_api.h"
@@ -30,6 +33,9 @@ struct HudVertex { float x, y, u, v; uint32_t c; float cx, cy, cr; };   // cx, c
 static_assert(sizeof(HudVertex) == 32, "HudVertex");
 struct HudDraw { uint32_t tex, blend, first, count; int32_t sx, sy; uint32_t sw, sh; };
 
+// The pinned text core provides 16 atlas pages and 2048 reusable glyph slots.
+static constexpr uint32_t REPLAY_ATLAS_PAGES = 16, REPLAY_GLYPH_SLOTS = 2048;
+static constexpr size_t REPLAY_HUD_QUADS = 4096 + 32768;
 static const uint32_t PAGE_TEX = 0x10000;   // texture id of an atlas page: PAGE_TEX + page id
 // the constant tables of the game's HUD (hud-status.js BAR_WEAPONS / POWERUP_ICONS via render-core/text/hud-state.mjs HUD_TABLES)
 static const uint32_t BAR_COLORS[9] = {4294943565u, 4285454325u, 4284134655u, 4285717615u, 4284115967u, 4289789757u, 4294937778u, 4283301757u, 4286624964u};
@@ -43,6 +49,8 @@ struct Hud::Impl {
   VkDescriptorSetLayout setLayout = VK_NULL_HANDLE; VkPipelineLayout layout = VK_NULL_HANDLE; VkPipeline pipes[3] = {}; VkDescriptorPool pool = VK_NULL_HANDLE; VkSampler sampLinear = VK_NULL_HANDLE, sampNearest = VK_NULL_HANDLE;
   Buf vb, stage; std::map<uint32_t, VkDescriptorSet> texSets; std::vector<Image> images;
   std::map<uint32_t, hud::GlyphDef> defs; struct Page { Image img; bool ready = false; }; std::map<uint32_t, Page> pages;
+  std::vector<hud::GlyphDef> replayDefs;
+  void allocateAtlasPage(uint32_t page);
   std::vector<std::vector<uint8_t>> fonts; float uiScale = 1.f; std::string chat; bool chatHistory = false; bool cgazOn = false; uint8_t cgazState[136] = {};
   struct ElHit { std::vector<std::array<float, 4>> rects; std::vector<std::string> links; };
   float clippyRect[4] = {}; bool clippyOn = false; double clippyMs = -1; std::string clippyText; bool clippyTextNew = false;   // Clippy: the page's state; the rect (layout px) the core drew him in, under hitMu
@@ -51,7 +59,7 @@ struct Hud::Impl {
   struct LogEv { int kind; float x, y; uint32_t mods, clicks; double wheel; };
   bool logDrag = false; double logTickMs = 0; float lastX = 0, lastY = 0; bool btnDown = false; double tfCfgH = -1, tfCfgO = -1, tfCfgS = -1; uint32_t tfCfgBW = 0, tfCfgBH = 0;
   std::mutex logMu; std::vector<LogEv> logEvs; double lastDownMs = 0; float lastDownX = 0, lastDownY = 0; uint32_t downClicks = 0;
-  void pumpLog(); void pushLayout();
+  void pumpLog(); void pushLayout(); void drawTextField(int W, int H);
   uint32_t speedoMode = 0; double speedoMax = 1200;
   bool playerHudVisible = true, playerHudFollowing = false;
   float rasterScale = 1.f;
@@ -73,43 +81,17 @@ Hud::~Hud() { delete m; }
 void Hud::setChat(const std::string& joined) { m->chat = joined; }
 void Hud::setChatHistory(bool on) { m->chatHistory = on; }
 void Hud::setLayout(const std::vector<std::pair<std::string, double>>& fields) {
-  Impl& h = *m; if (!h.ok) return; TextHudLayout& L = h.hudLayout;
-  struct F { const char* name; void* at; bool isFloat; };
-#define U(n) {#n, &L.n, false}
-#define FL(n) {#n, &L.n, true}
-  const F table[] = {U(crosshair), U(crosshairSize), U(crosshairThickness), U(crosshairColor), U(crosshairHidden), FL(timerX), FL(timerY), FL(timerScale), U(timerHidden), FL(vitalsX), FL(vitalsY), FL(vitalsScale), U(vitalsFlags),
-    U(speedBarMax), U(speedBarWidth), U(speedBarHeight), U(speedFlags), FL(speedX), FL(speedY), FL(speedScale), FL(fpsX), FL(fpsY), FL(fpsScale), U(fpsHidden),
-    U(wbLayout), U(wbFlags), U(wbOnlyOwned), U(wbOnlyWithAmmo), FL(wbX), FL(wbY), FL(wbScale), U(puLayout), U(puFlags), FL(puX), FL(puY), FL(puScale)};
-#undef U
-#undef FL
-  for (const auto& kv : fields) for (const F& f : table) if (kv.first == f.name) { if (f.isFloat) *(float*)f.at = (float)kv.second; else *(uint32_t*)f.at = kv.second < 0 ? 0u : (uint32_t)(kv.second + 0.5); }
-  uint32_t oledRows = 0, oledWidgets = 0;
-  for (const auto& [name, value] : fields) {
-    // The page builds masks with JavaScript bitwise operators, which return signed 32-bit values.
-    if (!(value >= INT32_MIN && value <= UINT32_MAX) || value != std::trunc(value)) continue;
-    if (name == "oledRows") oledRows = static_cast<uint32_t>(static_cast<int64_t>(value));
-    if (name == "oledWidgets") oledWidgets = static_cast<uint32_t>(static_cast<int64_t>(value));
-  }
-  h.chatSpacing = 150;   // hud.chat.lineHeight in percent of the text size; absent = 150
-  for (const auto& [name, value] : fields) if (name == "chatLineHeight" && value >= 80 && value <= 250) h.chatSpacing = static_cast<uint32_t>(value + 0.5);
-  h.chatFont = 16;   // hud.chat.font in px; absent = 16
-  for (const auto& [name, value] : fields) if (name == "chatFont" && value >= 8 && value <= 40) h.chatFont = static_cast<uint32_t>(value + 0.5);
-  h.chatX = h.chatY = -1; h.chatW = h.chatH = 0; h.chatHidden = false;   // hud.elements.chat / hud.chat; absent = the default place and size
-  for (const auto& [name, value] : fields) {
-    if (name == "chatX" && value >= 0 && value <= 1) h.chatX = value;
-    else if (name == "chatY" && value >= 0 && value <= 1) h.chatY = value;
-    else if (name == "chatWidth" && value >= 150 && value <= 1600) h.chatW = static_cast<uint32_t>(value + 0.5);
-    else if (name == "chatHeight" && value >= 80 && value <= 1200) h.chatH = static_cast<uint32_t>(value + 0.5);
-    else if (name == "chatHidden") h.chatHidden = value != 0;
-  }
-  h.chatOled = (oledWidgets & (1u << 10)) != 0;
-  h.pushLayout();
-  text_hud_set_oled(oledRows, oledWidgets);
+  Impl& h = *m; if (!h.ok) return;
+  h.pushLayout();   // the engine's block starts from this HUD's own copy
+  text_hud_layout_begin();
+  for (const auto& [name, value] : fields) text_hud_layout_set(reinterpret_cast<const uint8_t*>(name.data()), static_cast<uint32_t>(name.size()), value);
+  memcpy(&h.hudLayout, text_hud_layout_addr(), sizeof h.hudLayout);
+  TextChatLayout chat{}; text_hud_chat_layout(&chat);
+  h.chatSpacing = chat.spacing; h.chatFont = chat.font;
+  h.chatX = chat.x >= 0 ? chat.x : -1; h.chatY = chat.y >= 0 ? chat.y : -1;
+  h.chatW = chat.w; h.chatH = chat.h; h.chatHidden = chat.hidden != 0; h.chatOled = chat.oled != 0;
 }
-void Hud::Impl::pushLayout() {   // the player's layout into the engine; with a QL speedometer style (1-3) the Qrazy speedometer (speedFlags bit 0 = hidden) is not drawn
-  TextHudLayout L = hudLayout; if (!playerHudVisible || (speedoMode >= 1 && speedoMode <= 3)) L.speedFlags |= 1u;
-  memcpy(text_hud_layout_addr(), &L, sizeof L);
-}
+void Hud::Impl::pushLayout() { memcpy(text_hud_layout_addr(), &hudLayout, sizeof hudLayout); }
 static float s_uiScale = 1.f;   // the text engine's raster scale (it outlives a match)
 void Hud::setPixelDensity(float density) {
   Impl& h = *m; if (!h.ok) return; const float s = std::min(4.f, std::max(1.f, floorf(density * 100.f + .5f) / 100.f)); if (s == h.rasterScale) return;
@@ -156,7 +138,7 @@ void Hud::setMinimap(const TextMinimapState& state, const QcMinimapOut& view, co
   h.mm = state;
   h.mmTrail = trail; h.mmGhost = ghost;
 }
-void Hud::setSpeedometer(uint32_t mode, double maxSpeed) { m->speedoMode = mode; m->speedoMax = maxSpeed > 0 ? maxSpeed : 1200; if (m->ok) m->pushLayout(); }
+void Hud::setSpeedometer(uint32_t mode, double maxSpeed) { m->speedoMode = mode; m->speedoMax = maxSpeed > 0 ? maxSpeed : 1200; if (m->ok) text_hud_layout_view(mode, m->playerHudVisible); }
 void Hud::setPlayerHudView(bool playing, bool following) {
   Impl& h = *m;
   const bool visible = playing || following;
@@ -165,7 +147,7 @@ void Hud::setPlayerHudView(bool playing, bool following) {
   h.playerHudFollowing = following;
   text_hud_el_clear(5);
   text_hud_el_clear(12);
-  h.pushLayout();
+  if (h.ok) text_hud_layout_view(h.speedoMode, visible);
 }
 void Hud::setCgaz(bool on, const void* state136, double yawDeg, double fovX, double ypos, uint32_t flags) {
   Impl& h = *m; h.cgazOn = on && state136; if (!h.cgazOn) return; static_assert(sizeof(TextCgazState) == 136, "TextCgazState"); memcpy(h.cgazState, state136, 136);
@@ -242,12 +224,15 @@ static void feed(const In& e) {
   if (e.kind == 0) text_tf_char(e.cp); else if (e.kind == 1) text_tf_commit((const uint8_t*)e.s.data(), (uint32_t)e.s.size()); else text_tf_preedit((const uint8_t*)e.s.data(), (uint32_t)e.s.size(), e.a, e.b, e.c, e.d);
   flushEvents();
 }
-// The library starts with CTX_DESKTOP (2) and only this changes it; CTX_AO (32) follows the page's bridge. Sent on change only.
+// The library starts with CTX_DESKTOP (2) and only this changes it. The flags are the page's (qrazyNativeCommandContext), passed unchanged; until it sends them: 2, plus CTX_AO (32) when the page has the AO bridge.
+// Sent on change, and again when another core library is current (each has its own text state).
 static void syncCommandContext() {
-  static uint32_t sent = 2u;
-  const uint32_t flags = 2u | (qrazyOcclusionAvailable.load() ? 32u : 0u);
-  if (flags == sent) return;
-  const std::string s = std::to_string(flags); text_cmd_call(TEXT_CMD_CONTEXT, (const uint8_t*)s.data(), (uint32_t)s.size()); sent = flags;
+  static uint32_t sent = 2u; static const void* sentTo = nullptr;
+  const int64_t page = qrazyCommandContext.load();
+  const uint32_t flags = page >= 0 ? static_cast<uint32_t>(page) : 2u | (qrazyOcclusionAvailable.load() ? 32u : 0u);
+  const void* core = currentCoreDispatch().module;
+  if (flags == sent && core == sentTo) return;
+  const std::string s = std::to_string(flags); text_cmd_call(TEXT_CMD_CONTEXT, (const uint8_t*)s.data(), (uint32_t)s.size()); sent = flags; sentTo = core;
 }
 uint32_t key(uint32_t tfKey, uint32_t mods, bool down, uint32_t hostId) {
   if (down && tfKey == TF_KEY_TAB) syncCommandContext();
@@ -373,7 +358,7 @@ void Hud::Impl::registerTexture(uint32_t id, const Image& im, bool nearest) {
   w.dstSet = set; w.descriptorCount = 1; w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w.pImageInfo = &ii; vkUpdateDescriptorSets(c.dev, 1, &w, 0, nullptr); texSets[id] = set;
 }
 
-bool Hud::init(const Context& ctx, VkRenderPass renderPass, const std::string& fontDir, const std::string& assetsDir, float pixelDensity) {
+bool Hud::init(const Context& ctx, VkRenderPass renderPass, const std::string& fontDir, const std::string& assetsDir, float pixelDensity, bool privateText) {
   Impl& h = *m; h.c = ctx; h.rp = renderPass;
   VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO}; li.bindingCount = 1; li.pBindings = &b;
   NC_CK(vkCreateDescriptorSetLayout(ctx.dev, &li, nullptr, &h.setLayout));
@@ -405,14 +390,19 @@ bool Hud::init(const Context& ctx, VkRenderPass renderPass, const std::string& f
     VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO}; gi.stageCount = 2; gi.pStages = st; gi.pVertexInputState = &vi; gi.pInputAssemblyState = &ia; gi.pViewportState = &vp; gi.pRasterizationState = &rs;
     gi.pMultisampleState = &ms; gi.pDepthStencilState = &ds; gi.pColorBlendState = &cb; gi.pDynamicState = &dy; gi.layout = h.layout; gi.renderPass = renderPass; NC_CK(vkCreateGraphicsPipelines(ctx.dev, VK_NULL_HANDLE, 1, &gi, nullptr, &h.pipes[blend]));
   }
-  h.vb = makeBuf(ctx, sizeof(HudVertex) * 6 * 8192, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT); h.stage = makeBuf(ctx, 2 << 20, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+  h.vb = makeBuf(ctx, sizeof(HudVertex) * 6 * (privateText ? REPLAY_HUD_QUADS : 8192), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+  h.stage = makeBuf(ctx, privateText ? REPLAY_ATLAS_PAGES * 512u * 512u : 2u << 20, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+  if (privateText) {
+    h.replayDefs.resize(REPLAY_GLYPH_SLOTS);
+    for (uint32_t page = 0; page < REPLAY_ATLAS_PAGES; ++page) h.allocateAtlasPage(page);
+  }
   const uint8_t white[4] = {255, 255, 255, 255}; h.images.push_back(makeTexture(ctx, white, 1, 1, false)); h.registerTexture(0, h.images.back(), false);
 
   // ---- the text engine: fonts in fallback order, then the monospace and black faces
   // The text engine lives in the core library, which stays loaded for the whole process while matches come and go: it is set up ONCE (its font data must outlive every match, and text_init is once only); a later match
   // only asks it to resend every glyph and page to the new GPU objects (text_hud_reset).
   static bool s_textReady = false; static std::vector<std::vector<uint8_t>> s_fonts;
-  if (s_textReady) { h.uiScale = h.rasterScale = s_uiScale; text_hud_reset(); }
+  if (s_textReady && !privateText) { h.uiScale = h.rasterScale = s_uiScale; text_hud_reset(); }
   else {
   text_init();
 #if defined(NC_WINDOWS)
@@ -421,15 +411,17 @@ bool Hud::init(const Context& ctx, VkRenderPass renderPass, const std::string& f
   const float uiDpi = std::min(4.f, std::max(1.f, floorf(pixelDensity * 100.f + .5f) / 100.f));   // Linux: the swapchain is in real pixels, so glyphs are rasterised at the desktop scale (else stretched and blurry)
 #endif
   h.uiScale = h.rasterScale = uiDpi; if (uiDpi != 1.f) text_set_ui_scale(uiDpi);
-  s_fonts.reserve(8); FileSource fonts; fonts.root = fontDir;
+  auto& fontBytes = privateText ? h.fonts : s_fonts;
+  fontBytes.reserve(8); FileSource fonts; fonts.root = fontDir;
   for (const char* f : {"Arimo.ttf", "NotoSansArabic.ttf", "NotoSansSymbols.ttf"}) {
     std::vector<uint8_t> b; if (!fonts.read(f, b)) { logf("HUD font %s missing in %s", f, fontDir.c_str()); return false; }
-    s_fonts.push_back(std::move(b)); if (text_add_font(s_fonts.back().data(), (uint32_t)s_fonts.back().size()) < 0) { logf("HUD font %s rejected", f); return false; }
+    fontBytes.push_back(std::move(b)); if (text_add_font(fontBytes.back().data(), (uint32_t)fontBytes.back().size()) < 0) { logf("HUD font %s rejected", f); return false; }
   }
   { std::vector<uint8_t> mono, black;
-    if (fonts.read("JetBrainsMono.ttf", mono)) { s_fonts.push_back(std::move(mono)); text_add_style_font(2, s_fonts.back().data(), (uint32_t)s_fonts.back().size()); text_add_style_font(4, s_fonts.back().data(), (uint32_t)s_fonts.back().size()); }
-    if (fonts.read("ArchivoBlack.ttf", black)) { s_fonts.push_back(std::move(black)); text_add_style_font(3, s_fonts.back().data(), (uint32_t)s_fonts.back().size()); } }
-  text_hud_init(); s_textReady = true; s_uiScale = h.uiScale;
+    if (fonts.read("JetBrainsMono.ttf", mono)) { fontBytes.push_back(std::move(mono)); text_add_style_font(2, fontBytes.back().data(), (uint32_t)fontBytes.back().size()); text_add_style_font(4, fontBytes.back().data(), (uint32_t)fontBytes.back().size()); }
+    if (fonts.read("ArchivoBlack.ttf", black)) { fontBytes.push_back(std::move(black)); text_add_style_font(3, fontBytes.back().data(), (uint32_t)fontBytes.back().size()); } }
+  text_hud_init();
+  if (!privateText) { s_textReady = true; s_uiScale = h.uiScale; }
   }
   // the engine's constant tables and the player's layout (the game's defaults: render-core/text/hud-state.mjs textHudLayout of an untouched hud setting; the hud editor's settings will replace these)
   { int32_t lows[9]; for (int i = 0; i < 9; ++i) lows[i] = BAR_LOWS[i]; text_hud_set_weapon_table(BAR_COLORS, lows, 9); }
@@ -442,6 +434,7 @@ bool Hud::init(const Context& ctx, VkRenderPass renderPass, const std::string& f
     L.puLayout = 0; L.puFlags = 16; L.puX = L.puY = -1; L.puScale = 1;
     memcpy(text_hud_layout_addr(), &L, sizeof L); }
   text_hud_set_oled(0, 0);
+  text_hud_layout_view(0, 1);
   // ---- the quad registry: hud-quads.table.bin ("HQT1", u32 count, then {u32 id; u16 w, h; u32 filter 0 nearest / 1 linear; char file[32]}); id 0 is the white texel
   FileSource assets; assets.root = assetsDir; std::vector<uint8_t> t;
   if (assets.read("hud-quads.table.bin", t) && t.size() >= 8 && !memcmp(t.data(), "HQT1", 4)) {
@@ -452,18 +445,30 @@ bool Hud::init(const Context& ctx, VkRenderPass renderPass, const std::string& f
       h.images.push_back(makeTexture(ctx, rgba.data(), w, hh, false)); h.registerTexture(id, h.images.back(), filter == 0);
     }
   } else logf("HUD quad table not found in %s: icons and crosshair sheets will be missing", assetsDir.c_str());
-  h.draws.reserve(8192);
+  h.draws.reserve(privateText ? REPLAY_HUD_QUADS : 8192);
   h.ok = true; logf("HUD ready (ui scale %.2f)", h.uiScale); return true;
 }
 
 // per list, before the render pass: reset, atlas updates (copies), glyph defs (NATIVE-CLIENT.md 9.8)
+void Hud::Impl::allocateAtlasPage(uint32_t page) {
+  Page& pg = pages[page];
+  pg.img = makeImage(c, 512, 512, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 1, VK_IMAGE_ASPECT_COLOR_BIT);
+  vkDestroyImageView(c.dev, pg.img.view, nullptr);   // the view makeImage made has no swizzle; coverage must read as alpha with the run's colour
+  VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO}; vi.image = pg.img.img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = VK_FORMAT_R8_UNORM; vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  vi.components = {VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R}; NC_CK(vkCreateImageView(c.dev, &vi, nullptr, &pg.img.view)); registerTexture(PAGE_TEX + page, pg.img, false);
+}
+
 void Hud::Impl::apply(VkCommandBuffer cb, const uint8_t* wire, size_t len) {
   const hud::Header* h = (const hud::Header*)wire; if (len < sizeof *h || h->magic != hud::MAGIC || h->version != hud::VERSION) { logf("HUD list refused (magic/version)"); return; }
   const hud::Item* it = (const hud::Item*)(wire + sizeof *h); const hud::Glyph* gl = (const hud::Glyph*)(it + h->itemCount); const hud::GlyphDef* dd = (const hud::GlyphDef*)(gl + h->glyphCount);
   const hud::AtlasUpdate* ups = (const hud::AtlasUpdate*)(dd + h->defCount); const uint8_t* upload = (const uint8_t*)(ups + h->updateCount);
   if (sizeof *h + (size_t)h->itemCount * sizeof *it + (size_t)h->glyphCount * sizeof *gl + (size_t)h->defCount * sizeof *dd + (size_t)h->updateCount * sizeof *ups + h->uploadBytes > len) { logf("HUD list truncated"); return; }
-  if (h->flags & hud::F_RESET) defs.clear();   // the reset list resends every page in full
-  if (h->uploadBytes > stage.size) {   // a full resend (a reset list after the HUD scale or font changed, a large console) can carry several MiB of atlas pages: the staging buffer grows to fit. Refusing the list lost the pages and left the text garbled.
+  if (h->flags & hud::F_RESET) {
+    if (replayDefs.empty()) defs.clear();
+    else std::fill(replayDefs.begin(), replayDefs.end(), hud::GlyphDef{});
+  }   // the reset list resends every page in full
+  if (h->uploadBytes > stage.size) {   // Live HUD resets can carry several MiB of atlas data.
+    if (!replayDefs.empty()) return;
     if (h->uploadBytes > (64u << 20)) { logf("HUD upload area too large (%u)", h->uploadBytes); return; }
     size_t want = stage.size; while (want < h->uploadBytes) want *= 2; vkDeviceWaitIdle(c.dev); vkDestroyBuffer(c.dev, stage.buf, nullptr); vkFreeMemory(c.dev, stage.mem, nullptr);
     stage = makeBuf(c, want, VK_BUFFER_USAGE_TRANSFER_SRC_BIT); logf("HUD staging buffer grown to %zu bytes", want);
@@ -471,13 +476,10 @@ void Hud::Impl::apply(VkCommandBuffer cb, const uint8_t* wire, size_t len) {
   if (h->updateCount) {
     memcpy(stage.ptr, upload, h->uploadBytes);
     for (uint32_t i = 0; i < h->updateCount; ++i) {
-      const hud::AtlasUpdate& u = ups[i]; Page& pg = pages[u.page];
-      if (!pg.img.img) {
-        pg.img = makeImage(c, 512, 512, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 1, VK_IMAGE_ASPECT_COLOR_BIT);
-        vkDestroyImageView(c.dev, pg.img.view, nullptr);   // the view makeImage made has no swizzle; coverage must read as alpha with the run's colour
-        VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO}; vi.image = pg.img.img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = VK_FORMAT_R8_UNORM; vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vi.components = {VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R}; NC_CK(vkCreateImageView(c.dev, &vi, nullptr, &pg.img.view)); registerTexture(PAGE_TEX + u.page, pg.img, false);
-      }
+      const hud::AtlasUpdate& u = ups[i];
+      if (!replayDefs.empty() && u.page >= REPLAY_ATLAS_PAGES) continue;
+      Page& pg = pages[u.page];
+      if (!pg.img.img) allocateAtlasPage(u.page);
       imageBarrier(cb, pg.img.img, pg.ready ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, pg.ready ? VK_ACCESS_SHADER_READ_BIT : 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                    pg.ready ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
       VkBufferImageCopy bc = {}; bc.bufferOffset = u.uploadOffset; bc.bufferRowLength = u.w; bc.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; bc.imageOffset = {u.x, u.y, 0}; bc.imageExtent = {u.w, u.h, 1};   // tightly packed rows of w texels
@@ -487,7 +489,10 @@ void Hud::Impl::apply(VkCommandBuffer cb, const uint8_t* wire, size_t len) {
       pg.ready = true;
     }
   }
-  for (uint32_t i = 0; i < h->defCount; ++i) defs[dd[i].glyphId] = dd[i];   // insert or REPLACE
+  for (uint32_t i = 0; i < h->defCount; ++i) {
+    if (replayDefs.empty()) defs[dd[i].glyphId] = dd[i];
+    else if (dd[i].glyphId < replayDefs.size()) replayDefs[dd[i].glyphId] = dd[i];
+  }   // insert or REPLACE
 }
 
 // the executor proper: the list's bytes -> vertices and draw ranges
@@ -495,6 +500,7 @@ void Hud::Impl::buildVertices(const uint8_t* wire) {
   const hud::Header* h = (const hud::Header*)wire; const hud::Item* it = (const hud::Item*)(wire + sizeof(hud::Header)); const hud::Glyph* gl = (const hud::Glyph*)(it + h->itemCount);
   const size_t required = 6 * sizeof(HudVertex) * (size_t(h->itemCount) + h->glyphCount);
   if (required > vb.size) {
+    if (!replayDefs.empty()) { draws.clear(); return; }
     size_t capacity = vb.size;
     while (capacity < required) capacity *= 2;
     vkDeviceWaitIdle(c.dev);
@@ -548,7 +554,15 @@ void Hud::Impl::buildVertices(const uint8_t* wire) {
         for (uint32_t k = 0; k < m.count; ++k) {
           const hud::Glyph& g = gl[m.first + k];
           const float px = (floorf(S * m.x + .5f) + floorf(S * g.dx26 / 64.f + .5f)) / S, py = (floorf(S * m.y + .5f) + floorf(S * g.dy26 / 64.f + .5f)) / S;   // run origin and glyph offset rounded separately, so a shadow copy keeps one offset for every glyph
-          auto d = defs.find(g.glyphId); if (d == defs.end() || !d->second.w) continue; const hud::GlyphDef& e = d->second;
+          const hud::GlyphDef* def = nullptr;
+          if (!replayDefs.empty()) {
+            if (g.glyphId < replayDefs.size()) def = &replayDefs[g.glyphId];
+          } else {
+            const auto found = defs.find(g.glyphId);
+            if (found != defs.end()) def = &found->second;
+          }
+          if (!def || !def->w) continue;
+          const hud::GlyphDef& e = *def;
           // The core's atlas keeps its raster scale for the life of the process.
           const float st = (e.reserved ? e.reserved : 256) / (256.f * rasterScale);
           add(px + e.bearingX * st, py + e.bearingY * st, e.w * st, e.h * st, e.x / 512.f, e.y / 512.f, (e.x + e.w) / 512.f, (e.y + e.h) / 512.f, m.color, PAGE_TEX + e.page, blend);
@@ -567,20 +581,31 @@ void Hud::Impl::buildVertices(const uint8_t* wire) {
   nVerts = nv;
 }
 
-void Hud::prepare(VkCommandBuffer cb, int W, int H, const HudNumbers& n) {
-  Impl& h = *m; h.cur = nullptr; if (!h.ok) return;
-  W = std::max(1, (int)std::lround((double)W / h.uiScale)); H = std::max(1, (int)std::lround((double)H / h.uiScale));   // the list is laid out in layout pixels (the page's CSS pixels); record() scales it to the framebuffer: Windows display scaling
-  text_frame_begin(tf::state() ? 4096 : 64); text_hud_begin((uint32_t)W, (uint32_t)H);
+static void drawHudNumbers(int W, int H, const HudNumbers& n, const std::string& timerStatus) {
   // the core-produced HUD (text_api.h): the player's layout and this frame's numbers are copied into the engine, which draws timer, vitals, crosshair, speedometer, fps, weapon bar and powerups
   static_assert(sizeof(TextHudFrame) == 288, "TextHudFrame");
   TextHudFrame f; memset(&f, 0, sizeof f); f.health = n.health; f.armor = n.armor; f.ammo = n.ammo;
   for (int i = 0; i < TEXT_HUD_MAX_BAR; ++i) f.barAmmo[i] = n.barAmmo[i];
   for (int i = 0; i < TEXT_HUD_MAX_PU; ++i) { f.puLeft[i] = n.puLeft[i]; f.puIndex[i] = n.puIndex[i]; }
   f.fbWidth = (uint32_t)W; f.fbHeight = (uint32_t)H; f.timerMs = n.timerMs; f.held = n.held; f.speed = n.speed; f.fps = n.fps; f.barOwned = n.barOwned; f.puRaw = n.puCount; f.puCount = n.puCount;
-  { const bool switching = n.weaponState == 2 || n.weaponState == 3 || n.selected != n.weaponInHand; uint32_t clk = (uint32_t)((uint64_t)nowMs() & 0x3FFFFFFFu); if (!clk) clk = 1; f.wbClock = clk | (switching ? 0x80000000u : 0u); }   // the weapon bar's autoHide (layout bit 16): the engine hides it 1500 ms after the held weapon changes unless a switch is running
+  { const bool switching = n.weaponState == 2 || n.weaponState == 3 || n.selected != n.weaponInHand; uint32_t clk = (uint32_t)((uint64_t)Hud::nowMs() & 0x3FFFFFFFu); if (!clk) clk = 1; f.wbClock = clk | (switching ? 0x80000000u : 0u); }   // the weapon bar's autoHide (layout bit 16): the engine hides it 1500 ms after the held weapon changes unless a switch is running
   memcpy(text_hud_frame_addr(), &f, sizeof f);
-  if (!h.timerStatus.empty()) text_hud_timer_status((const uint8_t*)h.timerStatus.data(), (uint32_t)h.timerStatus.size());   // READY - CROSS THE CYAN LINE, CHECKPOINT 2 / 5 ... (shown when the layout asks for it)
+  if (!timerStatus.empty()) text_hud_timer_status((const uint8_t*)timerStatus.data(), (uint32_t)timerStatus.size());   // READY - CROSS THE CYAN LINE, CHECKPOINT 2 / 5 ... (shown when the layout asks for it)
   text_hud_frame_go();
+}
+
+void Hud::Impl::drawTextField(int W, int H) {   // the open chat box / console, in the current HUD list
+    Impl& h = *this; const uint32_t st = tf::state();
+    const uint32_t boxW = (uint32_t)std::max(200, std::min(h.chatW ? (int)h.chatW : 640, W - 72)), boxH = (uint32_t)std::max(120, std::min(h.chatH ? (int)h.chatH : 440, H - 100));   // the chat box (default 640 x 440, bottom 90 px up) shrinks to fit a small window
+    if (h.conHeight != h.tfCfgH || h.conOpacity != h.tfCfgO || h.conScale != h.tfCfgS || boxW != h.tfCfgBW || boxH != h.tfCfgBH || h.chatFont != h.tfCfgFont || h.chatX != h.tfCfgX || h.chatY != h.tfCfgY) { h.tfCfgX = h.chatX; h.tfCfgY = h.chatY; h.tfCfgFont = h.chatFont; h.tfCfgH = h.conHeight; h.tfCfgO = h.conOpacity; h.tfCfgS = h.conScale; h.tfCfgBW = boxW; h.tfCfgBH = boxH; text_tf_config(h.chatX, h.chatY, boxW, boxH, h.chatFont, h.conHeight, h.conOpacity, h.conScale); }   // on change only
+    if (st & (TF_STATE_CHAT | TF_STATE_TEAM | TF_STATE_CONSOLE)) text_tf_draw((uint32_t)W, (uint32_t)H, nowMs());
+}
+
+void Hud::prepare(VkCommandBuffer cb, int W, int H, const HudNumbers& n) {
+  Impl& h = *m; h.cur = nullptr; if (!h.ok) return;
+  W = std::max(1, (int)std::lround((double)W / h.uiScale)); H = std::max(1, (int)std::lround((double)H / h.uiScale));   // the list is laid out in layout pixels (the page's CSS pixels); record() scales it to the framebuffer: Windows display scaling
+  text_frame_begin(tf::state() ? 4096 : 64); text_hud_begin((uint32_t)W, (uint32_t)H);
+  drawHudNumbers(W, H, n, h.timerStatus);
   for (const auto& kv : h.liveTpl) {   // the templates, filled with the client's own live data
     const Element& e = kv.second; char b[32];
     if (!h.playerHudVisible && (e.element == 5 || e.element == 12)) continue;
@@ -600,9 +625,7 @@ void Hud::prepare(VkCommandBuffer cb, int W, int H, const HudNumbers& n) {
   {   // the chat box and the console: the core's text field draws the whole box (chrome, log view, field, close buttons); the fading feed shows while the chat box is closed
     const uint32_t st = tf::state();
     chatLineSpacing(h.chatSpacing);   // before the chat box, the feed and the history box
-    const uint32_t boxW = (uint32_t)std::max(200, std::min(h.chatW ? (int)h.chatW : 640, W - 72)), boxH = (uint32_t)std::max(120, std::min(h.chatH ? (int)h.chatH : 440, H - 100));   // the chat box (default 640 x 440, bottom 90 px up) shrinks to fit a small window
-    if (h.conHeight != h.tfCfgH || h.conOpacity != h.tfCfgO || h.conScale != h.tfCfgS || boxW != h.tfCfgBW || boxH != h.tfCfgBH || h.chatFont != h.tfCfgFont || h.chatX != h.tfCfgX || h.chatY != h.tfCfgY) { h.tfCfgX = h.chatX; h.tfCfgY = h.chatY; h.tfCfgFont = h.chatFont; h.tfCfgH = h.conHeight; h.tfCfgO = h.conOpacity; h.tfCfgS = h.conScale; h.tfCfgBW = boxW; h.tfCfgBH = boxH; text_tf_config(h.chatX, h.chatY, boxW, boxH, h.chatFont, h.conHeight, h.conOpacity, h.conScale); }   // on change only
-    if (st & (TF_STATE_CHAT | TF_STATE_TEAM | TF_STATE_CONSOLE)) text_tf_draw((uint32_t)W, (uint32_t)H, nowMs());
+    h.drawTextField(W, H);
     if (!(st & (TF_STATE_CHAT | TF_STATE_TEAM | TF_STATE_CONSOLE)) && !h.chat.empty() && !h.chatHidden) {   // the chat feed: the HUD layout's place and size, by default bottom-left at 36 / 90, the last lines in white / green
       const float s = 1.f; const float left = h.chatX >= 0 ? std::round((float)(h.chatX * W)) : 36 * s, bottom = h.chatY >= 0 ? std::round((float)(h.chatY * H)) : (float)H - 90 * s; const uint32_t width = h.chatW ? h.chatW : (uint32_t)std::max(60.f, std::min(720.f * s, (float)W - 72.f * s));   // a bit wider than the open chat box (640), so wide tables such as !overalltop wrap the same in both
       const uint32_t sz = text_size_for_px((uint32_t)(h.chatFont * s + .5f)); const uint8_t* ct = (const uint8_t*)h.chat.data(); const uint32_t cn = (uint32_t)h.chat.size();
@@ -633,6 +656,28 @@ void Hud::prepare(VkCommandBuffer cb, int W, int H, const HudNumbers& n) {
   tabClockTick(); text_tab_draw((uint32_t)W, (uint32_t)H);   // last: the top layer
   const uint32_t bytes = text_hud_finish(); if (!bytes) return;
   h.cur = text_hud_out(); h.curBytes = bytes; h.apply(cb, h.cur, bytes);
+}
+
+void Hud::prepareReplay(VkCommandBuffer cb, int W, int H, ReplaySession& replay, double speed) {
+  Impl& h = *m;
+  h.cur = nullptr;
+  if (!h.ok || replay.viewHeight() == 0) return;
+  const uint32_t viewHeight = replay.viewHeight();
+  text_frame_begin(tf::state() ? 4096 : 64);
+  text_hud_begin(W, H);
+  text_hud_frame_go();
+  if (h.speedoMode >= 1 && h.speedoMode <= 3) text_hud_ql_speedo(W, viewHeight, h.speedoMode, speed, h.speedoMax, nowMs());
+  text_hud_el_frame_part(W, viewHeight, nowMs(), 0);
+  text_hud_el_frame_part(W, viewHeight, nowMs(), 1);
+  double t = 0; int flags = 0;
+  if (replay.time(std::chrono::steady_clock::now(), t, flags)) replay.drawBar(t);
+  h.pumpLog();
+  h.drawTextField(W, H);
+  const uint32_t bytes = text_hud_finish();
+  if (!bytes) return;
+  h.cur = text_hud_out();
+  h.curBytes = bytes;
+  h.apply(cb, h.cur, bytes);
 }
 
 void Hud::prepareLoading(VkCommandBuffer cb, int W, int H, const std::string& text, double fraction) {

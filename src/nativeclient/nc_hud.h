@@ -10,6 +10,7 @@ struct QcMinimapOut;
 struct TextMinimapState;
 
 namespace nc {
+class ReplaySession;
 
 // The game numbers one HUD frame needs. The sim fills most of them (hud_frame.hpp); fps is the host's.
 struct HudNumbers {
@@ -48,9 +49,11 @@ class Hud {
   Hud();
   ~Hud();
   // fontDir: Arimo.ttf, NotoSansArabic.ttf, NotoSansSymbols.ttf, JetBrainsMono.ttf, ArchivoBlack.ttf. assetsDir: hud-quads.table.bin and the PNG sheets it names (crosshairs, icons).
-  bool init(const Context& c, VkRenderPass renderPass, const std::string& fontDir, const std::string& assetsDir, float pixelDensity = 1.f);   // pixelDensity: framebuffer pixels per window unit (Linux; Windows asks the system DPI)
+  bool init(const Context& c, VkRenderPass renderPass, const std::string& fontDir, const std::string& assetsDir, float pixelDensity = 1.f, bool privateText = false);   // pixelDensity: framebuffer pixels per window unit (Linux; Windows asks the system DPI)
   // Once per frame OUTSIDE the render pass: builds the list for this framebuffer size and applies its atlas data (page copies are transfer commands).
   void prepare(VkCommandBuffer cb, int fbW, int fbH, const HudNumbers& n);
+  // The replay core has written the HUD frame block and its own elements (qc_rp_apply).
+  void prepareReplay(VkCommandBuffer cb, int fbW, int fbH, ReplaySession& replay, double speed);
   // A loading frame (no match yet): only the loading screen element 21, text + bar (fraction 0..1, < 0 no bar). Same call order as prepare / record; endLoading clears the element.
   void prepareLoading(VkCommandBuffer cb, int fbW, int fbH, const std::string& text, double fraction);
   void endLoading();
@@ -60,7 +63,7 @@ class Hud {
   // The fading chat feed (box closed): lines joined by newlines (oldest first, in the game's chatLineText form: 0x01 + RRGGBB colour escapes, QL colour codes), drawn bottom-left. Empty = nothing drawn.
   void setChat(const std::string& joined);
   void setChatHistory(bool on);   // the '+chat held' view (page flag history): the lines in the engine's dark history box instead of the fading feed
-  // The player's HUD layout from the page (TextHudLayout fields by name, text_api.h; a missing name keeps the current value) and the window's pixel ratio (the page's devicePixelRatio, 0 = keep).
+  // The player's HUD layout from the page (its numbers by name; the core owns the names and the value rules) and the window's pixel ratio (the page's devicePixelRatio, 0 = keep).
   void setLayout(const std::vector<std::pair<std::string, double>>& fields);
   void setUiScale(float scale);
   void setPixelDensity(float density);   // Linux, render thread: the window moved to another desktop scale; glyphs are rasterised anew

@@ -24,4 +24,23 @@ inline double blastSplash(int weapon, int mode) {
   return qc_asm_fx_pose(&in, &node, 1) == 1 ? node.scale[0] / 0.6 : 0;
 }
 
+// The replay core streams these commands in wire order, including a clear on seeks.
+template <class WorldView>
+void applyReplayFx(WorldView& world, const double* commands, int count, bool runway, bool trace) {
+  for (int i = 0; i < count; ++i, commands += 9) {
+    const double* position = commands + 2;
+    const double* normal = commands + 5;
+    switch (int(commands[0])) {
+      case QC_FXCMD_BEAM: world.fxBeam(position, normal); break;
+      case QC_FXCMD_MARK:
+        if (trace) logf("replay World::fxMark: style=%d pos=%.2f %.2f %.2f normal=%.3f %.3f %.3f radius=%.2f",
+                        int(commands[1]), position[0], position[1], position[2], normal[0], normal[1], normal[2], commands[8]);
+        world.fxMark(int(commands[1]), position, normal, commands[8], runway);
+        break;
+      case QC_FXCMD_SPARKS: world.fxSparks(position, normal); break;
+      case 4: world.clearReplayMarks(); break;
+    }
+  }
+}
+
 }  // namespace nc
