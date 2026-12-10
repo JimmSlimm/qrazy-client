@@ -1,6 +1,20 @@
 {
   "releases": [
     {
+      "version": "0.8.5",
+      "date": "2026-12-10",
+      "added": [
+        "Windows and Linux: Settings you change while a replay is open now apply at once."
+      ],
+      "changed": [
+        "Windows and Linux: Replays now follow your vsync and max FPS settings the same way live matches do."
+      ],
+      "fixed": [
+        "Windows and Linux: Replays now use your gamma, contrast, render scale, antialiasing, image strength and ambient occlusion settings.",
+        "Windows and Linux: Replays now follow your UI scale, show FPS, background mute and web hook sound settings."
+      ]
+    },
+    {
       "version": "0.8.4",
       "date": "2026-12-10",
       "added": [

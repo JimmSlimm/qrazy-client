@@ -1,4 +1,5 @@
 #include "nc_replay_view.h"
+#include "nc_apply.h"
 #include "nc_assets.h"
 #include "nc_json.h"
 #include "nc_shotfx.h"
@@ -17,7 +18,7 @@ ReplayView::~ReplayView() {
 
 bool ReplayView::open(const Context& context, VkRenderPass pass, const FileSource& files,
                       const ReplayOpen& run, const std::string& fonts,
-                      const std::string& hudAssets, std::string& error) {
+                      const std::string& hudAssets, float pixelDensity, std::string& error) {
   close();
   std::vector<uint8_t> bsp;
   if (!run.runway && !files.read(run.map, bsp)) {
@@ -56,9 +57,6 @@ bool ReplayView::open(const Context& context, VkRenderPass pass, const FileSourc
     const double origin[3]{};
     world_.setObject(model, origin, 0, true);
   }
-  world_.setMirrors(settings_->mirrors != 0);
-  world_.setRender(settings_->sortTranslucent != 0, settings_->volumeFog != 0, settings_->fastSky != 0);
-  world_.fxSetMarkTime(settings_->markTime);
   traceFx_ = std::getenv("QRAZY_TRACE_REPLAY_FX") != nullptr;
   guns_.fill(-1);
   customFireMask_ = 0;
@@ -79,7 +77,7 @@ bool ReplayView::open(const Context& context, VkRenderPass pass, const FileSourc
   poses_.resize(size_t(std::max(count, 0)) * 64);
   if (!hudReady_) {
     ResourceScope resources(&hudResources_);
-    hudReady_ = hud_.init(context, pass, fonts, hudAssets, 1, true);
+    hudReady_ = hud_.init(context, pass, fonts, hudAssets, pixelDensity, true);
   }
   if (!hudReady_) {
     error = "Could not initialize the replay HUD.";
@@ -88,27 +86,59 @@ bool ReplayView::open(const Context& context, VkRenderPass pass, const FileSourc
   }
   hud_.clearAllElements();
   audioReady_ = audio_.init(&files_, mapArchive);
-  if (audioReady_) {
-    audio_.setVoice(run.voice);
-    audio_.setVolume(float(settings_->volume), float(settings_->footstepVolume), float(settings_->ambient));
+  if (audioReady_) audio_.setVoice(run.voice);
+  {
+    std::string stem = run.map.substr(run.map.find_last_of('/') == std::string::npos ? 0 : run.map.find_last_of('/') + 1);
+    stem = stem.substr(0, stem.find_last_of('.'));
+    world_.buildTriggerOverlay(run.fixes, stem, run.vql, runway_);
   }
-  // The replay HUD lives in the replay core: its speedometer follows the same rules as live play.
-  J parsed;
-  double speedBarMax = 1200;
-  if (parseJson(run.settings, parsed)) {
-    const J* host = parsed.get("host");
-    const J* layout = host ? host->get("hud") : nullptr;
-    if (layout && layout->t == J::Obj) {
-      speedBarMax = layout->num("speedBarMax", speedBarMax);
-      std::vector<std::pair<std::string, double>> fields;
-      for (const auto& entry : layout->o)
-        if (entry.second.t == J::Num) fields.emplace_back(entry.first, entry.second.n);
-      hud_.setLayout(fields);
-    }
-  }
-  hud_.setConsoleLook(settings_->conHeight, settings_->conOpacity, settings_->conScale);
-  hud_.setSpeedometer(uint32_t(settings_->speedometer), speedBarMax);
+  speedMax_ = 1200;
+  applyClient(run.settings);
   return true;
+}
+
+// The same helpers as the live match's settings message. The replay HUD, world and sound live in the replay core.
+void ReplayView::applyClient(const std::string& json) {
+  J parsed;
+  const J* host = nullptr;
+  if (parseJson(json, parsed)) host = parsed.get("host");
+  applyPageHost(host, audioReady_ ? &audio_ : nullptr, &hud_, speedMax_);
+  const J* triggers = host ? host->get("showTriggers") : nullptr;
+  world_.showTriggerOverlay(triggers && triggers->t == J::Bool && triggers->b);
+  applyValues(*settings_, audioReady_ ? &audio_ : nullptr, &world_, &hud_, speedMax_);
+}
+
+void ReplayView::applySettings(const std::string& json) {
+  if (!settings_) return;
+  CoreDispatchScope dispatch(replay_.core().dispatch());
+  const int picmip = int(settings_->picmip);
+  if (!replay_.settings(json)) { logf("replay: settings rejected by the core"); return; }
+  if (int(settings_->picmip) != picmip) world_.setPicmip(int(settings_->picmip));
+  applyClient(json);
+}
+
+void ReplayView::prepareWorld(VkRenderPass scenePass, VkSampleCountFlagBits samples) {
+  CoreDispatchScope dispatch(replay_.core().dispatch());
+  world_.warmPipelines();
+  if (settings_ && settings_->antialias != 0 && scenePass) world_.setSceneSamples(scenePass, samples);
+}
+
+void ReplayView::refreshPicmip() {
+  CoreDispatchScope dispatch(replay_.core().dispatch());
+  world_.refreshPicmip();
+}
+
+void ReplayView::setPixelDensity(float density) {
+  if (!hudReady_) return;
+  CoreDispatchScope dispatch(replay_.core().dispatch());
+  ResourceScope resources(&hudResources_);
+  hud_.setPixelDensity(density);
+}
+
+int ReplayView::hit(double x, double y, double& fraction) const {
+  const double scale = hudReady_ ? hud_.uiScale() : 1.0;
+  CoreDispatchScope dispatch(replay_.core().dispatch());
+  return replay_.hit(x / scale, y / scale, fraction);
 }
 
 int ReplayView::prepare() {
@@ -128,11 +158,11 @@ int ReplayView::prepare() {
   return 0;
 }
 
-void ReplayView::setMuted(bool muted) {
-  if (audioReady_) audio_.setMuted(muted);
+void ReplayView::setBackground(bool background) {
+  if (audioReady_ && settings_) audio_.setMuted(settings_->muteBackground != 0 && background);
 }
 
-void ReplayView::recordLoading(VkCommandBuffer command, uint32_t width, uint32_t height, double fraction) {
+void ReplayView::prepareLoading(VkCommandBuffer command, uint32_t width, uint32_t height, double fraction) {
   if (!hudReady_) return;
   CoreDispatchScope dispatch(replay_.core().dispatch());
   ResourceScope resources(&hudResources_);
@@ -140,11 +170,22 @@ void ReplayView::recordLoading(VkCommandBuffer command, uint32_t width, uint32_t
   wasLoading_ = true;
 }
 
-bool ReplayView::record(VkCommandBuffer command, VkFramebuffer framebuffer, uint32_t width,
-                        uint32_t height, ReplayClock::Clock::time_point now, double& time) {
-  if (!settings_) return false;
-  replay_.resize(width, height);
+bool ReplayView::update(VkCommandBuffer command, uint32_t width, uint32_t height,
+                        ReplayClock::Clock::time_point now, double& time) {
+  if (!settings_ || !hudReady_) return false;
+  // The bar and the HUD are laid out in layout pixels (the page's CSS pixels), as the live HUD is.
+  const double scale = hud_.uiScale();
+  const uint32_t layoutWidth = uint32_t(std::max(1L, std::lround(width / scale)));
+  const uint32_t layoutHeight = uint32_t(std::max(1L, std::lround(height / scale)));
+  {
+    CoreDispatchScope dispatch(replay_.core().dispatch());
+    replay_.resize(layoutWidth, layoutHeight);
+  }
   if (!width || !replay_.viewHeight()) return false;
+  const uint32_t strip = uint32_t(std::lround((layoutHeight - replay_.viewHeight()) * scale));
+  if (strip >= height) return false;
+  height_ = height;
+  viewPixels_ = height - strip;
   double t = 0;
   int flags = 0;
   if (!replay_.time(now, t, flags)) return false;
@@ -160,12 +201,12 @@ bool ReplayView::record(VkCommandBuffer command, VkFramebuffer framebuffer, uint
     fpsSince_ = now;
   }
   QcReplayDraw draw{};
-  draw.width = int(width);
+  draw.width = int(layoutWidth);
   draw.viewHeight = int(replay_.viewHeight());
   draw.customFireMask = customFireMask_;
   draw.runway = runway_;
   draw.keysOn = (replay_.pageClock().flags & TEXT_REPLAY_F_KEYS_ON) != 0;
-  draw.fps = fps_;
+  draw.fps = settings_->showFps != 0 ? fps_ : -1;
   draw.clockMs = int32_t(int64_t(Hud::nowMs()) & 0x3FFFFFFF);
   const auto& api = replay_.core().api();
   if (api.apply(t, flags, &draw, &apply_) != 1) return false;
@@ -173,7 +214,7 @@ bool ReplayView::record(VkCommandBuffer command, VkFramebuffer framebuffer, uint
   time = frame.t;
 
   const CameraIn camera = makeCamera(apply_.eye, apply_.yaw - 90, apply_.pitch,   // the sim's yaw 0 faces +Z, makeCamera's +X
-                                     double(width) / replay_.viewHeight(), apply_.fovY, world_.farPlane());
+                                     double(width) / viewPixels_, apply_.fovY, world_.farPlane());
   const int gun = frame.weapon >= 0 && size_t(frame.weapon) < guns_.size() ? guns_[frame.weapon] : -1;
   world_.placeViewGun(gun, apply_.gun);
   world_.setViewRotors(apply_.mgAngle, apply_.gauntletAngle);
@@ -216,12 +257,19 @@ bool ReplayView::record(VkCommandBuffer command, VkFramebuffer framebuffer, uint
   world_.fxUpdate(apply_.dt, camera);
   hud_.prepareReplay(command, width, height, replay_, frame.speed);
 
-  const int count = poses_.empty() ? 0 : qc_sim_poses(poses_.data(), int(poses_.size()));
-  const struct { Hud& hud; uint32_t width, height; } target{hud_, width, height};
-  const auto overlay = [&target](VkCommandBuffer buffer) { target.hud.record(buffer, target.width, target.height); };
-  world_.record(command, framebuffer, width, replay_.viewHeight(), camera, frame.t,
-                poses_.data(), std::max(count, 0), overlay, height);
+  poseCount_ = poses_.empty() ? 0 : std::max(qc_sim_poses(poses_.data(), int(poses_.size())), 0);
+  camera_ = camera;
+  frameTime_ = frame.t;
   return true;
+}
+
+void ReplayView::record(VkCommandBuffer command, VkFramebuffer target, int targetWidth, int targetHeight,
+                        const std::function<void(VkCommandBuffer)>& overlay) {
+  CoreDispatchScope dispatch(replay_.core().dispatch());
+  ResourceScope resources(&hudResources_);
+  const int viewHeight = std::max(1, int(std::lround(double(viewPixels_) * targetHeight / height_)));
+  world_.record(command, target, targetWidth, viewHeight, camera_, frameTime_, poses_.data(), poseCount_,
+                overlay, targetHeight);
 }
 
 void ReplayView::log(const J& message) {

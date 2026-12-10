@@ -51,7 +51,7 @@ struct Hud::Impl {
   std::map<uint32_t, hud::GlyphDef> defs; struct Page { Image img; bool ready = false; }; std::map<uint32_t, Page> pages;
   std::vector<hud::GlyphDef> replayDefs;
   void allocateAtlasPage(uint32_t page);
-  std::vector<std::vector<uint8_t>> fonts; float uiScale = 1.f; std::string chat; bool chatHistory = false; bool cgazOn = false; uint8_t cgazState[136] = {};
+  std::vector<std::vector<uint8_t>> fonts; bool privateText = false; float uiScale = 1.f; std::string chat; bool chatHistory = false; bool cgazOn = false; uint8_t cgazState[136] = {};
   struct ElHit { std::vector<std::array<float, 4>> rects; std::vector<std::string> links; };
   float clippyRect[4] = {}; bool clippyOn = false; double clippyMs = -1; std::string clippyText; bool clippyTextNew = false;   // Clippy: the page's state; the rect (layout px) the core drew him in, under hitMu
   std::mutex hitMu; std::map<int, ElHit> hits;   // the clickable elements: the flagged runs (layout px) and the page's link addresses (element 16)
@@ -95,7 +95,7 @@ void Hud::Impl::pushLayout() { memcpy(text_hud_layout_addr(), &hudLayout, sizeof
 static float s_uiScale = 1.f;   // the text engine's raster scale (it outlives a match)
 void Hud::setPixelDensity(float density) {
   Impl& h = *m; if (!h.ok) return; const float s = std::min(4.f, std::max(1.f, floorf(density * 100.f + .5f) / 100.f)); if (s == h.rasterScale) return;
-  text_reset_hud(); text_set_ui_scale(s); text_hud_reset(); h.uiScale = h.rasterScale = s_uiScale = s; logf("HUD ui scale %.2f (monitor changed)", s);
+  text_reset_hud(); text_set_ui_scale(s); text_hud_reset(); h.uiScale = h.rasterScale = s; if (!h.privateText) s_uiScale = s; logf("HUD ui scale %.2f (monitor changed)", s);
 }
 void Hud::setUiScale(float scale) {
 #if !defined(NC_WINDOWS)
@@ -359,7 +359,7 @@ void Hud::Impl::registerTexture(uint32_t id, const Image& im, bool nearest) {
 }
 
 bool Hud::init(const Context& ctx, VkRenderPass renderPass, const std::string& fontDir, const std::string& assetsDir, float pixelDensity, bool privateText) {
-  Impl& h = *m; h.c = ctx; h.rp = renderPass;
+  Impl& h = *m; h.c = ctx; h.rp = renderPass; h.privateText = privateText;
   VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}; VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO}; li.bindingCount = 1; li.pBindings = &b;
   NC_CK(vkCreateDescriptorSetLayout(ctx.dev, &li, nullptr, &h.setLayout));
   VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}; pl.setLayoutCount = 1; pl.pSetLayouts = &h.setLayout; NC_CK(vkCreatePipelineLayout(ctx.dev, &pl, nullptr, &h.layout));
@@ -605,7 +605,10 @@ void Hud::prepare(VkCommandBuffer cb, int W, int H, const HudNumbers& n) {
   Impl& h = *m; h.cur = nullptr; if (!h.ok) return;
   W = std::max(1, (int)std::lround((double)W / h.uiScale)); H = std::max(1, (int)std::lround((double)H / h.uiScale));   // the list is laid out in layout pixels (the page's CSS pixels); record() scales it to the framebuffer: Windows display scaling
   text_frame_begin(tf::state() ? 4096 : 64); text_hud_begin((uint32_t)W, (uint32_t)H);
+  TextHudLayout own;
+  if (n.hideVitals) { memcpy(&own, text_hud_layout_addr(), sizeof own); TextHudLayout L = own; L.vitalsFlags |= 1; L.wbFlags |= 4; memcpy(text_hud_layout_addr(), &L, sizeof L); }   // the engine's hidden bits
   drawHudNumbers(W, H, n, h.timerStatus);
+  if (n.hideVitals) memcpy(text_hud_layout_addr(), &own, sizeof own);
   for (const auto& kv : h.liveTpl) {   // the templates, filled with the client's own live data
     const Element& e = kv.second; char b[32];
     if (!h.playerHudVisible && (e.element == 5 || e.element == 12)) continue;
@@ -662,7 +665,8 @@ void Hud::prepareReplay(VkCommandBuffer cb, int W, int H, ReplaySession& replay,
   Impl& h = *m;
   h.cur = nullptr;
   if (!h.ok || replay.viewHeight() == 0) return;
-  const uint32_t viewHeight = replay.viewHeight();
+  const uint32_t viewHeight = replay.viewHeight();   // layout pixels: the replay view sizes the session in them
+  W = std::max(1, (int)std::lround((double)W / h.uiScale)); H = std::max(1, (int)std::lround((double)H / h.uiScale));
   text_frame_begin(tf::state() ? 4096 : 64);
   text_hud_begin(W, H);
   text_hud_frame_go();

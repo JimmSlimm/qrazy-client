@@ -36,6 +36,8 @@ public:
   // One bounded preparation slice. Positive means work remains, zero means ready.
   int prepare();
   bool clock(int id, ReplayClock next);
+  // The page's settings while open. Call under this core's dispatch.
+  bool settings(const std::string& json);
   // The clock's instant and the qc_rp_at flags for it; false before the first clock.
   bool time(ReplayClock::Clock::time_point now, double& t, int& flags) const;
   void close();
@@ -55,6 +57,9 @@ private:
   ReplayCoreInstance core_;
   std::optional<std::array<double, 3>> check_;
   std::vector<uint8_t> fallback_;
+  std::string voice_;
+  int lowAmmoMode_ = 0, checkpointSound_ = 0;
+  double lowAmmoPercentile_ = 0.2;
   bool track_ = false, vql_ = false, stepped_ = false;
   QcReplayInfo info_{};
   ReplayClock clock_{};

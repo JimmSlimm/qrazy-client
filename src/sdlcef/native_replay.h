@@ -15,7 +15,7 @@ namespace QrazyNativeReplay {
 inline constexpr int MessageLimit = 16 * 1024 * 1024;
 
 struct Request {
-  enum class Operation { Open, Clock, Close, Log } operation = Operation::Close;
+  enum class Operation { Open, Clock, Close, Log, Settings } operation = Operation::Close;
   int id = 0;
   nc::ReplayOpen open;
   nc::ReplayClock clock;
@@ -44,6 +44,13 @@ inline bool Parse(const std::string& json, nc::ReplayClock::Clock::time_point re
   const std::string op = object->GetString("op");
   if (op == "close") return true;
   if (op == "log") { out.operation = Request::Operation::Log; return true; }   // the console's lines; the client reads the message itself
+  if (op == "settings") {   // the same object as the open message's "settings"
+    out.operation = Request::Operation::Settings;
+    auto settings = object->GetValue("settings");
+    if (!settings || settings->GetType() != VTYPE_DICTIONARY) return false;
+    out.open.settings = CefWriteJSON(settings, JSON_WRITER_DEFAULT);
+    return true;
+  }
   if (op == "clock") {
     out.operation = Request::Operation::Clock;
     auto& clock = out.clock;

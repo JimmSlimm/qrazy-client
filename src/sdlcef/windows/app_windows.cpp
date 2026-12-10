@@ -1345,6 +1345,7 @@ int Run(HINSTANCE instance,void* sandbox) {
           };
           if (!QrazyNativeReplay::Parse(entry.second, entry.first, request)) { refuse("Invalid replay message."); continue; }
           if (request.operation == Operation::Clock) { appClockReplay(request.id, std::move(request.clock)); continue; }
+          if (request.operation == Operation::Settings) { appReplaySettings(request.id, std::move(request.open.settings)); continue; }
           if (request.operation == Operation::Log) { appReplayLog(request.id, entry.second); continue; }
           if (request.operation == Operation::Close) { appCloseReplay(request.id); continue; }
           nc::FileSource files;

@@ -165,6 +165,10 @@ class View {
       appClockReplay(request.id, std::move(request.clock));
       return;
     }
+    if (request.operation == Operation::Settings) {
+      appReplaySettings(request.id, std::move(request.open.settings));
+      return;
+    }
     if (request.operation == Operation::Log) {
       appReplayLog(request.id, json);
       return;

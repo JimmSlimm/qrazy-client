@@ -35,6 +35,10 @@ bool ReplaySession::begin(const ReplayOpen& run, const std::vector<uint8_t>& bsp
     return fail("The loaded core does not support replay tracks or recording checks.");
   if (setup.settings(run.settings.data(), int(run.settings.size())) < 0)
     return fail("The replay settings were rejected.");
+  voice_ = run.voice;
+  lowAmmoMode_ = run.lowAmmoMode;
+  lowAmmoPercentile_ = run.lowAmmoPercentile;
+  checkpointSound_ = run.checkpointSound;
   setup.voice(run.voice.data(), int(run.voice.size()));
   setup.soundOptions(run.lowAmmoMode, run.lowAmmoPercentile, run.checkpointSound);
   setup.startWeapons(0, 0, 0);
@@ -59,6 +63,17 @@ bool ReplaySession::begin(const ReplayOpen& run, const std::vector<uint8_t>& bsp
   }
   id_ = run.id;
   begun_ = true;
+  return true;
+}
+
+bool ReplaySession::settings(const std::string& json) {
+  if (!begun_ || json.size() > size_t(std::numeric_limits<int>::max())) return false;
+  const auto& setup = core_.setup();
+  if (setup.settings(json.data(), int(json.size())) < 0) return false;
+  // The recording's own voice and sound options stay over the viewer's.
+  setup.voice(voice_.data(), int(voice_.size()));
+  setup.soundOptions(lowAmmoMode_, lowAmmoPercentile_, checkpointSound_);
+  setup.startWeapons(0, 0, 0);
   return true;
 }
 

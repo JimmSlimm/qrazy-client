@@ -61,4 +61,5 @@ bool appReplayHand();
 void appReplayPointer(int phase, double x, double y);  // 0 move, 1 down, 2 up
 void appReplayKey(int action, double seekBy = 0);
 void appReplayTextKey(int scan, bool down, bool repeat);   // the console key, and every key while appTyping()
+void appReplaySettings(int id, std::string settings);   // the page's settings while a replay is open
 void appReplayLog(int id, std::string json);   // {log:[[view,op,...]]} for the replay's console

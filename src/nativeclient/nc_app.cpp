@@ -36,6 +36,7 @@
 #include <string>
 #include "nc_app.h"
 #include "nc_replay_view.h"
+#include "nc_apply.h"
 #if defined(NC_WINDOWS)
 #define NC_WIN 1
 #else
@@ -326,7 +327,7 @@ static std::string readText(const std::string& path) {
 
 namespace {
 struct ReplayMessage {
-  enum class Kind { Open, Clock, Close, Pointer, Key, TextKey, Log } kind;
+  enum class Kind { Open, Clock, Close, Pointer, Key, TextKey, Log, Settings } kind;
   int id;
   nc::ReplayOpen open;
   nc::ReplayClock clock;
@@ -390,6 +391,10 @@ void appReplayTextKey(int scan, bool down, bool repeat) {
   std::lock_guard<std::mutex> lock(replayMutex);
   const int id = replayVisibleId.load();
   if (id) replayMessages.push_back({ReplayMessage::Kind::TextKey, id, {}, {}, {}, (down ? 1 : 0) | (repeat ? 2 : 0), double(scan)});
+}
+void appReplaySettings(int id, std::string json) {
+  std::lock_guard<std::mutex> lock(replayMutex);
+  if (replayVisibleId.load()) replayMessages.push_back({ReplayMessage::Kind::Settings, id, {}, {}, {}, 0, 0, 0, std::move(json)});
 }
 void appReplayLog(int id, std::string json) {
   std::lock_guard<std::mutex> lock(replayMutex);
@@ -792,21 +797,17 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   if (haveHud && (haveWorld && !optRunway)) { world.onProgress = nullptr; showLoading("Loading " + loadName + ": starting", 0.98, true); hud.endLoading(); }
   nc::Audio audio; bool haveAudio = false;
   if (sessionAudio && !optNoSound) { haveAudio = audio.init(&fs, audioMapArchive); }
-  const auto applyHookStyle = [&](const nc::J* pageHost) {
-    if (haveAudio) audio.setWebHook(pageHost && pageHost->str("hookStyle") == "web");
-  };
   if (haveAudio) {
     std::string json;
     { std::lock_guard<std::mutex> g(g_pageMu); json = g_settingsJson; }
     nc::J settings;
-    if (nc::parseJson(json, settings)) applyHookStyle(settings.get("host"));
+    if (nc::parseJson(json, settings)) nc::applyHookStyle(settings.get("host"), &audio);
   }
   const bool pageSoundFeed = pageAudioFeed && sessionAudio && haveAudio;
   // what the client itself does with the settings values: once at the start and after each change
   const auto applyValues = [&]() {
-    if (haveAudio) { audio.setVolume((float)g_set->volume, (float)g_set->footstepVolume, (float)g_set->ambient); audio.setVoice(g_set->voice); }
-    if (haveWorld) { world.fxSetMarkTime(g_set->markTime); world.setMirrors(g_set->mirrors != 0); world.setRender(g_set->sortTranslucent != 0, g_set->volumeFog != 0, g_set->fastSky != 0); }
-    if (haveHud) { hud.setConsoleLook(g_set->conHeight, g_set->conOpacity, g_set->conScale); hud.setSpeedometer((uint32_t)g_set->speedometer, g_speedoMax); }
+    if (haveAudio) audio.setVoice(g_set->voice);
+    nc::applyValues(*g_set, haveAudio ? &audio : nullptr, haveWorld ? &world : nullptr, haveHud ? &hud : nullptr, g_speedoMax);
   };
   applyValues();
   // a change of the shown physics on a map whose brush models differ: the render world again, everything else stays. The caller places the pickups, spins and trigger overlay.
@@ -910,8 +911,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       }
     }
   };
-  const auto soundMute = [&](bool active) {
-    if (haveAudio) {
+  const auto inBackground = [&] {
       bool background = !g_input.focused();
 #if defined(NC_WINDOWS)
       // Audio only: any window of this process in the foreground counts, looser than the input gate (which is also closed behind the menu, where previews must be heard).
@@ -919,8 +919,10 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
 #else
       if (background && host) background = (SDL_GetWindowFlags(host) & SDL_WINDOW_INPUT_FOCUS) == 0;   // the input gate is also closed behind the menu
 #endif
-      audio.setMuted(g_set->muteBackground != 0 && background);
-    }
+      return background;
+  };
+  const auto soundMute = [&](bool active) {
+    if (haveAudio) audio.setMuted(g_set->muteBackground != 0 && inBackground());
     if (!sessionAudio) return;
     QcCue mute{};
     const bool chat = (nc::tf::state() & (TF_STATE_CHAT | TF_STATE_TEAM)) != 0;
@@ -1150,6 +1152,90 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         std::to_string(id) + ",state:'" + state + "'" + fields + "})";
     g_pageJs(js.c_str());
   };
+  // ---- one frame path for live matches and replays: they supply the scene and the HUD, this paces, post-processes and presents
+  const auto paceFrame = [&] {   // vsync / max fps, a resized window, the frame cap
+    if (hostFrameCap) {
+      const int fps = hostFrameCap->exchange(-1);
+      if (fps >= 0) {
+        pm = fps == 0 ? nc::PresentMode::Fifo : nc::PresentMode::Immediate;
+        capFps = fps;
+      }
+    }
+    const bool resized = g_resized;
+    g_resized = false;
+    if (resized || pm != sc.requested) {
+      const int64_t buildStarted = resized && host ? nc::qpcNow() : 0;
+      if (buildStarted) {
+        if (!resizeStarted) resizeStarted = buildStarted;
+        nc::logf("resize: native view %ux%u -> %dx%d", sc.w, sc.h, g_w, g_h);
+      }
+      nc::buildSwapchain(c, sc, g_w, g_h, pm, rp);
+      if (buildStarted) nc::logf("resize: swapchain rebuilt in %.1f ms", 1000.0 * (nc::qpcNow() - buildStarted) / freq);
+      if (resized && g_input.captured()) { g_input.setCapture(false); syncCapture(); }
+    }
+    if (capFps > 0) {   // spin the last 2 ms: Sleep granularity is not enough at 240 fps
+      const int64_t target = (int64_t)((double)freq / capFps);
+      for (;;) { const int64_t dt = nc::qpcNow() - last; if (dt >= target || g_quit) break; if ((target - dt) * 1000 > 2 * freq) nc::sleepMs(1); }
+    }
+  };
+  const auto acquireFrame = [&](uint32_t& idx) {
+    const VkResult ar = vkAcquireNextImageKHR(c.dev, sc.sc, UINT64_MAX, acq, VK_NULL_HANDLE, &idx);
+    if (ar == VK_ERROR_OUT_OF_DATE_KHR) { nc::buildSwapchain(c, sc, g_w, g_h, pm, rp); return false; }
+    if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) nc::fatal("acquire: %d", (int)ar);
+    return true;
+  };
+  struct SceneTarget { VkFramebuffer fb; int rw, rh; bool usePost, useAa; nc::PostPass* post; };
+  // r_renderScale / r_gamma / r_contrast / antialias / image strength / ambient occlusion: where the scene is drawn (inPass: the HUD goes in the scene's own pass)
+  const auto beginScene = [&](nc::World* scene, const QcSettings& s, uint32_t idx) {
+    frameOcclusion=scene?qrazyOcclusion.load():0;
+    const bool wantAa = s.antialias != 0;
+    const bool msOcclusion = frameOcclusion && wantAa && aaSamples != VK_SAMPLE_COUNT_1_BIT;
+    auto& post=msOcclusion?aoMsPost:frameOcclusion?aoPost:regularPost;
+    const bool usePost = scene && (frameOcclusion || qrazyImageStrength.load() != 0 || s.renderScale != 1 || s.gamma != 1 || s.contrast != 1);
+    int rw = sc.w, rh = sc.h;
+    if (usePost) {
+      const double k = std::clamp(s.renderScale, 0.1, 2.0); const int cap = (int)c.props.limits.maxImageDimension2D;
+      rw = std::clamp((int)lround(sc.w * k), 1, cap); rh = std::clamp((int)lround(sc.h * k), 1, cap);
+      if (rw != post.w || rh != post.h) post.resize(c, rp, rw, rh);
+    }
+    const VkSampleCountFlagBits samples = scene && wantAa ? aaSamples : VK_SAMPLE_COUNT_1_BIT;
+    const bool useAa = samples != VK_SAMPLE_COUNT_1_BIT;
+    if (scene) {   // rebuilt only when the setting, the size or the image resolved into changes
+      const VkRenderPass scenePass = msOcclusion ? aaAoScenePass : aaScenePass;
+      aa.update(c, scenePass, samples, rw, rh, usePost ? &post.color.view : sc.views.data(), usePost ? 1 : sc.views.size(), usePost ? (uint64_t(msOcclusion ? 2 : 1) << 32) | post.generation : sc.generation, msOcclusion);
+      if (msOcclusion) post.bindDepth(c, aa.depth, aa.generation);
+      scene->setSceneSamples(scenePass, samples);
+      if (aaLogged != (wantAa ? 1 : 0)) { aaLogged = wantAa ? 1 : 0; nc::logf("anti-aliasing: %s, %d sample(s)%s", wantAa ? "on" : "off", (int)samples, wantAa && !useAa ? " (this GPU has no multisampling)" : ""); }
+    }
+    return SceneTarget{useAa ? aa.fbs[usePost ? 0 : idx] : usePost ? post.fb : sc.fbs[idx], rw, rh, usePost, useAa, &post};
+  };
+  const auto endScene = [&](const SceneTarget& target, const QcSettings& s, uint32_t idx, const std::function<void(VkCommandBuffer)>& overlay) {
+    if (target.usePost) target.post->record(cb, rp, sc.fbs[idx], sc.w, sc.h, s.gamma, s.contrast, overlay);
+    else if (target.useAa && overlay) nc::recordOverlayPass(cb, aaOverlayPass, sc.fbs[idx], sc.w, sc.h, overlay);
+  };
+  const auto clearFrame = [&](uint32_t idx, const VkClearColorValue& color, const std::function<void(VkCommandBuffer)>& overlay) {   // no scene: loading
+    VkClearValue cv[2] = {}; cv[0].color = color; cv[1].depthStencil = {1.0f, 0};
+    VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO}; rb.renderPass = rp; rb.framebuffer = sc.fbs[idx]; rb.renderArea = {{0, 0}, {(uint32_t)sc.w, (uint32_t)sc.h}}; rb.clearValueCount = 2; rb.pClearValues = cv;
+    vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE); if (overlay) overlay(cb); vkCmdEndRenderPass(cb);
+  };
+  const auto submitFrame = [&](uint32_t idx, bool measure) {   // ends the command buffer and presents it
+    vkEndCommandBuffer(cb);
+    VkPipelineStageFlags wait = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT; VkSubmitInfo sub = {VK_STRUCTURE_TYPE_SUBMIT_INFO}; sub.waitSemaphoreCount = 1; sub.pWaitSemaphores = &acq; sub.pWaitDstStageMask = &wait;
+    sub.commandBufferCount = 1; sub.pCommandBuffers = &cb; sub.signalSemaphoreCount = 1; sub.pSignalSemaphores = &sc.done[idx];
+    NC_CK(vkResetFences(c.dev, 1, &fence));
+    if (measure && latency.active()) latency.submit();
+    NC_CK(vkQueueSubmit(c.queue, 1, &sub, fence));
+    VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR}; pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &sc.done[idx]; pi.swapchainCount = 1; pi.pSwapchains = &sc.sc; pi.pImageIndices = &idx;
+    const VkResult pr = vkQueuePresentKHR(c.queue, &pi);
+    if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) {
+      ++g_presents;
+      if (resizeStarted) {
+        nc::logf("resize: first Vulkan present accepted after %.1f ms", 1000.0 * (nc::qpcNow() - resizeStarted) / freq);
+        resizeStarted = 0;
+      }
+    }
+    return pr;
+  };
   while (!g_quit && (!maxFrames || frames < maxFrames) && !(hostStop && hostStop->load())) {
     if (host) {
       { std::lock_guard<std::mutex> lock(replayMutex); replayBatch.swap(replayMessages); }
@@ -1168,7 +1254,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           std::string reason;
           bool opened = false;
           try {
-            opened = replay->open(c, rp, *message.files, message.open, optFonts, optHudAssets, reason);
+            opened = replay->open(c, rp, *message.files, message.open, optFonts, optHudAssets, platDensity(hwnd), reason);
+            if (opened) replay->prepareWorld(aaScenePass, aaSamples);   // during the load, not in the first frame
           } catch (const std::exception& e) {
             reason = e.what();
           }
@@ -1184,7 +1271,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
             clearReplay();
           } else if (message.kind == ReplayMessage::Kind::Pointer) {
             double fraction;
-            const int index = replay->session().hit(message.x, message.y, fraction);
+            const int index = replay->hit(message.x, message.y, fraction);
             replayHand = index >= 0;
             const auto time = nc::ReplayClock::Clock::now();
             if (message.action == 1) {
@@ -1202,6 +1289,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
             const uint32_t before = nc::tf::state();
             g_input.replayTextKey(int(message.x), (message.action & 1) != 0, (message.action & 2) != 0);
             textSync(before);
+          } else if (message.kind == ReplayMessage::Kind::Settings) {
+            replay->applySettings(message.log);
           } else if (message.kind == ReplayMessage::Kind::Log) {
             nc::J parsed;
             if (nc::parseJson(message.log, parsed)) replay->log(parsed);
@@ -1241,83 +1330,54 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
                    info.finished ? "true" : "false", info.running ? "true" : "false",
                    info.elapsed, info.rows, info.duration, info.suggestedStart,
                    replay->session().track() ? ",track:true" : "");
-          replayState(replayId, "ready", std::string(fields) + ",consoleLog:1");   // the page may send op "log"
+          replayState(replayId, "ready", std::string(fields) + ",consoleLog:1,liveSettings:1");   // the page may send ops "log" and "settings"
         } else {
           replayProgress = 1.0 - double(remaining) / replayTicks;
         }
       }
       platPump(host);
-#if defined(NC_WINDOWS)
-      replay->setMuted(GetAncestor(GetForegroundWindow(), GA_ROOT) != GetAncestor(host, GA_ROOT));
-#else
-      replay->setMuted((SDL_GetWindowFlags(host) & SDL_WINDOW_INPUT_FOCUS) == 0);
-#endif
+      replay->setBackground(inBackground());
       int pw = 0, ph = 0;
       platSize(hwnd, pw, ph);
       if (!hostVisible->load() || pw < 2 || ph < 2) { nc::sleepMs(4); continue; }
       reclaimSurface();
-      if (pw != int(sc.w) || ph != int(sc.h))
-        nc::buildSwapchain(c, sc, pw, ph, pm, rp);
+      if (pw != g_w || ph != g_h) { g_w = pw; g_h = ph; g_resized = true; }
+#if !NC_WIN
+      replay->setPixelDensity(platDensity(hwnd));
+#endif
+      paceFrame();
+      if (g_quit) break;
       NC_CK(vkWaitForFences(c.dev, 1, &fence, VK_TRUE, UINT64_MAX));
+      replay->refreshPicmip();
       uint32_t image = 0;
-      const auto acquired = vkAcquireNextImageKHR(c.dev, sc.sc, UINT64_MAX, acq, VK_NULL_HANDLE, &image);
-      if (acquired == VK_ERROR_OUT_OF_DATE_KHR) { nc::buildSwapchain(c, sc, pw, ph, pm, rp); continue; }
-      if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) break;
+      if (!acquireFrame(image)) continue;
+      last = nc::qpcNow();
       vkResetCommandBuffer(cb, 0);
       VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
       NC_CK(vkBeginCommandBuffer(cb, &begin));
       bool drawn = false;
+      const auto replayHud = [&](VkCommandBuffer b) { replay->drawHud(b, sc.w, sc.h); };
       try {
-        drawn = replay->record(cb, sc.fbs[image], sc.w, sc.h, now, replayTime);
-        if (!drawn) replay->recordLoading(cb, sc.w, sc.h, replayProgress);
+        drawn = replay->update(cb, sc.w, sc.h, now, replayTime);
+        if (drawn) {
+          nc::CoreDispatchScope dispatch(replay->session().core().dispatch());   // beginScene may build the replay world's pipelines
+          const QcSettings& s = *replay->settings();
+          const SceneTarget target = beginScene(&replay->world(), s, image);
+          replay->record(cb, target.fb, target.rw, target.rh, target.usePost || target.useAa ? std::function<void(VkCommandBuffer)>() : replayHud);
+          endScene(target, s, image, replayHud);
+        } else replay->prepareLoading(cb, sc.w, sc.h, replayProgress);
       } catch (const std::exception& e) {
         NC_CK(vkResetCommandBuffer(cb, 0));
         NC_CK(vkBeginCommandBuffer(cb, &begin));
         if (replayReady) replayState(replayId, "ended");
         else replayState(replayId, "refused", ",reason:" + nc::jsonQuote(e.what()));
         clearReplay();
+        drawn = false;
       }
-      if (!drawn) {
-        VkClearValue clear[2]{};
-        clear[0].color = {{0.04f, 0.07f, 0.09f, 1}};
-        clear[1].depthStencil = {1, 0};
-        VkRenderPassBeginInfo loading = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-        loading.renderPass = rp;
-        loading.framebuffer = sc.fbs[image];
-        loading.renderArea.extent = {uint32_t(sc.w), uint32_t(sc.h)};
-        loading.clearValueCount = 2;
-        loading.pClearValues = clear;
-        vkCmdBeginRenderPass(cb, &loading, VK_SUBPASS_CONTENTS_INLINE);
-        if (replayId) replay->drawHud(cb, sc.w, sc.h);
-        vkCmdEndRenderPass(cb);
-      }
-      NC_CK(vkEndCommandBuffer(cb));
-      VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-      VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
-      submit.waitSemaphoreCount = 1;
-      submit.pWaitSemaphores = &acq;
-      submit.pWaitDstStageMask = &stage;
-      submit.commandBufferCount = 1;
-      submit.pCommandBuffers = &cb;
-      submit.signalSemaphoreCount = 1;
-      submit.pSignalSemaphores = &sc.done[image];
-      NC_CK(vkResetFences(c.dev, 1, &fence));
-      NC_CK(vkQueueSubmit(c.queue, 1, &submit, fence));
-      VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-      present.waitSemaphoreCount = 1;
-      present.pWaitSemaphores = &sc.done[image];
-      present.swapchainCount = 1;
-      present.pSwapchains = &sc.sc;
-      present.pImageIndices = &image;
-      const auto result = vkQueuePresentKHR(c.queue, &present);
-      if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) ++g_presents;
-      if (result == VK_ERROR_OUT_OF_DATE_KHR) nc::buildSwapchain(c, sc, pw, ph, pm, rp);
-      last = nc::qpcNow();
-      if (capFps > 0) {
-        const auto spent = std::chrono::duration<double>(nc::ReplayClock::Clock::now() - now).count();
-        const int remaining = int(1000 * (1.0 / capFps - spent));
-        if (remaining > 0) nc::sleepMs(remaining);
-      }
+      if (!drawn) clearFrame(image, {{0.04f, 0.07f, 0.09f, 1}}, replayId ? std::function<void(VkCommandBuffer)>(replayHud) : nullptr);
+      const VkResult presented = submitFrame(image, false);
+      if (presented == VK_ERROR_OUT_OF_DATE_KHR) g_resized = true;
+      else if (presented != VK_SUCCESS && presented != VK_SUBOPTIMAL_KHR) nc::fatal("present: %d", (int)presented);
       continue;
     }
     if (latency.active()) latency.begin(ticksRun);
@@ -1332,13 +1392,9 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       if (accepted && nc::parseJson(j, r) && r.t == nc::J::Obj) {
         auto flag = [](const nc::J* o, const char* k) { const nc::J* v = o ? o->get(k) : nullptr; return v && v->t == nc::J::Bool && v->b; };
         const nc::J* ho = r.get("host");   // what only the page can work out
-        applyHookStyle(ho);
         const auto part = [&](const char* k) { const nc::J* v = ho ? ho->get(k) : nullptr; return v && v->t == nc::J::Obj ? v : nullptr; };
-        if (const nc::J* hl = part("hud")) {
-          g_speedoMax = hl->num("speedBarMax", 1200);
-          if (haveHud) { std::vector<std::pair<std::string, double>> f; for (const auto& kv : hl->o) if (kv.second.t == nc::J::Num) f.push_back({kv.first, kv.second.n}); hud.setLayout(f); }
-        }
-        if (haveHud) { const double dpr = ho ? ho->num("dpr", 0) : 0; nc::logf("settings: page dpr %.3f", dpr); if (dpr > 0) hud.setUiScale((float)dpr); }
+        nc::logf("settings: page dpr %.3f", ho ? ho->num("dpr", 0) : 0.0);
+        nc::applyPageHost(ho, haveAudio ? &audio : nullptr, haveHud ? &hud : nullptr, g_speedoMax);
         if (const nc::J* mj = part("minimap")) {
           MmCfg c; c.have = true; c.zoom = (uint32_t)mj->num("zoom", 0); c.flags = (uint32_t)mj->num("flags", 0); c.boxPx = (uint32_t)mj->num("boxPx", 0); c.trailColor = (uint32_t)mj->num("trailColor", 0); c.ghostColor = (uint32_t)mj->num("ghostColor", 0);
           c.range = mj->num("range", 0); c.speedScale = mj->num("speedScale", 0); c.x = (float)mj->num("x", -1); c.y = (float)mj->num("y", -1); c.scale = (float)mj->num("scale", 1);
@@ -1500,29 +1556,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     if (haveHud) hud.setPixelDensity(platDensity(hwnd));
 #endif
     if (g_w < 2 || g_h < 2) { pump(); if (sharedMatch) nc::matchOp(QC_MATCH_CLOCK, nc::inputSeconds(nc::qpcNow())); nc::sleepMs(10); continue; }
-    if (hostFrameCap) {
-      const int fps = hostFrameCap->exchange(-1);
-      if (fps >= 0) {
-        pm = fps == 0 ? nc::PresentMode::Fifo : nc::PresentMode::Immediate;
-        capFps = fps;
-      }
-    }
-    const bool resized = g_resized;
-    g_resized = false;
-    if (resized || pm != sc.requested) {
-      const int64_t buildStarted = resized && host ? nc::qpcNow() : 0;
-      if (buildStarted) {
-        if (!resizeStarted) resizeStarted = buildStarted;
-        nc::logf("resize: native view %ux%u -> %dx%d", sc.w, sc.h, g_w, g_h);
-      }
-      nc::buildSwapchain(c, sc, g_w, g_h, pm, rp);
-      if (buildStarted) nc::logf("resize: swapchain rebuilt in %.1f ms", 1000.0 * (nc::qpcNow() - buildStarted) / freq);
-      if (resized && g_input.captured()) { g_input.setCapture(false); syncCapture(); }
-    }
-    if (capFps > 0) {   // spin the last 2 ms: Sleep granularity is not enough at 240 fps
-      const int64_t target = (int64_t)((double)freq / capFps);
-      for (;;) { const int64_t dt = nc::qpcNow() - last; if (dt >= target || g_quit) break; if ((target - dt) * 1000 > 2 * freq) nc::sleepMs(1); }
-    }
+    paceFrame();
     if (g_quit) break;
     NC_CK(vkWaitForFences(c.dev, 1, &fence, VK_TRUE, UINT64_MAX));
     if (hostStop && hostStop->load()) break;
@@ -1539,9 +1573,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       }
     }
     mmQueryValid = false;
-    uint32_t idx; VkResult ar = vkAcquireNextImageKHR(c.dev, sc.sc, UINT64_MAX, acq, VK_NULL_HANDLE, &idx);
-    if (ar == VK_ERROR_OUT_OF_DATE_KHR) { nc::buildSwapchain(c, sc, g_w, g_h, pm, rp); continue; }
-    if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) nc::fatal("acquire: %d", (int)ar);
+    uint32_t idx; if (!acquireFrame(idx)) continue;
     const int64_t acquiredAt = nc::qpcNow();
     const double ft = double(acquiredAt - last) / freq;
     last = acquiredAt;
@@ -1991,28 +2023,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     vkResetCommandBuffer(cb, 0); VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; vkBeginCommandBuffer(cb, &bi);
     vkCmdResetQueryPool(cb, qpool, 0, 4); vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool, 0);
     bool poseReady = false;
-    // r_renderScale / r_gamma / r_contrast: only away from the defaults is the scene drawn offscreen
-    frameOcclusion=haveWorld?qrazyOcclusion.load():0;
-    const bool wantAa = g_set->antialias != 0;
-    const bool msOcclusion = frameOcclusion && wantAa && aaSamples != VK_SAMPLE_COUNT_1_BIT;
-    auto& post=msOcclusion?aoMsPost:frameOcclusion?aoPost:regularPost;
-    const bool usePost = haveWorld && (frameOcclusion || qrazyImageStrength.load() != 0 || g_set->renderScale != 1 || g_set->gamma != 1 || g_set->contrast != 1);
-    int rw = sc.w, rh = sc.h;
-    if (usePost) {
-      const double s = std::clamp(g_set->renderScale, 0.1, 2.0); const int cap = (int)c.props.limits.maxImageDimension2D;
-      rw = std::clamp((int)lround(sc.w * s), 1, cap); rh = std::clamp((int)lround(sc.h * s), 1, cap);
-      if (rw != post.w || rh != post.h) post.resize(c, rp, rw, rh);
-    }
-    const VkSampleCountFlagBits samples = haveWorld && wantAa ? aaSamples : VK_SAMPLE_COUNT_1_BIT;
-    const bool useAa = samples != VK_SAMPLE_COUNT_1_BIT;
-    if (haveWorld) {   // rebuilt only when the setting, the size or the image resolved into changes
-      const VkRenderPass scenePass = msOcclusion ? aaAoScenePass : aaScenePass;
-      aa.update(c, scenePass, samples, rw, rh, usePost ? &post.color.view : sc.views.data(), usePost ? 1 : sc.views.size(), usePost ? (uint64_t(msOcclusion ? 2 : 1) << 32) | post.generation : sc.generation, msOcclusion);
-      if (msOcclusion) post.bindDepth(c, aa.depth, aa.generation);
-      world.setSceneSamples(scenePass, samples);
-      if (aaLogged != (wantAa ? 1 : 0)) { aaLogged = wantAa ? 1 : 0; nc::logf("anti-aliasing: %s, %d sample(s)%s", wantAa ? "on" : "off", (int)samples, wantAa && !useAa ? " (this GPU has no multisampling)" : ""); }
-    }
-    const VkFramebuffer sceneFb = useAa ? aa.fbs[usePost ? 0 : idx] : usePost ? post.fb : sc.fbs[idx];
+    const SceneTarget target = beginScene(haveWorld ? &world : nullptr, *g_set, idx);
     std::function<void(VkCommandBuffer)> overlay;
     const auto drawHud = [&](VkCommandBuffer b) {
       float box[4];
@@ -2137,6 +2148,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           nc::HudNumbers hn;
           liveNumbers(hn);
           hn.fps = g_set->showFps != 0 ? shownFps : -1;
+          hn.hideVitals = followN == 0;
           hud.prepare(cb, sc.w, sc.h, hn);
           overlay = [&drawHud](VkCommandBuffer b) { drawHud(b); };
         }
@@ -2188,15 +2200,13 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           world.setGunGlow(glow, ta);
           world.spinViewRotors(cameraDelta, held, firing, attack ? 1 : 0);
         }
-        world.record(cb, sceneFb, rw, rh, cam, t, poseBytes.data(), nPoses, usePost || useAa ? nullptr : overlay);
+        world.record(cb, target.fb, target.rw, target.rh, cam, t, poseBytes.data(), nPoses, target.usePost || target.useAa ? nullptr : overlay);
       }
-      else world.record(cb, sceneFb, rw, rh, cam, t);
-      if (usePost) post.record(cb, rp, sc.fbs[idx], sc.w, sc.h, g_set->gamma, g_set->contrast, overlay);
-      else if (useAa && overlay) nc::recordOverlayPass(cb, aaOverlayPass, sc.fbs[idx], sc.w, sc.h, overlay);
+      else world.record(cb, target.fb, target.rw, target.rh, cam, t);
+      endScene(target, *g_set, idx, overlay);
     } else {
-      VkClearValue cv[2]; const float k = optRunway ? 0.12f : 0.15f + 0.1f * (float)((frames / 30) & 1); cv[0].color = optRunway ? VkClearColorValue{{0.12f, 0.14f, 0.18f, 1}} : VkClearColorValue{{k, 0.05f, 0.1f, 1}};   // no world: a steady dark colour for the runway (not drawn yet), the diagnostic flash otherwise cv[1].depthStencil = {1.0f, 0};
-      VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO}; rb.renderPass = rp; rb.framebuffer = sc.fbs[idx]; rb.renderArea = {{0, 0}, {(uint32_t)sc.w, (uint32_t)sc.h}}; rb.clearValueCount = 2; rb.pClearValues = cv;
-      vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE); vkCmdEndRenderPass(cb);
+      const float k = optRunway ? 0.12f : 0.15f + 0.1f * (float)((frames / 30) & 1);   // no world: a steady dark colour for the runway (not drawn yet), the diagnostic flash otherwise
+      clearFrame(idx, optRunway ? VkClearColorValue{{0.12f, 0.14f, 0.18f, 1}} : VkClearColorValue{{k, 0.05f, 0.1f, 1}}, nullptr);
     }
     const bool captureShot = !optShot.empty() && frames == optShotFrame;
     if (captureShot || captureMenuFrame) {   // copy the finished image out of the swapchain (it is in PRESENT_SRC after the screen pass)
@@ -2208,16 +2218,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       shotPending = captureShot;
     }
     vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, 1); qValid = true;
-    vkEndCommandBuffer(cb);
-    VkPipelineStageFlags wait = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT; VkSubmitInfo sub = {VK_STRUCTURE_TYPE_SUBMIT_INFO}; sub.waitSemaphoreCount = 1; sub.pWaitSemaphores = &acq; sub.pWaitDstStageMask = &wait;
-    sub.commandBufferCount = 1; sub.pCommandBuffers = &cb; sub.signalSemaphoreCount = 1; sub.pSignalSemaphores = &sc.done[idx]; 
-    NC_CK(vkResetFences(c.dev, 1, &fence));
-    if (latency.active()) latency.submit();
-    NC_CK(vkQueueSubmit(c.queue, 1, &sub, fence));
-    VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR}; pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &sc.done[idx]; pi.swapchainCount = 1; pi.pSwapchains = &sc.sc; pi.pImageIndices = &idx;
-    VkResult pr = vkQueuePresentKHR(c.queue, &pi);
+    const VkResult pr = submitFrame(idx, true);
     if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) {
-      ++g_presents;
       if (traceMapLoad && haveWorld) {
         const int64_t now = nc::qpcNow();
         if (previousGameplayPresent) routeIntervals.push_back((now - previousGameplayPresent) * 1000.0 / freq);
@@ -2240,10 +2242,6 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       vkFreeMemory(c.dev, shotBuf.mem, nullptr);
       shotBuf = {};
       if (g_menuRequest) g_menuRequest();
-    }
-    if (resizeStarted && (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR)) {
-      nc::logf("resize: first Vulkan present accepted after %.1f ms", 1000.0 * (nc::qpcNow() - resizeStarted) / freq);
-      resizeStarted = 0;
     }
     const int64_t presentReturned = latency.active() ? nc::qpcNow() : 0;
     if (g_pageJs) {

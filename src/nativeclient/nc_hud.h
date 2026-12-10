@@ -19,6 +19,7 @@ struct HudNumbers {
   double puLeft[8] = {};       // per drawn powerup: seconds left, infinity = no countdown
   int timerMs = -1, held = -1, speed = 0, fps = -1;
   uint32_t barOwned = 0, puCount = 0, puIndex[8] = {};
+  bool hideVitals = false;   // free fly: no vitals or weapon bar this frame; the player's layout is not changed
   int weaponInHand = 0, selected = 0, weaponState = 0; double cooldownMs = 0;   // the sim's weapon state: the weapon id drawn now, the wanted one, 0 ready / 1 firing / 2 dropping / 3 raising, ms to ready
 };
 
