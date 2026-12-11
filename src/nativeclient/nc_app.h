@@ -61,5 +61,10 @@ bool appReplayHand();
 void appReplayPointer(int phase, double x, double y);  // 0 move, 1 down, 2 up
 void appReplayKey(int action, double seekBy = 0);
 void appReplayTextKey(int scan, bool down, bool repeat);   // the console key, and every key while appTyping()
+// A key (platform scan code), mouse button (1000 + DOM button) or wheel notch (1100 up, 1101 down) the replay has no use for: goes to the page.
+// True: taken (false while a text box is open, or for a release whose press the page never got).
+bool appReplayPageKey(int code, bool down, bool repeat);
+void appReplayReleasePageKeys();   // focus lost
+void appReplayText(int id, bool team);   // the page's {op:'text'}
 void appReplaySettings(int id, std::string settings);   // the page's settings while a replay is open
 void appReplayLog(int id, std::string json);   // {log:[[view,op,...]]} for the replay's console

@@ -1,6 +1,18 @@
 {
   "releases": [
     {
+      "version": "0.8.6",
+      "date": "2026-12-11",
+      "added": [
+        "Windows and Linux: Chat now shows while you watch a replay."
+      ],
+      "changed": [],
+      "fixed": [
+        "Windows and Linux: Chat and vote keys (F1/F2) now work while watching a replay, and fast typing is no longer lost.",
+        "Windows and Linux: Server messages now arrive and show right away while you watch a replay."
+      ]
+    },
+    {
       "version": "0.8.5",
       "date": "2026-12-10",
       "added": [

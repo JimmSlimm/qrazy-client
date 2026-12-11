@@ -144,12 +144,30 @@ static LRESULT CALLBACK NativeViewProc(HWND h,UINT m,WPARAM w,LPARAM l){
     if (m == WM_KEYDOWN || m == WM_KEYUP || m == WM_SYSKEYDOWN || m == WM_SYSKEYUP) {
       const int scan = (int)(((l >> 16) & 0xFF) | (((l >> 24) & 1) ? 0x100 : 0));
       const bool down = m == WM_KEYDOWN || m == WM_SYSKEYDOWN;
+      const bool system = (m == WM_SYSKEYDOWN) && (w == VK_RETURN || w == VK_F4 || w == VK_TAB || w == VK_SPACE || w == VK_ESCAPE);
+      const bool used = down && (scan == 0x29 || (m == WM_KEYDOWN && (w == VK_SPACE || w == VK_UP || w == VK_DOWN || w == 'K' || w == 'L' ||
+          w == VK_ESCAPE || w == VK_LEFT || w == VK_RIGHT || w == VK_HOME || w == VK_END)));
+      const int code = w == VK_PAUSE ? 0x245 : w == VK_NUMLOCK ? 0x45 : scan;   // window messages swap these two against raw input
+      if (!used && !system && appReplayPageKey(code, down, down && (l & (1L << 30)))) {
+        if (m == WM_KEYDOWN || m == WM_KEYUP || w == VK_F10) return 0;   // F10 would start the system menu mode
+        return DefWindowProcW(h,m,w,l);
+      }
       if (appTyping() || scan == 0x29) {
         appReplayTextKey(scan, down, down && (l & (1L << 30)));
         if (m == WM_KEYDOWN || m == WM_KEYUP) return 0;
         return DefWindowProcW(h,m,w,l);
       }
     }
+    if (m == WM_RBUTTONDOWN || m == WM_RBUTTONUP) { appReplayPageKey(1002, m == WM_RBUTTONDOWN, false); return 0; }
+    if (m == WM_MBUTTONDOWN || m == WM_MBUTTONUP) { appReplayPageKey(1001, m == WM_MBUTTONDOWN, false); return 0; }
+    if (m == WM_XBUTTONDOWN || m == WM_XBUTTONUP) { appReplayPageKey(GET_XBUTTON_WPARAM(w) == XBUTTON1 ? 1003 : 1004, m == WM_XBUTTONDOWN, false); return TRUE; }
+    if (m == WM_MOUSEWHEEL) {
+      static int remainder = 0;
+      for (remainder += GET_WHEEL_DELTA_WPARAM(w); remainder >= WHEEL_DELTA || remainder <= -WHEEL_DELTA; remainder += remainder > 0 ? -WHEEL_DELTA : WHEEL_DELTA)
+        appReplayPageKey(remainder > 0 ? 1100 : 1101, true, false);
+      return 0;
+    }
+    if (m == WM_KILLFOCUS) appReplayReleasePageKeys();
     if (m == WM_KEYDOWN && !(l & (1L << 30))) {
       switch (w) {
         case VK_SPACE: appReplayKey(TEXT_REPLAY_PLAY); break;
@@ -165,8 +183,8 @@ static LRESULT CALLBACK NativeViewProc(HWND h,UINT m,WPARAM w,LPARAM l){
       }
       return 0;
     }
-    if (m == WM_CHAR) { tc_text_unit(static_cast<unsigned>(w)); return 0; }
-    return DefWindowProcW(h,m,w,l);
+    if (m != WM_CHAR && m != WM_IME_SETCONTEXT && m != WM_IME_STARTCOMPOSITION && m != WM_IME_ENDCOMPOSITION && m != WM_IME_COMPOSITION)
+      return DefWindowProcW(h,m,w,l);   // text and IME messages: the handlers below
   }
   if(m==WM_LBUTTONDOWN){   /* a clickable element first (map info, race panel, race invite), else the open chat box / console log (selection) */
     char url[1024]="";int element=0,index=0;const int r=tc_click(x,y,&element,&index,url,sizeof url);
@@ -1348,6 +1366,7 @@ int Run(HINSTANCE instance,void* sandbox) {
           if (request.operation == Operation::Settings) { appReplaySettings(request.id, std::move(request.open.settings)); continue; }
           if (request.operation == Operation::Log) { appReplayLog(request.id, entry.second); continue; }
           if (request.operation == Operation::Close) { appCloseReplay(request.id); continue; }
+          if (request.operation == Operation::Text) { appReplayText(request.id, request.team); continue; }
           nc::FileSource files;
           std::string reason;
           if (!QrazyNativeReplay::Mount(request,
@@ -1389,7 +1408,7 @@ int Run(HINSTANCE instance,void* sandbox) {
             if(MessageBoxW(hwnd,wide.c_str(),L"Qrazy",MB_YESNO|MB_ICONERROR|MB_SETFOREGROUND)==IDYES){tc_log("native view failed: RELOAD chosen");client->Host([](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->ReloadIgnoreCache();});}}}}
         {std::vector<std::pair<int,int>> clicks;{std::lock_guard<std::mutex> click_lock(native_click_mutex);clicks.swap(native_clicks);}if(!clicks.empty()&&tc_on)client->Host([clicks=std::move(clicks)](CefRefPtr<CefBrowserHost> host){for(const auto& c:clicks){if(c.first==1000){SendNativeShortcut(host,false,true);SendNativeShortcut(host,false,false);}else host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(NativeClickScript(c.first,c.second),"qrazy-native-click",0);}});}
         {std::vector<std::string> scripts;{std::lock_guard<std::mutex> js_lock(native_js_mutex);scripts.swap(native_js);}if(!scripts.empty())client->Host([scripts=std::move(scripts)](CefRefPtr<CefBrowserHost> host){for(const auto& js:scripts){if(js=="\x01tab-down"||js=="\x01tab-up"){const bool down=js=="\x01tab-down";static bool tab_is_down=false;if(down&&tab_is_down)continue;/* a held Tab repeats as fresh downs: each one re-focused the page and the game closed the board on that focus change */tab_is_down=down;if(down)host->SetFocus(true);SendNativeShortcut(host,true,down);}else host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(js,"qrazy-native-text",0);}});}
-        if(native_child&&(tc_on||native_replay_view)){static bool was_typing=false;const bool typing_now=!native_replay_view&&tc_typing();   /* the native view holds the keyboard focus the whole time it is shown (WM_CHAR and the IME go to it, so fast typing right after the opener is not lost) */
+        if(native_child&&(tc_on||native_replay_view)){static bool was_typing=false;const bool typing_now=tc_typing();   /* the native view holds the keyboard focus the whole time it is shown (WM_CHAR and the IME go to it, so fast typing right after the opener is not lost) */
           if(Focused()&&GetFocus()!=native_child)SetFocus(native_child);
           was_typing=typing_now;
           if(typing_now&&tc_text_composing()){float r[4];if(tc_caret_rect(r)){if(HIMC imc=ImmGetContext(native_child)){COMPOSITIONFORM cf{};cf.dwStyle=CFS_POINT;cf.ptCurrentPos={static_cast<LONG>(r[0]),static_cast<LONG>(r[1])};ImmSetCompositionWindow(imc,&cf);CANDIDATEFORM cd{};cd.dwIndex=0;cd.dwStyle=CFS_CANDIDATEPOS;cd.ptCurrentPos={static_cast<LONG>(r[0]),static_cast<LONG>(r[1]+r[3])};ImmSetCandidateWindow(imc,&cd);ImmReleaseContext(native_child,imc);}}}}

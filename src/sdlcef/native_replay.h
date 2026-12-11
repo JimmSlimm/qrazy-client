@@ -15,7 +15,8 @@ namespace QrazyNativeReplay {
 inline constexpr int MessageLimit = 16 * 1024 * 1024;
 
 struct Request {
-  enum class Operation { Open, Clock, Close, Log, Settings } operation = Operation::Close;
+  enum class Operation { Open, Clock, Close, Log, Settings, Text } operation = Operation::Close;
+  bool team = false;
   int id = 0;
   nc::ReplayOpen open;
   nc::ReplayClock clock;
@@ -43,6 +44,12 @@ inline bool Parse(const std::string& json, nc::ReplayClock::Clock::time_point re
   out.id = object->GetInt("id");
   const std::string op = object->GetString("op");
   if (op == "close") return true;
+  if (op == "text") {   // the page answers a chat bind: open the text field
+    out.operation = Request::Operation::Text;
+    const std::string mode = object->GetString("mode");
+    out.team = mode == "team";
+    return out.team || mode == "chat";
+  }
   if (op == "log") { out.operation = Request::Operation::Log; return true; }   // the console's lines; the client reads the message itself
   if (op == "settings") {   // the same object as the open message's "settings"
     out.operation = Request::Operation::Settings;

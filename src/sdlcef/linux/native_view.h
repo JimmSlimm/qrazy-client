@@ -177,6 +177,10 @@ class View {
       appCloseReplay(request.id);
       return;
     }
+    if (request.operation == Operation::Text) {
+      appReplayText(request.id, request.team);
+      return;
+    }
     nc::FileSource files;
     std::string reason;
     if (!QrazyNativeReplay::Mount(request,
@@ -322,6 +326,23 @@ class View {
         appReplayPointer(event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? 1 : 2,
                          event.button.x * scale, event.button.y * scale);
       if (event.type == SDL_EVENT_TEXT_INPUT || event.type == SDL_EVENT_TEXT_EDITING) appOnSdlEvent(event);
+      if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) appReplayReleasePageKeys();
+      if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+          event.button.button > SDL_BUTTON_LEFT && event.button.button <= SDL_BUTTON_X2)   // SDL 2..5 = DOM 1..4
+        appReplayPageKey(999 + event.button.button, event.type == SDL_EVENT_MOUSE_BUTTON_DOWN, false);
+      if (event.type == SDL_EVENT_MOUSE_WHEEL) {
+        const int notches = event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -event.wheel.integer_y : event.wheel.integer_y;
+        for (int i = 0; i < std::abs(notches) && i < 8; ++i) appReplayPageKey(notches > 0 ? 1100 : 1101, true, false);
+      }
+      if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) {
+        const auto scan = event.key.scancode;
+        const bool down = event.type == SDL_EVENT_KEY_DOWN;
+        const bool used = down && (scan == SDL_SCANCODE_GRAVE || scan == SDL_SCANCODE_SPACE || scan == SDL_SCANCODE_UP ||
+            scan == SDL_SCANCODE_DOWN || scan == SDL_SCANCODE_K || scan == SDL_SCANCODE_L || scan == SDL_SCANCODE_ESCAPE ||
+            scan == SDL_SCANCODE_LEFT || scan == SDL_SCANCODE_RIGHT || scan == SDL_SCANCODE_HOME || scan == SDL_SCANCODE_END);
+        const bool system = down && (event.key.mod & SDL_KMOD_ALT) && (scan == SDL_SCANCODE_F4 || scan == SDL_SCANCODE_TAB);
+        if (!used && !system && appReplayPageKey(scan, down, event.key.repeat)) return;
+      }
       if ((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) &&
           (appTyping() || event.key.scancode == SDL_SCANCODE_GRAVE)) {
         appReplayTextKey(event.key.scancode, event.type == SDL_EVENT_KEY_DOWN, event.key.repeat);

@@ -1,6 +1,8 @@
 #include "image_strength.h"
 #include <array>
+#include <bitset>
 #include <chrono>
+#include <ctime>
 #include <cstddef>
 #include <iomanip>
 #include <sstream>
@@ -93,6 +95,16 @@ static double optFov = 0; static std::vector<std::pair<std::string, std::vector<
 struct PageMessage { std::string json; int64_t receivedAt; };
 static std::mutex g_opMu; static std::vector<PageMessage> g_ops; void appSimOp(const std::string& json) { std::lock_guard<std::mutex> g(g_opMu); if (g_ops.size() < 256) g_ops.push_back({json, nc::qpcNow()}); }   // the page's ops for the running sim (respawn, mode, cmd ...), any thread; applied before the next tick
 static bool g_pagePaused = false;   // the page's real pause (the /pause hold, "paused" in the hud message): the sim stops and HUD element 13 shows; a text box open alone is not this
+// One timestamped log line per stall the player may have felt, at most 5 a second.
+static void hitchLog(const char* what, double ms) {
+  static time_t second = 0; static int lines = 0;
+  const time_t wall = time(nullptr);
+  if (wall != second) { second = wall; lines = 0; }
+  if (++lines > 5) return;
+  char at[16] = ""; if (const tm* local = localtime(&wall)) strftime(at, sizeof at, "%H:%M:%S", local);
+  nc::logf("hitch %s %s %.1f ms", at, what, ms);
+}
+static bool traceHitches = false;
 static bool optBench = false;   // --bench: percentiles of the frame interval, CPU and GPU time at exit
 static std::string optShot; static int optShotFrame = 30;
 static void (*g_menuRequest)() = nullptr;
@@ -268,6 +280,15 @@ bool appTextInputWanted() { return nc::tf::state() != 0; }   // the host calls S
 struct Plat { NativeWindow win = nullptr; void* aux = nullptr; void* instance = nullptr; };
 static void platProcess() {}
 static NativeWindow g_platWin = nullptr;
+// A short hole in mouse motion while it was moving on both sides of it (a longer one is the hand stopping).
+static void hitchMouse(const SDL_Event& e) {
+  static uint64_t last = 0; static float lastSize = 0;
+  if (e.type != SDL_EVENT_MOUSE_MOTION) return;
+  const float size = SDL_fabsf(e.motion.xrel) + SDL_fabsf(e.motion.yrel);
+  const double gap = last && e.motion.timestamp > last ? (e.motion.timestamp - last) / 1e6 : 0;
+  if (gap > 16 && gap < 60 && size >= 4 && lastSize >= 4) hitchLog("mouse gap", gap);
+  last = e.motion.timestamp; lastSize = size;
+}
 static void platPointer(const SDL_Event& e) {   // the pointer on the open chat box / console (the log view): selection, wheel
   if (!g_input.typing.load() || !g_platWin) return; const float d = SDL_GetWindowPixelDensity(g_platWin); const bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
   switch (e.type) {
@@ -294,7 +315,7 @@ static void platAttachInput(const Plat& p, NativeWindow host, const std::atomic<
   else g_input.attachSdl(p.win, [window = p.win] { return (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0; }, true);
 }
 static void platPump(NativeWindow host) {
-  if (host) { static thread_local std::vector<SDL_Event> q; q.clear(); { std::lock_guard<std::mutex> g(g_evMu); q.swap(g_evQueue); } for (const SDL_Event& e : q) { platPointer(e); g_input.onSdlEvent(e); } return; }
+  if (host) { static thread_local std::vector<SDL_Event> q; q.clear(); { std::lock_guard<std::mutex> g(g_evMu); q.swap(g_evQueue); } for (const SDL_Event& e : q) { platPointer(e); g_input.onSdlEvent(e); if (traceHitches && g_input.captureWanted()) hitchMouse(e); } return; }
   SDL_Event e; while (SDL_PollEvent(&e)) {
     if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) g_quit = true;
     else if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED && optSim) (!optHidden && (g_input.setCapture(!g_input.mouseFree()), true));
@@ -327,7 +348,7 @@ static std::string readText(const std::string& path) {
 
 namespace {
 struct ReplayMessage {
-  enum class Kind { Open, Clock, Close, Pointer, Key, TextKey, Log, Settings } kind;
+  enum class Kind { Open, Clock, Close, Pointer, Key, TextKey, Log, Settings, PageKey, Text } kind;
   int id;
   nc::ReplayOpen open;
   nc::ReplayClock clock;
@@ -340,10 +361,12 @@ std::mutex replayMutex;
 std::vector<ReplayMessage> replayMessages;
 std::atomic<int> replayVisibleId{0};
 std::atomic<bool> replayHand{false};
+std::bitset<1102> replayPageHeld;   // keys whose press went to the page: their release does too (under replayMutex)
 }
 void appOpenReplay(nc::ReplayOpen run, nc::FileSource files) {
   std::lock_guard<std::mutex> lock(replayMutex);
   replayMessages.clear();
+  replayPageHeld.reset();
   const int id = run.id;
   replayVisibleId = id;
   replayMessages.push_back({ReplayMessage::Kind::Open, id, std::move(run), {},
@@ -392,6 +415,27 @@ void appReplayTextKey(int scan, bool down, bool repeat) {
   const int id = replayVisibleId.load();
   if (id) replayMessages.push_back({ReplayMessage::Kind::TextKey, id, {}, {}, {}, (down ? 1 : 0) | (repeat ? 2 : 0), double(scan)});
 }
+bool appReplayPageKey(int code, bool down, bool repeat) {
+  std::lock_guard<std::mutex> lock(replayMutex);
+  const int id = replayVisibleId.load();
+  if (!id || code <= 0 || code >= int(replayPageHeld.size())) return false;
+  const bool typing = appTyping();
+  if (down ? typing : !replayPageHeld[code]) return false;
+  if (code < 1100) replayPageHeld[code] = down;   // the wheel (1100, 1101) has no release
+  replayMessages.push_back({ReplayMessage::Kind::PageKey, id, {}, {}, {}, (down ? 1 : 0) | (repeat ? 2 : 0), double(code)});
+  return !typing;
+}
+void appReplayReleasePageKeys() {
+  std::lock_guard<std::mutex> lock(replayMutex);
+  const int id = replayVisibleId.load();
+  for (int code = 0; id && code < int(replayPageHeld.size()); ++code)
+    if (replayPageHeld[code]) replayMessages.push_back({ReplayMessage::Kind::PageKey, id, {}, {}, {}, 0, double(code)});
+  replayPageHeld.reset();
+}
+void appReplayText(int id, bool team) {
+  std::lock_guard<std::mutex> lock(replayMutex);
+  if (id && id == replayVisibleId.load()) replayMessages.push_back({ReplayMessage::Kind::Text, id, {}, {}, {}, team ? 1 : 0});
+}
 void appReplaySettings(int id, std::string json) {
   std::lock_guard<std::mutex> lock(replayMutex);
   if (replayVisibleId.load()) replayMessages.push_back({ReplayMessage::Kind::Settings, id, {}, {}, {}, 0, 0, 0, std::move(json)});
@@ -403,6 +447,7 @@ void appReplayLog(int id, std::string json) {
 
 int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* hostVisible, const std::atomic<bool>* hostStop, std::atomic<int>* hostFrameCap) {
   resetMatchOptions(); g_started = false; g_hudFeed = false; g_hudReady = false; g_audioFeed = false;
+  traceHitches = getenv("QRAZY_TRACE_HITCHES") != nullptr;
   optBench = getenv("QRAZY_NC_BENCH") != nullptr;   // also available to the embedded client
   g_deferTextJs = false; g_deferredTextCount = 0; g_watchPaused = false;
   bool pageHudFeed = false, pageAudioFeed = false;
@@ -557,7 +602,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     const uint32_t before = nc::tf::state(); const uint32_t r = nc::tf::key(k, mods, down, id); textSync(before); return r; };
   VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO}; cai.commandPool = c.pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
   VkCommandBuffer cb; NC_CK(vkAllocateCommandBuffers(c.dev, &cai, &cb));
-  VkQueryPool qpool; { VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = 4; NC_CK(vkCreateQueryPool(c.dev, &qi, nullptr, &qpool)); }
+  VkQueryPool qpool = VK_NULL_HANDLE; if (optBench) { VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = 4; NC_CK(vkCreateQueryPool(c.dev, &qi, nullptr, &qpool)); }
   bool qValid = false, mmQueryValid = false;
   std::vector<double> benchInterval, benchCpu, benchGpu, benchMinimapCpu, benchMinimapGpu;
   uint64_t benchMinimapAllocs = 0;
@@ -1236,187 +1281,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     }
     return pr;
   };
-  while (!g_quit && (!maxFrames || frames < maxFrames) && !(hostStop && hostStop->load())) {
-    if (host) {
-      { std::lock_guard<std::mutex> lock(replayMutex); replayBatch.swap(replayMessages); }
-      for (auto& message : replayBatch) {
-        if (message.kind == ReplayMessage::Kind::Open) {
-          if (!replay) replay = std::make_unique<nc::ReplayView>();
-          if (replayId) replayState(replayId, "ended");
-          replayId = message.id;
-          replayReady = replayDrag = false;
-          replayTime = 0;
-          replayHand = false;
-          replayTicks = 0;
-          replayProgress = 0;
-          g_input.setCapture(false);
-          soundMute(false);
-          std::string reason;
-          bool opened = false;
-          try {
-            opened = replay->open(c, rp, *message.files, message.open, optFonts, optHudAssets, platDensity(hwnd), reason);
-            if (opened) replay->prepareWorld(aaScenePass, aaSamples);   // during the load, not in the first frame
-          } catch (const std::exception& e) {
-            reason = e.what();
-          }
-          if (!opened) {
-            replayState(replayId, "refused", ",reason:" + nc::jsonQuote(reason));
-            clearReplay();
-          }
-        } else if (replayId && (!message.id || message.id == replayId)) {
-          if (message.kind == ReplayMessage::Kind::Clock)
-            replay->session().clock(message.id, std::move(message.clock));
-          else if (message.kind == ReplayMessage::Kind::Close) {
-            if (!message.id) replayState(replayId, "ended");
-            clearReplay();
-          } else if (message.kind == ReplayMessage::Kind::Pointer) {
-            double fraction;
-            const int index = replay->hit(message.x, message.y, fraction);
-            replayHand = index >= 0;
-            const auto time = nc::ReplayClock::Clock::now();
-            if (message.action == 1) {
-              replayDrag = index == TEXT_REPLAY_TIMELINE;
-              lastDrag = time;
-              replayClick(index < 0 ? TEXT_REPLAY_PLAY : index, fraction);
-            } else if (message.action == 2) replayDrag = false;
-            else if (replayDrag && index == TEXT_REPLAY_TIMELINE &&
-                     time - lastDrag >= std::chrono::milliseconds(34)) {
-              replayClick(index, fraction);
-              lastDrag = time;
-            }
-          } else if (message.kind == ReplayMessage::Kind::TextKey) {
-            nc::CoreDispatchScope dispatch(replay->session().core().dispatch());
-            const uint32_t before = nc::tf::state();
-            g_input.replayTextKey(int(message.x), (message.action & 1) != 0, (message.action & 2) != 0);
-            textSync(before);
-          } else if (message.kind == ReplayMessage::Kind::Settings) {
-            replay->applySettings(message.log);
-          } else if (message.kind == ReplayMessage::Kind::Log) {
-            nc::J parsed;
-            if (nc::parseJson(message.log, parsed)) replay->log(parsed);
-          } else if (message.kind == ReplayMessage::Kind::Key) {
-            const double duration = replay->session().info().duration;
-            const double fraction = message.x == -1e9 ? 0 : message.x == 1e9 ? 1 :
-                                    duration > 0 ? (replayTime + message.x * replay->session().pageClock().seek) / duration : 0;
-            replayClick(message.action, fraction);
-          }
-        }
-      }
-      replayBatch.clear();
-    }
-    if (replayId) {
-      const auto now = nc::ReplayClock::Clock::now();
-      {   // typed characters / IME text and the field's own tick
-        nc::CoreDispatchScope dispatch(replay->session().core().dispatch());
-        const int64_t tick = nc::qpcNow();
-        const double dt = replayTextAt ? double(tick - replayTextAt) * 1000.0 / double(nc::qpcFrequency()) : 0.0;
-        replayTextAt = tick;
-        const uint32_t before = nc::tf::state(); nc::tf::frame(std::min(dt, 100.0)); textSync(before);
-      }
-      if (!replayReady) {
-        const int remaining = replay->prepare();
-        if (remaining < 0) {
-          replayState(replayId, "refused", ",reason:'Could not prepare the replay.'");
-          clearReplay();
-          continue;
-        }
-        if (!replayTicks) replayTicks = remaining + 512;
-        if (remaining == 0) {
-          replayReady = true;
-          const auto& info = replay->session().info();
-          char fields[320];
-          snprintf(fields, sizeof fields,
-                   ",finished:%s,running:%s,elapsed:%.17g,rows:%d,duration:%.17g,suggestedStart:%.17g%s",
-                   info.finished ? "true" : "false", info.running ? "true" : "false",
-                   info.elapsed, info.rows, info.duration, info.suggestedStart,
-                   replay->session().track() ? ",track:true" : "");
-          replayState(replayId, "ready", std::string(fields) + ",consoleLog:1,liveSettings:1");   // the page may send ops "log" and "settings"
-        } else {
-          replayProgress = 1.0 - double(remaining) / replayTicks;
-        }
-      }
-      platPump(host);
-      replay->setBackground(inBackground());
-      int pw = 0, ph = 0;
-      platSize(hwnd, pw, ph);
-      if (!hostVisible->load() || pw < 2 || ph < 2) { nc::sleepMs(4); continue; }
-      reclaimSurface();
-      if (pw != g_w || ph != g_h) { g_w = pw; g_h = ph; g_resized = true; }
-#if !NC_WIN
-      replay->setPixelDensity(platDensity(hwnd));
-#endif
-      paceFrame();
-      if (g_quit) break;
-      NC_CK(vkWaitForFences(c.dev, 1, &fence, VK_TRUE, UINT64_MAX));
-      replay->refreshPicmip();
-      uint32_t image = 0;
-      if (!acquireFrame(image)) continue;
-      last = nc::qpcNow();
-      vkResetCommandBuffer(cb, 0);
-      VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-      NC_CK(vkBeginCommandBuffer(cb, &begin));
-      bool drawn = false;
-      const auto replayHud = [&](VkCommandBuffer b) { replay->drawHud(b, sc.w, sc.h); };
-      try {
-        drawn = replay->update(cb, sc.w, sc.h, now, replayTime);
-        if (drawn) {
-          nc::CoreDispatchScope dispatch(replay->session().core().dispatch());   // beginScene may build the replay world's pipelines
-          const QcSettings& s = *replay->settings();
-          const SceneTarget target = beginScene(&replay->world(), s, image);
-          replay->record(cb, target.fb, target.rw, target.rh, target.usePost || target.useAa ? std::function<void(VkCommandBuffer)>() : replayHud);
-          endScene(target, s, image, replayHud);
-        } else replay->prepareLoading(cb, sc.w, sc.h, replayProgress);
-      } catch (const std::exception& e) {
-        NC_CK(vkResetCommandBuffer(cb, 0));
-        NC_CK(vkBeginCommandBuffer(cb, &begin));
-        if (replayReady) replayState(replayId, "ended");
-        else replayState(replayId, "refused", ",reason:" + nc::jsonQuote(e.what()));
-        clearReplay();
-        drawn = false;
-      }
-      if (!drawn) clearFrame(image, {{0.04f, 0.07f, 0.09f, 1}}, replayId ? std::function<void(VkCommandBuffer)>(replayHud) : nullptr);
-      const VkResult presented = submitFrame(image, false);
-      if (presented == VK_ERROR_OUT_OF_DATE_KHR) g_resized = true;
-      else if (presented != VK_SUCCESS && presented != VK_SUBOPTIMAL_KHR) nc::fatal("present: %d", (int)presented);
-      continue;
-    }
-    if (latency.active()) latency.begin(ticksRun);
-    if (host && g_input.tabEdge) { const int edge = g_input.tabEdge; g_input.tabEdge = 0; for (int step = 0, steps = edge == 3 ? 2 : 1; step < steps; ++step) { const bool down = edge == 3 ? step == 0 : edge == 1; tabHeld = down; if (sharedMatch) nc::matchOp(QC_MATCH_CHAT_VIEW, down ? (double)QC_HUD_CHAT_HISTORY : pageChatView); nc::logf("Tab %s (page paused %d)", down ? "down" : "up", (int)g_pagePaused); if (!down && haveHud) hud.tabSetHeld(false); if (g_tabCb) g_tabCb(down); } }   // a Tab tapped between two looks (edge 3 = down then up) still shows the board for a moment; embedded: the page owns the information data, ask it
-    if (g_boardDirty.exchange(false)) { std::string j; { std::lock_guard<std::mutex> g(g_boardMu); j = g_boardJson; } if (haveHud) { hud.tabSetJson(j, host && tabHeld); if (host && !tabHeld) hud.tabSetHeld(false); } }   // the page's JSON goes straight to the core; a late "held" after Tab-up stays hidden
-    if (g_settingsDirty.exchange(false)) {   // the player's settings from the page (qrazyNativeSettings): look, view, audio, binds
-      std::string j; { std::lock_guard<std::mutex> g(g_pageMu); j = g_settingsJson; } nc::J r;
-      const int previousPicmip = (int)g_set->picmip;
-      const bool accepted = coreSettings(j);
-      if (accepted && haveWorld && (int)g_set->picmip != previousPicmip)
-        world.setPicmip((int)g_set->picmip);
-      if (accepted && nc::parseJson(j, r) && r.t == nc::J::Obj) {
-        auto flag = [](const nc::J* o, const char* k) { const nc::J* v = o ? o->get(k) : nullptr; return v && v->t == nc::J::Bool && v->b; };
-        const nc::J* ho = r.get("host");   // what only the page can work out
-        const auto part = [&](const char* k) { const nc::J* v = ho ? ho->get(k) : nullptr; return v && v->t == nc::J::Obj ? v : nullptr; };
-        nc::logf("settings: page dpr %.3f", ho ? ho->num("dpr", 0) : 0.0);
-        nc::applyPageHost(ho, haveAudio ? &audio : nullptr, haveHud ? &hud : nullptr, g_speedoMax);
-        if (const nc::J* mj = part("minimap")) {
-          MmCfg c; c.have = true; c.zoom = (uint32_t)mj->num("zoom", 0); c.flags = (uint32_t)mj->num("flags", 0); c.boxPx = (uint32_t)mj->num("boxPx", 0); c.trailColor = (uint32_t)mj->num("trailColor", 0); c.ghostColor = (uint32_t)mj->num("ghostColor", 0);
-          c.range = mj->num("range", 0); c.speedScale = mj->num("speedScale", 0); c.x = (float)mj->num("x", -1); c.y = (float)mj->num("y", -1); c.scale = (float)mj->num("scale", 1);
-          { std::lock_guard<std::mutex> lk(g_mmMu); g_mm = c; }
-        }
-        if (const nc::J* os = part("ownShadow")) { g_ownShadow[0] = os->num("scaleX", 0); g_ownShadow[1] = os->num("scaleZ", 0); }
-        if (const nc::J* cg = part("cgaz")) { g_cgazOn = flag(cg, "on"); g_cgazY = cg->num("ypos", -1); }
-        if (ho) if (const nc::J* tr = ho->get("showTriggers")) if (tr->t == nc::J::Bool) { if (tr->b != g_showTriggers) nc::logf("settings from the page: trigger overlay %s", tr->b ? "on" : "off"); g_showTriggers = tr->b; if (haveWorld) world.showTriggerOverlay(optShowTriggers || g_showTriggers); }
-        if (haveHud) if (const nc::J* b = r.get("binds")) if (b->t == nc::J::Obj) {   // the page's "Unpause with "P" key" line (main.js updatePausedNotice, bindings.js keyName)
-          std::string hint = "Unpause with \"/pause\"";
-          for (const auto& bd : b->o) if (bd.first == "softPause" && bd.second.t == nc::J::Arr && !bd.second.a.empty() && bd.second.a[0].t == nc::J::Str) {
-            std::string k = bd.second.a[0].s; auto rep = [&](const char* from, const char* to) { size_t p = k.find(from); if (p != std::string::npos) k.replace(p, strlen(from), to); };
-            if (k.rfind("Key", 0) == 0) k.erase(0, 3); else if (k.rfind("Digit", 0) == 0) k.erase(0, 5);
-            if (k == "Mouse0") k = "Mouse 1"; else if (k == "Mouse2") k = "Mouse 2"; else if (k == "Mouse1") k = "Mouse 3";
-            rep("Control", "Ctrl "); rep("Arrow", "Arrow "); rep("WheelUp", "Wheel \xE2\x86\x91"); rep("WheelDown", "Wheel \xE2\x86\x93");
-            hint = "Unpause with \"" + k + "\" key"; break; }
-          hud.setPausedHint(hint);
-        }
-        peerOptions(followN); applyValues();
-        nc::logf("settings from the page applied");
-      } else nc::logf("settings from the page unreadable");
-    }
+  std::string replayChat;
+  const auto applyPageHud = [&] {
     if (g_hudDirty.exchange(false)) {   // chat lines and the typing line from the page (qrazyNativeHud)
       std::vector<PageMessage> msgs; { std::lock_guard<std::mutex> g(g_pageMu); msgs.swap(g_hudQueue); }
       for (const PageMessage& msg : msgs) {   // in arrival order
@@ -1507,11 +1373,233 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       }
       }
     }
+  };
+  // The longest step since the last frame report, so a long frame's log line says where the time went.
+  int64_t stepAt = nc::qpcNow(), slowTicks = 0; int stepLine = 0, slowFrom = 0, slowTo = 0;
+  const auto markStep = [&](int line) {
+    if (!traceHitches) return;
+    const int64_t at = nc::qpcNow();
+    if (at - stepAt > slowTicks) { slowTicks = at - stepAt; slowFrom = stepLine; slowTo = line; }
+    stepAt = at; stepLine = line;
+  };
+  while (!g_quit && (!maxFrames || frames < maxFrames) && !(hostStop && hostStop->load())) {
+    if (host) {
+      { std::lock_guard<std::mutex> lock(replayMutex); replayBatch.swap(replayMessages); }
+      for (auto& message : replayBatch) {
+        if (message.kind == ReplayMessage::Kind::Open) {
+          if (!replay) replay = std::make_unique<nc::ReplayView>();
+          if (replayId) replayState(replayId, "ended");
+          replayId = message.id;
+          replayReady = replayDrag = false;
+          replayTime = 0;
+          replayHand = false;
+          replayTicks = 0;
+          replayProgress = 0;
+          g_input.setCapture(false);
+          soundMute(false);
+          std::string reason;
+          bool opened = false;
+          try {
+            opened = replay->open(c, rp, *message.files, message.open, optFonts, optHudAssets, platDensity(hwnd), reason);
+            if (opened) replay->prepareWorld(aaScenePass, aaSamples);   // during the load, not in the first frame
+          } catch (const std::exception& e) {
+            reason = e.what();
+          }
+          if (!opened) {
+            replayState(replayId, "refused", ",reason:" + nc::jsonQuote(reason));
+            clearReplay();
+          }
+        } else if (replayId && (!message.id || message.id == replayId)) {
+          if (message.kind == ReplayMessage::Kind::Clock)
+            replay->session().clock(message.id, std::move(message.clock));
+          else if (message.kind == ReplayMessage::Kind::Close) {
+            if (!message.id) replayState(replayId, "ended");
+            clearReplay();
+          } else if (message.kind == ReplayMessage::Kind::Pointer) {
+            double fraction;
+            const int index = replay->hit(message.x, message.y, fraction);
+            replayHand = index >= 0;
+            const auto time = nc::ReplayClock::Clock::now();
+            if (message.action == 1) {
+              replayDrag = index == TEXT_REPLAY_TIMELINE;
+              lastDrag = time;
+              replayClick(index < 0 ? TEXT_REPLAY_PLAY : index, fraction);
+            } else if (message.action == 2) replayDrag = false;
+            else if (replayDrag && index == TEXT_REPLAY_TIMELINE &&
+                     time - lastDrag >= std::chrono::milliseconds(34)) {
+              replayClick(index, fraction);
+              lastDrag = time;
+            }
+          } else if (message.kind == ReplayMessage::Kind::TextKey) {
+            nc::CoreDispatchScope dispatch(replay->session().core().dispatch());
+            const uint32_t before = nc::tf::state();
+            g_input.replayTextKey(int(message.x), (message.action & 1) != 0, (message.action & 2) != 0);
+            textSync(before);
+          } else if (message.kind == ReplayMessage::Kind::PageKey) {
+            const int code = int(message.x);
+            const bool down = (message.action & 1) != 0, repeat = (message.action & 2) != 0;
+            if (code < 1000) g_input.replayNoteKey(code, down, repeat);
+            const char* name = g_input.domName(code);
+            if (g_pageJs && *name) {
+              char js[192];
+              snprintf(js, sizeof js, "window.qrazyNativeReplayKey&&window.qrazyNativeReplayKey({id:%d,code:'%s',down:%s,repeat:%s})",
+                       replayId, name, down ? "true" : "false", repeat ? "true" : "false");
+              g_pageJs(js);
+            }
+          } else if (message.kind == ReplayMessage::Kind::Text) {
+            nc::CoreDispatchScope dispatch(replay->session().core().dispatch());
+            const uint32_t before = nc::tf::state();
+            nc::tf::open(message.action ? TF_TEAM : TF_CHAT, 0);   // 0: the opener is the key just pressed
+            textSync(before);
+          } else if (message.kind == ReplayMessage::Kind::Settings) {
+            replay->applySettings(message.log);
+          } else if (message.kind == ReplayMessage::Kind::Log) {
+            nc::J parsed;
+            if (nc::parseJson(message.log, parsed)) replay->log(parsed);
+          } else if (message.kind == ReplayMessage::Kind::Key) {
+            const double duration = replay->session().info().duration;
+            const double fraction = message.x == -1e9 ? 0 : message.x == 1e9 ? 1 :
+                                    duration > 0 ? (replayTime + message.x * replay->session().pageClock().seek) / duration : 0;
+            replayClick(message.action, fraction);
+          }
+        }
+      }
+      replayBatch.clear();
+    }
+    markStep(__LINE__);
+    if (replayId) {
+      const auto now = nc::ReplayClock::Clock::now();
+      {   // typed characters / IME text and the field's own tick
+        nc::CoreDispatchScope dispatch(replay->session().core().dispatch());
+        const int64_t tick = nc::qpcNow();
+        const double dt = replayTextAt ? double(tick - replayTextAt) * 1000.0 / double(nc::qpcFrequency()) : 0.0;
+        replayTextAt = tick;
+        const uint32_t before = nc::tf::state(); nc::tf::frame(std::min(dt, 100.0)); textSync(before);
+      }
+      // The match behind the replay stays connected: server messages go to the page at once and its chat shows here.
+      if (sharedMatch) nc::matchOp(QC_MATCH_CLOCK, nc::inputSeconds(nc::qpcNow()));
+      if (networkMatch) netService(true); else nc::appHub().service();
+      applyPageHud();
+      if (sharedMatch) {
+        nc::matchHud(sessionHud);
+        matchChat.join(sessionHud, replayChat);
+        replay->setChat(replayChat, sessionHud.chatView == QC_HUD_CHAT_HISTORY);
+      }
+      if (!replayReady) {
+        const int remaining = replay->prepare();
+        if (remaining < 0) {
+          replayState(replayId, "refused", ",reason:'Could not prepare the replay.'");
+          clearReplay();
+          continue;
+        }
+        if (!replayTicks) replayTicks = remaining + 512;
+        if (remaining == 0) {
+          replayReady = true;
+          const auto& info = replay->session().info();
+          char fields[320];
+          snprintf(fields, sizeof fields,
+                   ",finished:%s,running:%s,elapsed:%.17g,rows:%d,duration:%.17g,suggestedStart:%.17g%s",
+                   info.finished ? "true" : "false", info.running ? "true" : "false",
+                   info.elapsed, info.rows, info.duration, info.suggestedStart,
+                   replay->session().track() ? ",track:true" : "");
+          replayState(replayId, "ready", std::string(fields) + ",consoleLog:1,liveSettings:1");   // the page may send ops "log" and "settings"
+        } else {
+          replayProgress = 1.0 - double(remaining) / replayTicks;
+        }
+      }
+      platPump(host);
+      replay->setBackground(inBackground());
+      int pw = 0, ph = 0;
+      platSize(hwnd, pw, ph);
+      if (!hostVisible->load() || pw < 2 || ph < 2) { nc::sleepMs(4); continue; }
+      reclaimSurface();
+      if (pw != g_w || ph != g_h) { g_w = pw; g_h = ph; g_resized = true; }
+#if !NC_WIN
+      replay->setPixelDensity(platDensity(hwnd));
+#endif
+      paceFrame();
+      if (g_quit) break;
+      NC_CK(vkWaitForFences(c.dev, 1, &fence, VK_TRUE, UINT64_MAX));
+      replay->refreshPicmip();
+      uint32_t image = 0;
+      if (!acquireFrame(image)) continue;
+      last = nc::qpcNow();
+      vkResetCommandBuffer(cb, 0);
+      VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+      NC_CK(vkBeginCommandBuffer(cb, &begin));
+      bool drawn = false;
+      const auto replayHud = [&](VkCommandBuffer b) { replay->drawHud(b, sc.w, sc.h); };
+      try {
+        drawn = replay->update(cb, sc.w, sc.h, now, replayTime);
+        if (drawn) {
+          nc::CoreDispatchScope dispatch(replay->session().core().dispatch());   // beginScene may build the replay world's pipelines
+          const QcSettings& s = *replay->settings();
+          const SceneTarget target = beginScene(&replay->world(), s, image);
+          replay->record(cb, target.fb, target.rw, target.rh, target.usePost || target.useAa ? std::function<void(VkCommandBuffer)>() : replayHud);
+          endScene(target, s, image, replayHud);
+        } else replay->prepareLoading(cb, sc.w, sc.h, replayProgress);
+      } catch (const std::exception& e) {
+        NC_CK(vkResetCommandBuffer(cb, 0));
+        NC_CK(vkBeginCommandBuffer(cb, &begin));
+        if (replayReady) replayState(replayId, "ended");
+        else replayState(replayId, "refused", ",reason:" + nc::jsonQuote(e.what()));
+        clearReplay();
+        drawn = false;
+      }
+      if (!drawn) clearFrame(image, {{0.04f, 0.07f, 0.09f, 1}}, replayId ? std::function<void(VkCommandBuffer)>(replayHud) : nullptr);
+    markStep(__LINE__);
+      const VkResult presented = submitFrame(image, false);
+      if (presented == VK_ERROR_OUT_OF_DATE_KHR) g_resized = true;
+      else if (presented != VK_SUCCESS && presented != VK_SUBOPTIMAL_KHR) nc::fatal("present: %d", (int)presented);
+      continue;
+    }
+    markStep(__LINE__);
+    if (latency.active()) latency.begin(ticksRun);
+    if (host && g_input.tabEdge) { const int edge = g_input.tabEdge; g_input.tabEdge = 0; for (int step = 0, steps = edge == 3 ? 2 : 1; step < steps; ++step) { const bool down = edge == 3 ? step == 0 : edge == 1; tabHeld = down; if (sharedMatch) nc::matchOp(QC_MATCH_CHAT_VIEW, down ? (double)QC_HUD_CHAT_HISTORY : pageChatView); nc::logf("Tab %s (page paused %d)", down ? "down" : "up", (int)g_pagePaused); if (!down && haveHud) hud.tabSetHeld(false); if (g_tabCb) g_tabCb(down); } }   // a Tab tapped between two looks (edge 3 = down then up) still shows the board for a moment; embedded: the page owns the information data, ask it
+    if (g_boardDirty.exchange(false)) { std::string j; { std::lock_guard<std::mutex> g(g_boardMu); j = g_boardJson; } if (haveHud) { hud.tabSetJson(j, host && tabHeld); if (host && !tabHeld) hud.tabSetHeld(false); } }   // the page's JSON goes straight to the core; a late "held" after Tab-up stays hidden
+    markStep(__LINE__);
+    if (g_settingsDirty.exchange(false)) {   // the player's settings from the page (qrazyNativeSettings): look, view, audio, binds
+      std::string j; { std::lock_guard<std::mutex> g(g_pageMu); j = g_settingsJson; } nc::J r;
+      const int previousPicmip = (int)g_set->picmip;
+      const bool accepted = coreSettings(j);
+      if (accepted && haveWorld && (int)g_set->picmip != previousPicmip)
+        world.setPicmip((int)g_set->picmip);
+      if (accepted && nc::parseJson(j, r) && r.t == nc::J::Obj) {
+        auto flag = [](const nc::J* o, const char* k) { const nc::J* v = o ? o->get(k) : nullptr; return v && v->t == nc::J::Bool && v->b; };
+        const nc::J* ho = r.get("host");   // what only the page can work out
+        const auto part = [&](const char* k) { const nc::J* v = ho ? ho->get(k) : nullptr; return v && v->t == nc::J::Obj ? v : nullptr; };
+        nc::logf("settings: page dpr %.3f", ho ? ho->num("dpr", 0) : 0.0);
+        nc::applyPageHost(ho, haveAudio ? &audio : nullptr, haveHud ? &hud : nullptr, g_speedoMax);
+        if (const nc::J* mj = part("minimap")) {
+          MmCfg c; c.have = true; c.zoom = (uint32_t)mj->num("zoom", 0); c.flags = (uint32_t)mj->num("flags", 0); c.boxPx = (uint32_t)mj->num("boxPx", 0); c.trailColor = (uint32_t)mj->num("trailColor", 0); c.ghostColor = (uint32_t)mj->num("ghostColor", 0);
+          c.range = mj->num("range", 0); c.speedScale = mj->num("speedScale", 0); c.x = (float)mj->num("x", -1); c.y = (float)mj->num("y", -1); c.scale = (float)mj->num("scale", 1);
+          { std::lock_guard<std::mutex> lk(g_mmMu); g_mm = c; }
+        }
+        if (const nc::J* os = part("ownShadow")) { g_ownShadow[0] = os->num("scaleX", 0); g_ownShadow[1] = os->num("scaleZ", 0); }
+        if (const nc::J* cg = part("cgaz")) { g_cgazOn = flag(cg, "on"); g_cgazY = cg->num("ypos", -1); }
+        if (ho) if (const nc::J* tr = ho->get("showTriggers")) if (tr->t == nc::J::Bool) { if (tr->b != g_showTriggers) nc::logf("settings from the page: trigger overlay %s", tr->b ? "on" : "off"); g_showTriggers = tr->b; if (haveWorld) world.showTriggerOverlay(optShowTriggers || g_showTriggers); }
+        if (haveHud) if (const nc::J* b = r.get("binds")) if (b->t == nc::J::Obj) {   // the page's "Unpause with "P" key" line (main.js updatePausedNotice, bindings.js keyName)
+          std::string hint = "Unpause with \"/pause\"";
+          for (const auto& bd : b->o) if (bd.first == "softPause" && bd.second.t == nc::J::Arr && !bd.second.a.empty() && bd.second.a[0].t == nc::J::Str) {
+            std::string k = bd.second.a[0].s; auto rep = [&](const char* from, const char* to) { size_t p = k.find(from); if (p != std::string::npos) k.replace(p, strlen(from), to); };
+            if (k.rfind("Key", 0) == 0) k.erase(0, 3); else if (k.rfind("Digit", 0) == 0) k.erase(0, 5);
+            if (k == "Mouse0") k = "Mouse 1"; else if (k == "Mouse2") k = "Mouse 2"; else if (k == "Mouse1") k = "Mouse 3";
+            rep("Control", "Ctrl "); rep("Arrow", "Arrow "); rep("WheelUp", "Wheel \xE2\x86\x91"); rep("WheelDown", "Wheel \xE2\x86\x93");
+            hint = "Unpause with \"" + k + "\" key"; break; }
+          hud.setPausedHint(hint);
+        }
+        peerOptions(followN); applyValues();
+        nc::logf("settings from the page applied");
+      } else nc::logf("settings from the page unreadable");
+    }
+    markStep(__LINE__);
+    applyPageHud();
     { static int64_t tfLast = 0; const int64_t tn = nc::qpcNow(); const double tdt = tfLast ? (double)(tn - tfLast) * 1000.0 / (double)nc::qpcFrequency() : 0.0; tfLast = tn;
       const uint32_t tb = nc::tf::state(); nc::tf::frame(tdt); textSync(tb); chatOpen = (nc::tf::state() & (TF_STATE_CHAT | TF_STATE_TEAM)) != 0; consoleOpen = (nc::tf::state() & TF_STATE_CONSOLE) != 0; }   // queued characters / IME text, the drag tick, the field's events
     g_input.paused = optSim && g_pagePaused;
     { const bool tp = g_input.typing.load(), free = g_input.mouseFree(); static bool prevFree = false; if (free != prevFree) { prevFree = free; syncCapture(); nc::logf("mouse %s (typing %d [chat %d, console %d], page cursor flag %d, captured %d)", free ? "free" : "taken", (int)tp, (int)chatOpen, (int)consoleOpen, (int)g_input.cursor.load(), (int)g_input.captured()); }   // a text box open: the mouse is free; closed: the view takes it back
       if (tp) g_input.typingRepeat(nc::qpcNow() * 1000000 / nc::qpcFrequency()); }
+    markStep(__LINE__);
     if (host && g_input.menuRequested) {
       g_input.menuRequested = false;
       g_input.quitRequested = false;
@@ -1556,8 +1644,10 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     if (haveHud) hud.setPixelDensity(platDensity(hwnd));
 #endif
     if (g_w < 2 || g_h < 2) { pump(); if (sharedMatch) nc::matchOp(QC_MATCH_CLOCK, nc::inputSeconds(nc::qpcNow())); nc::sleepMs(10); continue; }
+    markStep(__LINE__);
     paceFrame();
     if (g_quit) break;
+    markStep(__LINE__);
     NC_CK(vkWaitForFences(c.dev, 1, &fence, VK_TRUE, UINT64_MAX));
     if (hostStop && hostStop->load()) break;
     if (haveWorld && !g_settingsDirty.load()) world.refreshPicmip();
@@ -1573,6 +1663,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       }
     }
     mmQueryValid = false;
+    markStep(__LINE__);
     uint32_t idx; if (!acquireFrame(idx)) continue;
     const int64_t acquiredAt = nc::qpcNow();
     const double ft = double(acquiredAt - last) / freq;
@@ -1580,6 +1671,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     // While paused, collect the unpause bind without advancing the simulation.
     const auto peerZoom = [&] { return followN > 0 ? int(haveFollow && followPose.zoomed) : -1; };
     qc_ses_active(optSim, peerZoom());
+    markStep(__LINE__);
     pump();
     QcAction actions[256];
     const int numActions = optSim ? qc_ses_actions(actions, int(std::size(actions))) : 0;
@@ -1587,8 +1679,10 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       nc::logf("session input queue overflow");
       g_input.releaseAllKeys();
     }
+    markStep(__LINE__);
     netService();
     if (!optOp.empty() && frames == 20) { appSimOp(optOp); optOp.clear(); }
+    markStep(__LINE__);
     if (optSim) {   // the page's ops for the sim (respawn, mode, cmd ...) and the restart key, applied before the tick
       ops.clear(); { std::lock_guard<std::mutex> g(g_opMu); ops.swap(g_ops); }
       auto keepRunEvents = [&]() {   // before a restart's events are dropped: the page still has to hear of the new life (RESET id 1..3; 0 is a load), a death and an aborted run
@@ -1793,6 +1887,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       }
     }
     if ((g_quit || g_input.menuRequested) && !host) break;
+    markStep(__LINE__);
     if (optSim) {
       if (sharedMatch) {
         nc::matchOp(QC_MATCH_PAUSE, (g_input.menuRequested ? QC_MATCH_MENU : 0) |
@@ -1807,6 +1902,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       if (active && captureAttack) qc_ses_key(captureAttack, 1, now);
       const double teleportBefore = traceMapLoad && sim.out() ? sim.out()[33] : 0;
       const int ran = qc_ses_advance(now);
+      if (traceHitches && ran >= 3 && active && frames > 0) hitchLog("ticks caught up", ran * 8.0);
       if (ran > 0) {
         if (awaitingMovement && active && !g_pagePaused && !g_input.typing.load() && followN < 0 &&
             !sim.frozen() && (qc_ses_held_mask() & 15)) {
@@ -1863,6 +1959,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       if (sharedMatch) nc::Sim::hudNumbers(sessionHud.numbers, n);
       else sim.hudFrame(n);
     };
+    markStep(__LINE__);
     if (optSim && haveWorld) {
       evs.clear();
       sim.drainEvents(evs);
@@ -1903,6 +2000,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         js.clear();
       }
     }
+    markStep(__LINE__);
     if (optSim && haveWorld) {   // the leaderboard ghost this frame (the core's): whether it is drawn, its clock, route line and minimap track; camera-independent
       QcComposeIn in{}; in.now = nc::inputSeconds(nc::qpcNow()); in.duration = ghost.time; in.followT = ghostClock.t; in.followAt = ghostClock.at; in.ownRun = -1; in.plateKey = (int32_t)ghost.plateKey;
       in.flags = (ghost.on ? QC_COMPOSE_GHOST : 0) | (ghost.show.value_or(g_set->showGhost != 0) ? QC_COMPOSE_SHOW : 0) | (ghost.path.value_or(g_set->ghostPath != 0) ? QC_COMPOSE_PATH : 0)
@@ -1924,6 +2022,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       }
     }
     const double composeTime = nc::inputSeconds(nc::qpcNow() - t0);
+    markStep(__LINE__);
     if (haveWorld) {
       if (optSim) {
         const int count = nc::raceFlags(nullptr, 0);
@@ -1970,6 +2069,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     const double cameraDelta = std::clamp(ft, 0.0, 0.1);
     if (optSim && !sharedMatch && g_pagePaused) qc_ses_active(1, peerZoom());
     g_deferTextJs = true;
+    markStep(__LINE__);
     pump();
     g_deferTextJs = false;
     if (optSim && (!g_input.focused() || g_input.menuRequested ||
@@ -1977,6 +2077,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     const int64_t nowQ = nc::qpcNow();
     const double ta = nc::inputSeconds(nowQ), t = nc::inputSeconds(nowQ - t0);
     uint32_t heldMask = 0;
+    markStep(__LINE__);
     if (optSim) {
       QcCameraInput in{};
       in.interpolation = -1;
@@ -2019,10 +2120,18 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       }
     }
     if (frames > 0 && ft > worst) worst = ft;
+    markStep(__LINE__);
+    if (traceHitches && frames > 0 && ft > 0.007 && g_input.focused() && !g_input.menuRequested) {
+      char what[64]; snprintf(what, sizeof what, "frame (step %d-%d took %.1f ms)", slowFrom, slowTo, slowTicks * 1000.0 / freq);
+      hitchLog(what, ft * 1000);
+    }
+    slowTicks = 0;
     if (optBench && frames >= 30) { benchInterval.push_back(ft * 1000); benchCpu.push_back(world.stats().planMs + world.stats().recordMs); }
+    markStep(__LINE__);
     vkResetCommandBuffer(cb, 0); VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; vkBeginCommandBuffer(cb, &bi);
-    vkCmdResetQueryPool(cb, qpool, 0, 4); vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool, 0);
+    if (optBench) { vkCmdResetQueryPool(cb, qpool, 0, 4); vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool, 0); }
     bool poseReady = false;
+    markStep(__LINE__);
     const SceneTarget target = beginScene(haveWorld ? &world : nullptr, *g_set, idx);
     std::function<void(VkCommandBuffer)> overlay;
     const auto drawHud = [&](VkCommandBuffer b) {
@@ -2046,6 +2155,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       }
       hud.record(b, sc.w, sc.h);
     };
+    markStep(__LINE__);
     if (haveWorld) {
       nc::CameraIn cam;
       if (optSim && haveCamera) {
@@ -2217,7 +2327,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       nc::imageBarrier(cb, sc.images[idx], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_READ_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
       shotPending = captureShot;
     }
-    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, 1); qValid = true;
+    if (optBench) { vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qpool, 1); qValid = true; }
+    markStep(__LINE__);
     const VkResult pr = submitFrame(idx, true);
     if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) {
       if (traceMapLoad && haveWorld) {
@@ -2269,23 +2380,28 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         audio.play(optSound, nullptr);
       }
     }
+    markStep(__LINE__);
     drainAudio();
     if (presentReturned) latency.present(ticksRun, presentReturned);
     if (optSim && bool(camera.inputFlags & 1u) != inputHistory) {
       inputHistory = bool(camera.inputFlags & 1u);
       if (g_simOut) g_simOut(inputHistory ? "{\"inputHistory\":true}" : "{\"inputHistory\":false}");
     }
+    markStep(__LINE__);
     if (poseReady) {
       const double* p = p_listener;
       { std::lock_guard<std::mutex> pg(g_poseMu); if (moversNew) { g_poseMovers.assign(poseBytes.begin(), poseBytes.begin() + (size_t)std::max(nPoses, 0) * sizeof(rc::fp::Pose)); moversNew = false; } g_pose[0] = p[0]; g_pose[1] = p[1]; g_pose[2] = p[2]; g_pose[3] = g_input.yaw; g_pose[4] = g_input.pitch; for (int k = 0; k < 3; ++k) { g_pose[5 + k] = cur.pos[k]; g_pose[8 + k] = cur.vel[k]; } g_pose[11] = sim.out()[6] != 0; g_pose[12] = cur.crouched; g_pose[13] = followN > 0 && haveFollow ? followPose.weapon : sim.weaponHeld(); g_poseValid = true; }
       if (poseNowWanted) { poseNowWanted = false; g_poseNow = true; }   // where the player is: [0..2] the eye, [3] yaw, [4] pitch (radians), [5..7] the feet, [8..10] the velocity, [11] on ground, [12] crouched; the page's menu background and its /viewpos
     }
     if (pr == VK_ERROR_OUT_OF_DATE_KHR) continue; if (pr != VK_SUCCESS && pr != VK_SUBOPTIMAL_KHR) nc::fatal("present: %d", (int)pr);
+    markStep(__LINE__);
     ++frames; ++windowFrames;
     if (t - windowStart >= 2.0) {
-      const nc::WorldStats& st = world.stats();
-      nc::logf("%.1f fps, worst frame %.2f ms | plan %.2f ms record %.2f ms | passes %d draws %d | ticks %lld", windowFrames / (t - windowStart), worst * 1000, st.planMs, st.recordMs, st.passes, st.worldDraws, (long long)ticksRun);
-      if (haveAudio) { const nc::AudioStats as = audio.stats(); nc::logf("audio: %d voices, played %llu, missing %llu, underruns %llu", as.voices, (unsigned long long)as.played, (unsigned long long)as.missing, (unsigned long long)as.underruns); }
+      if (traceHitches || optBench) {
+        const nc::WorldStats& st = world.stats();
+        nc::logf("%.1f fps, worst frame %.2f ms | plan %.2f ms record %.2f ms | passes %d draws %d | ticks %lld", windowFrames / (t - windowStart), worst * 1000, st.planMs, st.recordMs, st.passes, st.worldDraws, (long long)ticksRun);
+        if (haveAudio) { const nc::AudioStats as = audio.stats(); nc::logf("audio: %d voices, played %llu, missing %llu, underruns %llu", as.voices, (unsigned long long)as.played, (unsigned long long)as.missing, (unsigned long long)as.underruns); }
+      }
       shownFps = (int)(windowFrames / (t - windowStart) + 0.5); windowStart = t; windowFrames = 0; worst = 0;
     }
   }

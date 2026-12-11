@@ -111,6 +111,11 @@ static uint32_t charOfKey(int scan, uint32_t modBits) {   // the character this 
 }
 uint32_t Input::mods(bool repeat) const { return ((modBits_ & 0x11) ? TF_MOD_SHIFT : 0u) | ((modBits_ & 0x22) ? TF_MOD_CTRL : 0u) | ((modBits_ & 0x44) ? TF_MOD_ALT : 0u) | ((modBits_ & 0x88) ? TF_MOD_META : 0u) | (repeat ? TF_MOD_REPEAT : 0u); }
 
+void Input::replayNoteKey(int scan, bool down, bool repeat) {
+  { const uint32_t bit = modBitOf(scan); if (bit) modBits_ = down ? (modBits_ | bit) : (modBits_ & ~bit); }
+  if (down && !repeat && !modBitOf(scan)) tf::noteKeyDown(scan, charOfKey(scan, modBits_));
+}
+
 void Input::replayTextKey(int scan, bool down, bool repeat) {
 #if defined(NC_WINDOWS)
   const int backquote = 0x29;

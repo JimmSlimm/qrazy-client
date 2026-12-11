@@ -23,6 +23,7 @@ public:
   // The scene of the last update() into the shared frame's target of targetWidth x targetHeight; overlay is null when the HUD goes in a later pass.
   void record(VkCommandBuffer command, VkFramebuffer target, int targetWidth, int targetHeight,
               const std::function<void(VkCommandBuffer)>& overlay);
+  void setChat(const std::string& lines, bool history) { hud_.setChat(lines); hud_.setChatHistory(history); }   // the match's chat feed
   void drawHud(VkCommandBuffer command, int width, int height) { hud_.record(command, width, height); }
   void prepareLoading(VkCommandBuffer command, uint32_t width, uint32_t height, double fraction);
   void applySettings(const std::string& json);   // the page's settings changed while open

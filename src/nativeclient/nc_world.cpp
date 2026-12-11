@@ -251,7 +251,7 @@ struct World::Impl {
   void writeMaterialDescriptors(uint32_t id, TextureUploadBatch* batch = nullptr);
   void fillMaterial(uint32_t id, const double* stageFrames, const PlanPass* portalPass);
   VkPipeline pipelineFor(uint32_t progId, const ObjectState& s);
-  void grab(Grabbed& list, bool packet);
+  void grab(Grabbed& list, bool packet, int liveBase = -1);
   void createTargets();
 };
 
@@ -424,15 +424,32 @@ void World::setSceneSamples(VkRenderPass scenePass, VkSampleCountFlagBits sample
 }
 
 // The core's lists are overwritten by the next pass: keep a copy of this pass's.
-void World::Impl::grab(Grabbed& L, bool packet) {
+void World::Impl::grab(Grabbed& L, bool packet, int liveBase) {
   const int entries = rc_frame_entry_count();
-  const int n = replayScratch ? std::min(entries, DRAW_CAP) : entries; const FrameEntry* e = (const FrameEntry*)rc_frame_entries(); L.ent.assign(e, e + n);
-  const uint8_t* b = rc_frame_draw_blocks(); L.blocks.assign(b, b + (size_t)n * 192); const ObjectState* s = (const ObjectState*)rc_frame_states(); L.states.assign(s, s + n);
+  int n = replayScratch ? std::min(entries, DRAW_CAP) : entries;
+  if (liveBase >= 0) {
+    if (n > DRAW_CAP - liveBase) { logf("draw block buffer full"); n = DRAW_CAP - liveBase; }
+    // Leave room for changes in visibility without reserving the maximum for every portal.
+    const auto grow = [](auto& v, size_t count) {
+      if (count > v.capacity()) v.reserve(std::min(size_t(DRAW_CAP), std::max(count, v.capacity() * 2)));
+    };
+    grow(L.ent, n);
+    grow(L.states, n);
+    if (packet) grow(L.draws, n);
+  }
+  const FrameEntry* e = (const FrameEntry*)rc_frame_entries(); L.ent.assign(e, e + n);
+  const uint8_t* b = rc_frame_draw_blocks();
+  if (liveBase >= 0) {
+    // Consume the core's blocks before another pass can overwrite them.
+    for (int k = 0; k < n; ++k)
+      memcpy(drawBuf.ptr + size_t(liveBase + k) * DRAW_STRIDE, b + size_t(k) * 192, 192);
+  } else L.blocks.assign(b, b + (size_t)n * 192);
+  const ObjectState* s = (const ObjectState*)rc_frame_states(); L.states.assign(s, s + n);
   if (packet) {
     const auto* bytes = rc_packet_ptr();
     const auto& section = reinterpret_cast<const Header*>(bytes)->sec[SEC_DRAWS];
     const auto* items = reinterpret_cast<const DrawItem*>(bytes + section.offset);
-    if (!replayScratch) L.draws.assign(items, items + section.count);
+    if (!replayScratch && section.count <= L.ent.size()) L.draws.assign(items, items + section.count);
     else {
       // The core's packet grows and shrinks with visibility. Retain the draws
       // referenced by the bounded frame list rather than copying the whole table.
@@ -1280,7 +1297,7 @@ void World::record(VkCommandBuffer cb, VkFramebuffer mainFb, int sw, int sh, con
   auto& portalPassOf = w.portalPasses; portalPassOf.assign((size_t)std::max(1, w.nSurfaces), nullptr); for (auto& p : pp) if (p.surface >= 0 && p.surface < w.nSurfaces) portalPassOf[p.surface] = &p;
   for (int i = 0; i < nPass && i < GUN_SLOT; ++i) {
     if (rc_plan_pass_frame(i, time, corePoses, corePoses ? nPoses : 0, 0, -1) < 0) fatal("rc_plan_pass_frame(%d) failed", i);
-    w.grab(lists[i], (pp[i].flags & PF_WORLD) != 0);
+    w.grab(lists[i], (pp[i].flags & PF_WORLD) != 0, w.replayScratch ? -1 : int(drawNext));
     const int pb = rc_pass_block((const uint8_t*)&pp[i].camera); uint8_t* slot = w.passBuf.ptr + (size_t)i * PASS_SLOT; memset(slot, 0, PASS_SLOT);
     if (pb > 0 && pb <= PASS_SLOT) memcpy(slot, rc_pass_block_ptr(), (size_t)pb);
     *(float*)(slot + 140) = ((pp[i].flags & PF_LINEAR_TARGET) || getenv("QRAZY_NC_LINEAR")) ? 0.f : 1.f;   // outputSRGB: the screen encodes, a linear target does not
@@ -1288,7 +1305,7 @@ void World::record(VkCommandBuffer cb, VkFramebuffer mainFb, int sw, int sh, con
     passSwitches(w, slot);
     objPackLights(pp[i].camera.view); memcpy(w.lightBuf.ptr + (size_t)i * LIGHT_SLOT, rc_lights_block(), 480);   // the lit objects' LIGHT block for this pass's view
     const size_t n = lists[i].ent.size(); drawBase[i] = drawNext; if (drawNext + n > (size_t)DRAW_CAP) { logf("draw block buffer full"); lists[i].ent.resize(DRAW_CAP - drawNext); }
-    for (size_t k = 0; k < lists[i].ent.size(); ++k) memcpy(w.drawBuf.ptr + (size_t)(drawNext + k) * DRAW_STRIDE, lists[i].blocks.data() + k * 192, 192);
+    if (w.replayScratch) for (size_t k = 0; k < lists[i].ent.size(); ++k) memcpy(w.drawBuf.ptr + (size_t)(drawNext + k) * DRAW_STRIDE, lists[i].blocks.data() + k * 192, 192);
     drawNext += (uint32_t)lists[i].ent.size();
     for (const FrameEntry& e : lists[i].ent) {
       if (e.kind != 0) continue; const DrawItem& d = lists[i].draws[e.index]; MatGpu& g = w.matGpu[d.materialId]; if (g.stamp == w.frameStamp) continue;

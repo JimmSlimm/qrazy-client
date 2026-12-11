@@ -36,6 +36,8 @@ class Input {
 #endif
   // While a replay shows: the console key and, with the text field open, every key. Goes to the text field only, never to the game.
   void replayTextKey(int scan, bool down, bool repeat);
+  void replayNoteKey(int scan, bool down, bool repeat);   // a replay key that went to the page: modifiers and the opener's character stay known
+  const char* domName(int code) const { return code > 0 && code < int(codes_.size()) ? codes_[code].dom : ""; }
   void setCapture(bool on);                    // hide and confine the cursor (gameplay), or release it
   bool captured() const { return captured_; }
   void cacheCodes();
