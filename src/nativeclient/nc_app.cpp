@@ -29,6 +29,9 @@
 #include "render_core.h"
 #include "frame_packet.hpp"
 #include "nc_json.h"
+#if defined(__linux__)
+#include "nc_present_wayland.h"
+#endif
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -280,14 +283,43 @@ bool appTextInputWanted() { return nc::tf::state() != 0; }   // the host calls S
 struct Plat { NativeWindow win = nullptr; void* aux = nullptr; void* instance = nullptr; };
 static void platProcess() {}
 static NativeWindow g_platWin = nullptr;
+static int mouseDx = 0, mouseDy = 0, mouseEvents = 0;   // since the last recorded frame
 // A short hole in mouse motion while it was moving on both sides of it (a longer one is the hand stopping).
 static void hitchMouse(const SDL_Event& e) {
   static uint64_t last = 0; static float lastSize = 0;
   if (e.type != SDL_EVENT_MOUSE_MOTION) return;
+  mouseDx += int(e.motion.xrel); mouseDy += int(e.motion.yrel); ++mouseEvents;
   const float size = SDL_fabsf(e.motion.xrel) + SDL_fabsf(e.motion.yrel);
   const double gap = last && e.motion.timestamp > last ? (e.motion.timestamp - last) / 1e6 : 0;
   if (gap > 16 && gap < 60 && size >= 4 && lastSize >= 4) hitchLog("mouse gap", gap);
   last = e.motion.timestamp; lastSize = size;
+}
+// The last minute of frames, written to recording.csv when record.now appears in the client's root folder.
+struct FrameRecord { int64_t wallMs; float frameMs, yaw, pitch, x, y, z; int dx, dy, events; };
+static FrameRecord frameRing[32768];
+static uint32_t frameCount = 0;
+static void recordFrame(double frameMs, const double* eye, double yaw, double pitch) {
+  FrameRecord& r = frameRing[frameCount++ % std::size(frameRing)];
+  r = {std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(),
+       float(frameMs), float(yaw), float(pitch), float(eye[0]), float(eye[1]), float(eye[2]), mouseDx, mouseDy, mouseEvents};
+  mouseDx = mouseDy = mouseEvents = 0;
+}
+static void saveRecording() {
+  const char* root = getenv("QRAZY_ROOT");
+  if (!root) return;
+  const std::string request = std::string(root) + "/record.now";
+  if (std::remove(request.c_str()) != 0) return;   // not asked for
+  const std::string path = std::string(root) + "/recording.csv";
+  FILE* file = fopen(path.c_str(), "w");
+  if (!file) return;
+  fputs("wall_ms,frame_ms,yaw,pitch,x,y,z,mouse_dx,mouse_dy,mouse_events\n", file);
+  const uint32_t size = uint32_t(std::size(frameRing));
+  for (uint32_t i = frameCount > size ? frameCount - size : 0; i < frameCount; ++i) {
+    const FrameRecord& r = frameRing[i % size];
+    fprintf(file, "%lld,%.3f,%.5f,%.5f,%.2f,%.2f,%.2f,%d,%d,%d\n", (long long)r.wallMs, r.frameMs, r.yaw, r.pitch, r.x, r.y, r.z, r.dx, r.dy, r.events);
+  }
+  fclose(file);
+  nc::logf("recording saved");
 }
 static void platPointer(const SDL_Event& e) {   // the pointer on the open chat box / console (the log view): selection, wheel
   if (!g_input.typing.load() || !g_platWin) return; const float d = SDL_GetWindowPixelDensity(g_platWin); const bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
@@ -449,6 +481,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   resetMatchOptions(); g_started = false; g_hudFeed = false; g_hudReady = false; g_audioFeed = false;
   traceHitches = getenv("QRAZY_TRACE_HITCHES") != nullptr;
   optBench = getenv("QRAZY_NC_BENCH") != nullptr;   // also available to the embedded client
+  traceHitches = traceHitches || optBench;
   g_deferTextJs = false; g_deferredTextCount = 0; g_watchPaused = false;
   bool pageHudFeed = false, pageAudioFeed = false;
   std::vector<std::pair<std::string, uint64_t>> funnyPacks;
@@ -997,6 +1030,9 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     if (latency.active()) pumpEnd = nc::qpcNow();
   };
   unsigned netGeneration = hub.generation();
+  unsigned soundMapRevision = hub.mapRevision();
+  nc::FollowSoundQueue followSounds;
+  double peerPoseTime = 0;
   uint32_t speedRevision[3]{};
   const auto advertiseMode = [&] {
     // The hub uses the gameplay weapon mode. The profile ID identifies the Hook board.
@@ -1008,8 +1044,9 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     if (!networkMatch && nc::coreNet() && !optFakePeers.empty() && nc::qpcNow() >= fakeAt) { fakeAt = nc::qpcNow() + nc::qpcFrequency() * 66 / 1000; for (size_t i = 0; i < optFakePeers.size(); ++i) { const FakePeer& f = optFakePeers[i]; QcWireState ws; memset(&ws, 0, sizeof ws); ws.full = 1; ws.number = (int)i + 2; ws.x = f.x; ws.y = f.y; ws.z = f.z; ws.yaw = f.yawDeg * M_PI / 180.0; ws.weapon = f.weapon; uint8_t b[32]; const int n = qc_wire_encode_peer(&ws, ws.number, 1, b, sizeof b); if (n > 0) nc::coreNet().in(1, b, n, now); } }
     if (networkMatch) {
       hub.fact(QC_NET_WATCH_VIEW, followN < 0, g_watchPaused || suspended || g_input.typing.load());
-      hub.service([&](int bits, const std::string& text) {
-        const bool watchedSound = (bits & QC_NET_FOLLOW_SOUND) && sessionAudio && followN > 0;
+      if (suspended) followSounds.clear();
+      hub.service([&](int bits, const std::string& text, double receivedAt) {
+        const bool watchedSound = (bits & QC_NET_FOLLOW_SOUND) && haveAudio && !suspended && followN > 0;
         const bool legacyWatchedState = (bits & QC_NET_FOLLOW_STATE) && !coreProvidesHudKeys;
         if (!watchedSound && !(bits & QC_NET_FOLLOW_STATE) && !traceFollowHud) return;
         nc::J message;
@@ -1038,7 +1075,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           }
         }
         if (watchedSound) {
-          nc::watchedSound(message, followN);
+          const int slot = nc::followedSenderSlot(followN, message.str("id"));
+          if (slot >= 0) followSounds.enqueue(std::move(message), nc::followSoundTime(slot, receivedAt));
         } else if ((bits & QC_NET_FOLLOW_STATE) && message.str("type") == "keys") {
           const double mask = message.num("k", -1);
           const std::string sender = message.str("id");
@@ -1055,8 +1093,13 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         }
       });
       haveNet = hub.connected();
+      if (soundMapRevision != hub.mapRevision()) {
+        soundMapRevision = hub.mapRevision();
+        followSounds.clear();
+      }
       if (netGeneration != hub.generation()) {
         netGeneration = hub.generation();
+        followSounds.clear();
         watchedMoversFollow = 0;
         watchedTakenFollow = 0; viewItemsDirty = true;
         followClockBoundary = nc::qpcNow();
@@ -1074,6 +1117,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         QcPeerPose pose{};
         const bool got = qc_peer_pose(followN, &pose) != 0;
         if (!got || (pose.flags & 4)) {   // target left or went loading again (a paused / lagging target keeps its pose and is not lost)
+          followSounds.clear();
           if (!followLostSent && g_pageJs) { followLostSent = true; g_pageJs(("if(window.qrazyNativeFollow)window.qrazyNativeFollow({n:" + std::to_string(followN) + ",ok:false,reason:'core'})").c_str()); }
           if (!got) { if (sessionAudio) nc::soundEvent(QC_SOUND_FOLLOW_END); haveFollow = false; }
         } else followLostSent = false;
@@ -1198,7 +1242,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     g_pageJs(js.c_str());
   };
   // ---- one frame path for live matches and replays: they supply the scene and the HUD, this paces, post-processes and presents
-  const auto paceFrame = [&] {   // vsync / max fps, a resized window, the frame cap
+  const auto paceFrame = [&](bool limitFps = true) {   // vsync / max fps, a resized window, the frame cap
     if (hostFrameCap) {
       const int fps = hostFrameCap->exchange(-1);
       if (fps >= 0) {
@@ -1218,7 +1262,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       if (buildStarted) nc::logf("resize: swapchain rebuilt in %.1f ms", 1000.0 * (nc::qpcNow() - buildStarted) / freq);
       if (resized && g_input.captured()) { g_input.setCapture(false); syncCapture(); }
     }
-    if (capFps > 0) {   // spin the last 2 ms: Sleep granularity is not enough at 240 fps
+    if (limitFps && capFps > 0) {   // spin the last 2 ms: Sleep granularity is not enough at 240 fps
       const int64_t target = (int64_t)((double)freq / capFps);
       for (;;) { const int64_t dt = nc::qpcNow() - last; if (dt >= target || g_quit) break; if ((target - dt) * 1000 > 2 * freq) nc::sleepMs(1); }
     }
@@ -1271,6 +1315,9 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     if (measure && latency.active()) latency.submit();
     NC_CK(vkQueueSubmit(c.queue, 1, &sub, fence));
     VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR}; pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &sc.done[idx]; pi.swapchainCount = 1; pi.pSwapchains = &sc.sc; pi.pImageIndices = &idx;
+#if defined(__linux__)
+    if (optBench) nc::ScreenTiming::get().request((SDL_Window*)hwnd);
+#endif
     const VkResult pr = vkQueuePresentKHR(c.queue, &pi);
     if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) {
       ++g_presents;
@@ -1486,13 +1533,16 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         replay->setChat(replayChat, sessionHud.chatView == QC_HUD_CHAT_HISTORY);
       }
       if (!replayReady) {
-        const int remaining = replay->prepare();
+        const int remaining = nc::prepareReplayFrame([&] { return replay->prepare(); }, [&] {
+          if (g_quit || (hostStop && hostStop->load())) return true;
+          std::lock_guard<std::mutex> lock(replayMutex);
+          return !replayMessages.empty();
+        }, replayTicks);
         if (remaining < 0) {
           replayState(replayId, "refused", ",reason:'Could not prepare the replay.'");
           clearReplay();
           continue;
         }
-        if (!replayTicks) replayTicks = remaining + 512;
         if (remaining == 0) {
           replayReady = true;
           const auto& info = replay->session().info();
@@ -1517,7 +1567,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
 #if !NC_WIN
       replay->setPixelDensity(platDensity(hwnd));
 #endif
-      paceFrame();
+      paceFrame(replayReady);
       if (g_quit) break;
       NC_CK(vkWaitForFences(c.dev, 1, &fence, VK_TRUE, UINT64_MAX));
       replay->refreshPicmip();
@@ -1773,6 +1823,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
             else if (followN == 0) sim.setNoclip(false);
           }
           if (followN != n) {
+            followSounds.clear();
             watchedMoversFollow = 0;
             watchedTakenFollow = 0; viewItemsDirty = true;
             qc_sim_trail_clear(); trailRun.clear();
@@ -1829,6 +1880,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           syncRenderPhysics();
           if (sharedMatch && nc::matchOp(QC_MATCH_RELOAD, nc::inputSeconds(nc::qpcNow())) < 0)
             nc::fatal("sim: match reload refused");
+          followSounds.clear();
           advertiseMode();
           syncPickups();
           resetPickupSpins();
@@ -1928,7 +1980,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       ws.weapon = sim.weaponHeld(); const double* sample = sim.out(); ws.teleport = sample ? int(sample[33]) : -1;
       hub.state(ws);
     }
-    if (followN > 0 && qc_peer_pose(followN, &followPose)) haveFollow = true;
+    if (followN > 0) haveFollow = qc_peer_pose(followN, &followPose) != 0;
+    const double followedFrameTime = peerPoseTime;
     {
       const bool physicsChanged = syncRenderPhysics();
       int want = followN > 0 ? viewItems : -1;   // between players, or no sample yet: keep what is shown
@@ -2126,6 +2179,17 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       hitchLog(what, ft * 1000);
     }
     slowTicks = 0;
+#if defined(__linux__)
+    if (optBench) {   // when frames reached the screen, not only when they were made
+      nc::ScreenTiming& screen = nc::ScreenTiming::get();
+      screen.late = [](double ms, int dropped) {
+        if (!g_input.focused() || g_input.menuRequested) return;
+        char what[64]; snprintf(what, sizeof what, "screen gap (%d frames dropped)", dropped);
+        hitchLog(what, ms);
+      };
+      screen.poll();
+    }
+#endif
     if (optBench && frames >= 30) { benchInterval.push_back(ft * 1000); benchCpu.push_back(world.stats().planMs + world.stats().recordMs); }
     markStep(__LINE__);
     vkResetCommandBuffer(cb, 0); VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; vkBeginCommandBuffer(cb, &bi);
@@ -2225,6 +2289,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           memcpy(pc.quat, camera.quaternion, sizeof pc.quat);
           static QcPeerNode nodes[QC_PEER_MAX * 4]; avatars.begin(); avatars.accessories = g_set->showDickModels != 0;
           const int pn = qc_peer_frame(ta, &pc, nodes, QC_PEER_MAX * 4);
+          peerPoseTime = ta;
           avatars.apply(world, haveHud ? &hud : nullptr, nodes, pn, 0, [](int slot, std::string& name, std::string& sub) { QcPeerInfo pi; if (!qc_peer_info(slot, &pi)) return false; name = pi.name; sub = pi.subline; return true; });
           {   // the ghost's records for the final camera, then every ground shadow of the frame (the core picks who casts one)
             QcPeerNode gn[4]; const int n4 = qc_ses_view(&pc, gn, 4);
@@ -2343,6 +2408,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         awaitingGameplayPresent = false;
       }
     }
+    markStep(__LINE__);
     if (captureMenuFrame) {
       captureMenuFrame = false;
       NC_CK(vkWaitForFences(c.dev, 1, &fence, VK_TRUE, UINT64_MAX));
@@ -2354,6 +2420,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       shotBuf = {};
       if (g_menuRequest) g_menuRequest();
     }
+    markStep(__LINE__);
     const int64_t presentReturned = latency.active() ? nc::qpcNow() : 0;
     if (g_pageJs) {
       for (size_t i = 0; i < g_deferredTextCount; ++i) g_pageJs(g_deferredTextJs[i].c_str());
@@ -2368,11 +2435,14 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           g_pageJs(script.c_str());
           simPush.clear();
         }
+    markStep(__LINE__);
         // Use the same ordered bridge queue for the finish HUD and the result.
         g_runs.service(nc::inputSeconds(nc::qpcNow()), g_pageJs);
       }
     }
+    markStep(__LINE__);
     g_deferredTextCount = 0;
+    markStep(__LINE__);
     if (haveAudio) {
       audio.setListener(p_listener, g_input.yaw);
       if (!optSound.empty() && nowQ >= nextTestSound) {
@@ -2381,6 +2451,9 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       }
     }
     markStep(__LINE__);
+    // The camera uses the pose sampled by the preceding peer frame.
+    if ((pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) && following && !(followPose.flags & (4 | 8)))
+      followSounds.playThrough(followedFrameTime, followN);
     drainAudio();
     if (presentReturned) latency.present(ticksRun, presentReturned);
     if (optSim && bool(camera.inputFlags & 1u) != inputHistory) {
@@ -2390,6 +2463,9 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     markStep(__LINE__);
     if (poseReady) {
       const double* p = p_listener;
+#if !defined(NC_WINDOWS)
+      if (traceHitches && g_input.focused() && !g_input.menuRequested) recordFrame(ft * 1000, p, g_input.yaw, g_input.pitch);
+#endif
       { std::lock_guard<std::mutex> pg(g_poseMu); if (moversNew) { g_poseMovers.assign(poseBytes.begin(), poseBytes.begin() + (size_t)std::max(nPoses, 0) * sizeof(rc::fp::Pose)); moversNew = false; } g_pose[0] = p[0]; g_pose[1] = p[1]; g_pose[2] = p[2]; g_pose[3] = g_input.yaw; g_pose[4] = g_input.pitch; for (int k = 0; k < 3; ++k) { g_pose[5 + k] = cur.pos[k]; g_pose[8 + k] = cur.vel[k]; } g_pose[11] = sim.out()[6] != 0; g_pose[12] = cur.crouched; g_pose[13] = followN > 0 && haveFollow ? followPose.weapon : sim.weaponHeld(); g_poseValid = true; }
       if (poseNowWanted) { poseNowWanted = false; g_poseNow = true; }   // where the player is: [0..2] the eye, [3] yaw, [4] pitch (radians), [5..7] the feet, [8..10] the velocity, [11] on ground, [12] crouched; the page's menu background and its /viewpos
     }
@@ -2397,10 +2473,20 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     markStep(__LINE__);
     ++frames; ++windowFrames;
     if (t - windowStart >= 2.0) {
+#if !defined(NC_WINDOWS)
+      if (traceHitches) saveRecording();
+#endif
       if (traceHitches || optBench) {
         const nc::WorldStats& st = world.stats();
         nc::logf("%.1f fps, worst frame %.2f ms | plan %.2f ms record %.2f ms | passes %d draws %d | ticks %lld", windowFrames / (t - windowStart), worst * 1000, st.planMs, st.recordMs, st.passes, st.worldDraws, (long long)ticksRun);
         if (haveAudio) { const nc::AudioStats as = audio.stats(); nc::logf("audio: %d voices, played %llu, missing %llu, underruns %llu", as.voices, (unsigned long long)as.played, (unsigned long long)as.missing, (unsigned long long)as.underruns); }
+#if defined(__linux__)
+        if (optBench) {
+          nc::ScreenTiming& screen = nc::ScreenTiming::get();
+          nc::logf("screen: %.1f shown/s, %.1f dropped/s, worst gap %.2f ms, %d of %d direct to display", screen.shown / (t - windowStart), screen.dropped / (t - windowStart), screen.worst, screen.direct, screen.shown);
+          screen.shown = screen.dropped = screen.direct = 0; screen.worst = 0;
+        }
+#endif
       }
       shownFps = (int)(windowFrames / (t - windowStart) + 0.5); windowStart = t; windowFrames = 0; worst = 0;
     }

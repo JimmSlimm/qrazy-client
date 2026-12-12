@@ -59,7 +59,7 @@ struct Hud::Impl {
   struct LogEv { int kind; float x, y; uint32_t mods, clicks; double wheel; };
   bool logDrag = false; double logTickMs = 0; float lastX = 0, lastY = 0; bool btnDown = false; double tfCfgH = -1, tfCfgO = -1, tfCfgS = -1; uint32_t tfCfgBW = 0, tfCfgBH = 0;
   std::mutex logMu; std::vector<LogEv> logEvs; double lastDownMs = 0; float lastDownX = 0, lastDownY = 0; uint32_t downClicks = 0;
-  void pumpLog(); void pushLayout(); void drawTextField(int W, int H);
+  void pumpLog(); void pushLayout(); void drawTextField(int W, int H); void drawChatFeed(int W, int H);
   uint32_t speedoMode = 0; double speedoMax = 1200;
   bool playerHudVisible = true, playerHudFollowing = false;
   float rasterScale = 1.f;
@@ -601,6 +601,22 @@ void Hud::Impl::drawTextField(int W, int H) {   // the open chat box / console, 
     if (st & (TF_STATE_CHAT | TF_STATE_TEAM | TF_STATE_CONSOLE)) text_tf_draw((uint32_t)W, (uint32_t)H, nowMs());
 }
 
+void Hud::Impl::drawChatFeed(int W, int H) {   // the fading lines on screen while no box is open
+  Impl& h = *this; const uint32_t st = tf::state();
+    if (!(st & (TF_STATE_CHAT | TF_STATE_TEAM | TF_STATE_CONSOLE)) && !h.chat.empty() && !h.chatHidden) {   // the chat feed: the HUD layout's place and size, by default bottom-left at 36 / 90, the last lines in white / green
+      const float s = 1.f; const float left = h.chatX >= 0 ? std::round((float)(h.chatX * W)) : 36 * s, bottom = h.chatY >= 0 ? std::round((float)(h.chatY * H)) : (float)H - 90 * s; const uint32_t width = h.chatW ? h.chatW : (uint32_t)std::max(60.f, std::min(720.f * s, (float)W - 72.f * s));   // a bit wider than the open chat box (640), so wide tables such as !overalltop wrap the same in both
+      const uint32_t sz = text_size_for_px((uint32_t)(h.chatFont * s + .5f)); const uint8_t* ct = (const uint8_t*)h.chat.data(); const uint32_t cn = (uint32_t)h.chat.size();
+      if (h.chatOled) text_hud_alpha_begin(153);   // hud-editor.js HUD_OLED_ALPHA
+      if (h.chatHistory) {   // +chat held (hud-feed.mjs, ch.history): the same lines in a dark box, as tall as its wrapped lines (at most 440 px), padding 6 x 10, drawn with the same call inside it
+        const float hw = std::max(60.f, std::min(640.f, W / 2.f - 170.f)); text_lv_config(0, 100, 100, sz, 0, 3, 200); const uint32_t lh = text_lv_line_height(0);
+        const float bh = std::min(440.f * s, (float)(text_hud_chat(0, 0, (uint32_t)(hw - 20 * s), 0, sz, 0, ct, cn, 0, 2 | 0x100) & 0xFFFF) * (float)lh + 12 * s);
+        text_hud_rect(3, left, bottom - bh, hw, bh, 0xCC1C150Cu);
+        text_hud_chat(left + 10 * s, bottom - 6 * s, (uint32_t)(hw - 20 * s), (uint32_t)(428 * s), sz, 0xFFFFFFFFu, ct, cn, 0, 2);
+      } else text_hud_chat(left, bottom, width, h.chatH ? h.chatH : (uint32_t)(440 * s), sz, 0xFFFFFFFFu, ct, cn, 0, 2);   // bold (style 2), as the open chat box and the history view draw it
+      if (h.chatOled) text_hud_alpha_end();
+    }
+}
+
 void Hud::prepare(VkCommandBuffer cb, int W, int H, const HudNumbers& n) {
   Impl& h = *m; h.cur = nullptr; if (!h.ok) return;
   W = std::max(1, (int)std::lround((double)W / h.uiScale)); H = std::max(1, (int)std::lround((double)H / h.uiScale));   // the list is laid out in layout pixels (the page's CSS pixels); record() scales it to the framebuffer: Windows display scaling
@@ -629,18 +645,7 @@ void Hud::prepare(VkCommandBuffer cb, int W, int H, const HudNumbers& n) {
     const uint32_t st = tf::state();
     chatLineSpacing(h.chatSpacing);   // before the chat box, the feed and the history box
     h.drawTextField(W, H);
-    if (!(st & (TF_STATE_CHAT | TF_STATE_TEAM | TF_STATE_CONSOLE)) && !h.chat.empty() && !h.chatHidden) {   // the chat feed: the HUD layout's place and size, by default bottom-left at 36 / 90, the last lines in white / green
-      const float s = 1.f; const float left = h.chatX >= 0 ? std::round((float)(h.chatX * W)) : 36 * s, bottom = h.chatY >= 0 ? std::round((float)(h.chatY * H)) : (float)H - 90 * s; const uint32_t width = h.chatW ? h.chatW : (uint32_t)std::max(60.f, std::min(720.f * s, (float)W - 72.f * s));   // a bit wider than the open chat box (640), so wide tables such as !overalltop wrap the same in both
-      const uint32_t sz = text_size_for_px((uint32_t)(h.chatFont * s + .5f)); const uint8_t* ct = (const uint8_t*)h.chat.data(); const uint32_t cn = (uint32_t)h.chat.size();
-      if (h.chatOled) text_hud_alpha_begin(153);   // hud-editor.js HUD_OLED_ALPHA
-      if (h.chatHistory) {   // +chat held (hud-feed.mjs, ch.history): the same lines in a dark box, as tall as its wrapped lines (at most 440 px), padding 6 x 10, drawn with the same call inside it
-        const float hw = std::max(60.f, std::min(640.f, W / 2.f - 170.f)); text_lv_config(0, 100, 100, sz, 0, 3, 200); const uint32_t lh = text_lv_line_height(0);
-        const float bh = std::min(440.f * s, (float)(text_hud_chat(0, 0, (uint32_t)(hw - 20 * s), 0, sz, 0, ct, cn, 0, 2 | 0x100) & 0xFFFF) * (float)lh + 12 * s);
-        text_hud_rect(3, left, bottom - bh, hw, bh, 0xCC1C150Cu);
-        text_hud_chat(left + 10 * s, bottom - 6 * s, (uint32_t)(hw - 20 * s), (uint32_t)(428 * s), sz, 0xFFFFFFFFu, ct, cn, 0, 2);
-      } else text_hud_chat(left, bottom, width, h.chatH ? h.chatH : (uint32_t)(440 * s), sz, 0xFFFFFFFFu, ct, cn, 0, 2);   // bold (style 2), as the open chat box and the history view draw it
-      if (h.chatOled) text_hud_alpha_end();
-    }
+    h.drawChatFeed(W, H);
     if (st & TF_STATE_COMPOSING) { float cr[4] = {}; text_tf_caret_rect(cr); tf::setCaret(cr[0] * h.uiScale, cr[1] * h.uiScale, cr[2] * h.uiScale, cr[3] * h.uiScale); }   // framebuffer px, for the IME's candidate window
   }
   text_hud_el_frame_part((uint32_t)W, (uint32_t)H, nowMs(), 1);   // above the chat / console
@@ -676,7 +681,9 @@ void Hud::prepareReplay(VkCommandBuffer cb, int W, int H, ReplaySession& replay,
   double t = 0; int flags = 0;
   if (replay.time(std::chrono::steady_clock::now(), t, flags)) replay.drawBar(t);
   h.pumpLog();
+  chatLineSpacing(h.chatSpacing);
   h.drawTextField(W, H);
+  h.drawChatFeed(W, H);
   const uint32_t bytes = text_hud_finish();
   if (!bytes) return;
   h.cur = text_hud_out();

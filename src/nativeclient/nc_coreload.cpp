@@ -27,6 +27,10 @@ static void* g_module = nullptr;
 static std::string g_used;
 static CoreNet g_net;
 const CoreNet& coreNet() { return g_net; }
+static double (*g_followEventTime)(int, double) = nullptr;
+double followSoundTime(int slot, double receivedAt) {
+  return g_followEventTime ? g_followEventTime(slot, receivedAt) : receivedAt;
+}
 static decltype(&qc_ses_match) g_match = nullptr;
 static decltype(&qc_ses_hud) g_hud = nullptr;
 static decltype(&qc_ses_hud_keys) g_hudKeys = nullptr;
@@ -275,6 +279,7 @@ bool loadCore(const std::vector<std::string>& dirs, const std::string& devPath, 
     g_chatSpacing = reinterpret_cast<decltype(g_chatSpacing)>(symbol("text_chat_line_spacing"));
     g_physicsMode = reinterpret_cast<decltype(g_physicsMode)>(symbol("rc_set_physics_mode"));
     g_physicsVisible = reinterpret_cast<decltype(g_physicsVisible)>(symbol("rc_set_physics_visible"));
+    bindSymbol(module, g_followEventTime, "qc_peer_follow_event_time");
     CoreNet net;
     net.in = reinterpret_cast<decltype(net.in)>(symbol("qc_ses_net_in"));
     net.out = reinterpret_cast<decltype(net.out)>(symbol("qc_ses_net_out"));

@@ -29,7 +29,7 @@ class Hub {
  public:
   void post(HubRequest request);
   void setSink(void (*sink)(const HubEvent&)) { sink_ = sink; }
-  void service(const std::function<void(int, const std::string&)>& follow = {});
+  void service(const std::function<void(int, const std::string&, double)>& follow = {});
   void openStandalone(const std::string& url, std::string hello);
   void shutdown();
   void sendText(std::string text) { post({HubRequest::Text, sid_, 0, 0, 0, 0, std::move(text)}); }
@@ -37,6 +37,7 @@ class Hub {
   void mapReady(std::string_view map);
   bool connected() const { return live_ && socket_.connected(); }
   unsigned generation() const { return generation_; }
+  unsigned mapRevision() const { return mapRevision_; }
   void state(const QcWireState& state);
   void fact(int kind, int a = 0, int b = 0, double value = 0, std::string_view text = {});
   void effect(int kind, int flags, int id, int mode, const double* pos, double yaw = 0, double pitch = 0);
@@ -58,7 +59,7 @@ class Hub {
   std::vector<NetRaw> incoming_;
   size_t inputOffset_ = 0, inputCount_ = 0, outputOffset_ = 0, outputSize_ = 0;
   std::array<uint8_t, QC_NET_OUTPUT_CAP> output_{};
-  unsigned generation_ = 0;
+  unsigned generation_ = 0, mapRevision_ = 0;
   int sid_ = 0;
   bool live_ = false, helloSent_ = false, loadedSent_ = false, spectating_ = false;
   bool orderedFacts_ = false;

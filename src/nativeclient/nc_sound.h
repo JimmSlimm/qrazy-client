@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <deque>
+#include <utility>
 
 namespace nc {
 
@@ -49,13 +51,17 @@ inline void pageSound(const J& fact) {
   soundEvent(kind, cue);
 }
 
-inline bool isFollowedSender(int followed, const std::string& id) {
-  if (followed <= 0 || id.empty()) return false;
+inline int followedSenderSlot(int followed, const std::string& id) {
+  if (followed <= 0 || id.empty()) return -1;
   for (int slot = 0; slot < QC_PEER_MAX; ++slot) {
     QcPeerInfo peer{};
-    if (qc_peer_info(slot, &peer) && peer.number == followed) return id == peer.id;
+    if (qc_peer_info(slot, &peer) && peer.number == followed) return id == peer.id ? slot : -1;
   }
-  return false;
+  return -1;
+}
+
+inline bool isFollowedSender(int followed, const std::string& id) {
+  return followedSenderSlot(followed, id) >= 0;
 }
 
 inline void watchedSound(const J& message, int followed) {
@@ -112,5 +118,28 @@ inline void watchedSound(const J& message, int followed) {
     }
   }
 }
+
+class FollowSoundQueue {
+public:
+  void enqueue(J message, double due) {
+    // Keep the accepted prefix intact if rendering stops consuming the queue.
+    if (pending_.size() < 256 && std::isfinite(due))
+      pending_.push_back({due, std::move(message)});
+  }
+
+  void playThrough(double poseTime, int followed) {
+    // A jitter correction can move a later packet's deadline backwards.
+    while (!pending_.empty() && pending_.front().due <= poseTime) {
+      watchedSound(pending_.front().message, followed);
+      pending_.pop_front();
+    }
+  }
+
+  void clear() { pending_.clear(); }
+
+private:
+  struct SoundList { double due; J message; };
+  std::deque<SoundList> pending_;
+};
 
 } // namespace nc

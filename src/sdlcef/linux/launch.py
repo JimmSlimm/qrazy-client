@@ -37,6 +37,54 @@ def helper(operation):
     if not reply.get('ok'):raise ValueError('Signed updater refused the operation')
     return reply['data']
 
+def update_notification(message, previous=None, installing=False):
+    """Use the desktop's notification area while the browser is closed."""
+    environment={k:v for k,v in os.environ.items() if k not in ('LD_LIBRARY_PATH','LD_PRELOAD')}
+    command=['/usr/bin/notify-send','--app-name=Qrazy','--print-id',
+             '--expire-time='+('0' if installing else '10000')]
+    if previous:
+        command+=['--replace-id='+previous]
+    try:
+        result=subprocess.run(command+['Qrazy update',message],capture_output=True,text=True,timeout=3,env=environment)
+        notification=result.stdout.strip()
+        if result.returncode==0 and notification.isascii() and notification.isdecimal():
+            return notification
+    except (OSError,ValueError,subprocess.SubprocessError):
+        pass
+    return None
+
+def update_dialog():
+    # Keep the verified, bundled SDL mapped across the runtime swap.
+    import ctypes
+    try:
+        dialog=ctypes.CDLL(str(ROOT/'runtime/libSDL3.so.0')).SDL_ShowSimpleMessageBox
+        dialog.argtypes=[ctypes.c_uint32,ctypes.c_char_p,ctypes.c_char_p,ctypes.c_void_p]
+        dialog.restype=ctypes.c_bool
+        return dialog
+    except (OSError,AttributeError):
+        return None
+
+def install_update(profile, version):
+    dialog=update_dialog()
+    notification=update_notification('Installing and verifying the update. Please wait before reopening Qrazy.',installing=True)
+    error=None
+    try:
+        worker_lock=lock(profile/'desktop-worker.lock')
+        try:
+            helper('install')
+            installed=helper('verify')['manifest']['version']
+            if installed==version:
+                raise ValueError('The installed version did not change')
+        finally:
+            os.close(worker_lock)
+    except Exception as failure:
+        error=failure
+    if error is None:
+        message=f'Qrazy {installed} is installed. You can reopen Qrazy now.'
+    else:
+        message='The update did not finish. Open Qrazy again to recover the installation.'
+    return dialog,notification,message,error
+
 def run_logged(command, profile, **kwargs):
     """Bounded private diagnostics; subprocess crashes are never a clean exit."""
     log=profile/'launch.log';previous=profile/'launch.previous.log'
@@ -83,15 +131,23 @@ def main():
     for key in ('LD_PRELOAD','NODE_OPTIONS','NODE_PATH','QRAZY_PROTOTYPE_ROOT','QRAZY_PROTOTYPE_LOCK_FD'):environment.pop(key,None)
     # Parent retains locks through child CEF shutdown and installation. No relaunch.
     code=run_logged([str(ROOT/'runtime/qrazy-sdl-cef')],profile,cwd=ROOT/'runtime',env=environment,pass_fds=(host_lock,))
+    outcome=None
     if code==42:
-        worker_lock=lock(profile/'desktop-worker.lock')
-        helper('install')
-        helper('verify')
-        os.close(worker_lock)
-        print('Qrazy update installed and verified. Open Qrazy manually.')
+        outcome=install_update(profile,version)
     elif code:
         raise ValueError('Qrazy exited with code '+str(code)+'. Keep this folder and report '+str(profile/'launch.log'))
     os.close(host_lock);os.close(install_lock)
+    if outcome is not None:
+        dialog,notification,message,error=outcome
+        print(message, file=sys.stderr if error else sys.stdout)
+        if notification or dialog is None:
+            notified=update_notification(message,notification)
+        else:
+            notified=None
+        if not notified and dialog is not None:
+            dialog(0x10 if error else 0x40,b'Qrazy update',message.encode(),None)
+        if error is not None:
+            raise ValueError('Update installation did not complete: '+str(error)) from error
 
 if __name__=='__main__':
     try:main()

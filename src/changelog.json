@@ -1,6 +1,22 @@
 {
   "releases": [
     {
+      "version": "0.8.7",
+      "date": "2026-12-12",
+      "added": [],
+      "changed": [
+        "Windows and Linux: Client updates now show download activity, when an update is ready, and retry messages.",
+        "Windows: A progress window shows while an update installs after Qrazy closes.",
+        "Linux: A desktop notification says when an update is installing, when you can reopen Qrazy, and if installing fails.",
+        "Windows and Linux: HQ replays prepare more per loading frame, and the FPS cap is skipped while loading."
+      ],
+      "fixed": [
+        "Windows and Linux: Sounds from the player you are spectating wait for their view to catch up after network lag.",
+        "Linux: Vote announcements stay muted when you switch away from a match.",
+        "Linux: The menu no longer slows down and stutters after a while."
+      ]
+    },
+    {
       "version": "0.8.6",
       "date": "2026-12-11",
       "added": [

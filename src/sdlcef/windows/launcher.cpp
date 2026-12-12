@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <aclapi.h>
 #include <sddl.h>
+#include <shlobj.h>
+#pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #include "updater_control.h"
 #include "client_destination.h"
 namespace {
@@ -13,6 +15,21 @@ struct Lock {
   bool Open(const std::filesystem::path& p){if(!Production::NoLinks(p))return false;handle=CreateFileW(p.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_ALWAYS,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);return handle!=INVALID_HANDLE_VALUE;}
 };
 int Failure(const wchar_t* text){MessageBoxW(nullptr,text,L"Qrazy",MB_OK|MB_ICONERROR);return 1;}
+bool InstallWithProgress(const std::filesystem::path& root, std::string& output) {
+  const HRESULT initialized=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+  IProgressDialog* dialog=nullptr;
+  if(SUCCEEDED(initialized)&&SUCCEEDED(CoCreateInstance(CLSID_ProgressDialog,nullptr,
+      CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&dialog)))) {
+    dialog->SetTitle(L"Qrazy update");
+    dialog->SetLine(1,L"Installing and verifying the Qrazy update...",FALSE,nullptr);
+    dialog->SetLine(2,L"Please wait before reopening Qrazy.",FALSE,nullptr);
+    dialog->StartProgressDialog(nullptr,nullptr,PROGDLG_NOTIME|PROGDLG_NOCANCEL|PROGDLG_MARQUEEPROGRESS,nullptr);
+  }
+  const bool installed=Production::Helper(root,L"install",output);
+  if(dialog){dialog->StopProgressDialog();dialog->Release();}
+  if(SUCCEEDED(initialized))CoUninitialize();
+  return installed;
+}
 bool SandboxRead(const std::filesystem::path& runtime) {
   if(!Production::NoLinks(runtime))return false;
   PSECURITY_DESCRIPTOR security=nullptr;PACL old_acl=nullptr,new_acl=nullptr;
@@ -88,7 +105,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR command,int) {
   if(code==Production::InstallExit)return 2;
 #endif
   if(code==Production::InstallExit){Lock host,worker;if(!host.Open(profile/L"host.lock")||!worker.Open(profile/L"desktop-worker.lock"))return Failure(L"Update refused because a Qrazy process still owns the profile. Close it normally and try again.");
-    output.clear();if(!Production::Helper(root,L"install",output)) {
+    output.clear();if(!InstallWithProgress(root,output)) {
       std::wstring text=L"Update installation failed. Keep the folder intact for recovery on your next manual launch.";
       auto at=output.find("\"reason\":\"");
       if(at!=std::string::npos){auto from=at+10,to=output.find('"',from);if(to!=std::string::npos&&to>from&&to-from<=160){

@@ -8,6 +8,18 @@
 
 namespace nc {
 
+// Keep the first batch's count for progress, even when a frame finishes many batches.
+template<class Prepare, class Cancelled, class Clock = std::chrono::steady_clock>
+int prepareReplayFrame(Prepare prepare, Cancelled cancelled, int& total) {
+  const auto deadline = Clock::now() + std::chrono::milliseconds(8);
+  for (;;) {
+    const int remaining = prepare();
+    if (remaining <= 0) return remaining;
+    if (!total) total = remaining + 512;
+    if (Clock::now() >= deadline || cancelled()) return remaining;
+  }
+}
+
 struct ReplayOpen {
   int id = 0;
   bool runway = false, vql = false, strafe = false, hook = false;

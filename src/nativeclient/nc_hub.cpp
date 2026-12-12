@@ -107,6 +107,7 @@ bool Hub::drain() {
 }
 
 void Hub::mapLoading() {
+  ++mapRevision_;
   readyMap_.clear();
   loadedSent_ = false;
   if (!coreNet()) return;
@@ -186,7 +187,7 @@ void Hub::effect(int kind, int flags, int id, int mode, const double* pos, doubl
   retryEffects_.push_back(e);
 }
 
-void Hub::service(const std::function<void(int, const std::string&)>& follow) {
+void Hub::service(const std::function<void(int, const std::string&, double)>& follow) {
   if (!coreNet()) return;
   if (opening_.valid()) {
     if (opening_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
@@ -266,10 +267,11 @@ void Hub::service(const std::function<void(int, const std::string&)>& follow) {
     const auto& r = incoming_[inputOffset_];
     if (r.data.size() > size_t(std::numeric_limits<int>::max())) { ++inputOffset_; continue; }
     const auto* bytes = reinterpret_cast<const uint8_t*>(r.data.data());
-    int bits = coreNet().in(r.binary, bytes, int(r.data.size()), now());
+    const double receivedAt = now();
+    int bits = coreNet().in(r.binary, bytes, int(r.data.size()), receivedAt);
     if (bits == -2) {
       drain();
-      bits = coreNet().in(r.binary, bytes, int(r.data.size()), now());
+      bits = coreNet().in(r.binary, bytes, int(r.data.size()), receivedAt);
       if (bits == -2) break;
     }
     if (traceFollowHud && !r.binary) {
@@ -281,7 +283,10 @@ void Hub::service(const std::function<void(int, const std::string&)>& follow) {
                                 msg.str("r").c_str(), msg.num("t", -1), bits);
       }
     }
-    if (!r.binary && passedMapVote(r.data)) qc_peer_clear_samples();
+    if (!r.binary && passedMapVote(r.data)) {
+      ++mapRevision_;
+      qc_peer_clear_samples();
+    }
     if (bits > 0) {
       if (bits & QC_NET_PUMP) drain();
       // The hub ignores everything sent before the join completes, and the core
@@ -293,7 +298,7 @@ void Hub::service(const std::function<void(int, const std::string&)>& follow) {
       }
       if (!r.binary && (bits & QC_NET_PAGE) && sink_ && sid_) sink_({sid_, "message", r.data});
       if (!r.binary && follow && (bits & (QC_NET_FOLLOW_SOUND | QC_NET_FOLLOW_STATE)))
-        follow(bits, r.data);
+        follow(bits, r.data, receivedAt);
     }
     ++inputOffset_;
   }

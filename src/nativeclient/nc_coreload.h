@@ -20,6 +20,7 @@ struct CoreNet {
   explicit operator bool() const { return in && out && state && fact && effect; }
 };
 const CoreNet& coreNet();
+double followSoundTime(int slot, double receivedAt);
 struct RaceFlag { double origin[3]; int32_t kind, taken, expected, reserved; };
 int raceFlags(RaceFlag* out, int capacity);
 bool renderPhysicsSupported();

@@ -21,7 +21,7 @@ add_library(QrazyLauncherObject OBJECT launcher.cpp)
 target_compile_options(QrazyLauncherObject PRIVATE /W4 /WX /EHsc)
 add_executable(QrazyPortable WIN32 $<TARGET_OBJECTS:QrazyLauncherObject> "${CMAKE_CURRENT_BINARY_DIR}/qrazy.rc")
 set_target_properties(QrazyPortable PROPERTIES OUTPUT_NAME Qrazy)
-target_link_libraries(QrazyPortable PRIVATE bcrypt.lib user32.lib advapi32.lib)
+target_link_libraries(QrazyPortable PRIVATE bcrypt.lib user32.lib advapi32.lib ole32.lib uuid.lib)
 
 set(QRAZY_CONTROL_DIR "" CACHE PATH "Prepared public updater controls and generated pins")
 target_include_directories(Qrazy PRIVATE "${QRAZY_CONTROL_DIR}")

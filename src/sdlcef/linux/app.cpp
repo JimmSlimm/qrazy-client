@@ -89,6 +89,33 @@ QrazyWindows::ServerRetry server_retry;
 uint64_t connect_started=0;
 int render_rate = 0;
 FramePacing pacing; /* VSync-off frame pacing, see frame_pacing.h */
+/* Bench mode: time spent in the client's browser callbacks, which run inside CefDoMessageLoopWork on the thread that reads the mouse.
+   Every call is counted; a minute's totals are logged, and a single call over 5 ms is logged at once. */
+struct SlowCall {
+  const char* what; std::string detail; std::chrono::steady_clock::time_point at = std::chrono::steady_clock::now();
+  static bool On() { static const bool on = std::getenv("QRAZY_NC_BENCH") != nullptr; return on; }
+  static std::map<std::string, std::pair<long, double>>& Totals() { static std::map<std::string, std::pair<long, double>> t; return t; }
+  static void Add(const std::string& key, double ms) { auto& e = Totals()[key]; ++e.first; e.second += ms; }
+  explicit SlowCall(const char* name) : what(name) {}
+  ~SlowCall() {
+    if (!On()) return;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - at).count();
+    Add(detail.empty() ? std::string(what) : std::string(what) + " " + detail, ms);
+    if (ms < 5) return;
+    const time_t wall = time(nullptr); char clock[16] = ""; if (const tm* local = localtime(&wall)) strftime(clock, sizeof clock, "%H:%M:%S", local);
+    std::fprintf(stderr, "hitch %s browser call %s %s took %.1f ms\n", clock, what, detail.c_str(), ms);
+  }
+  static void Report(double busy_ms_per_s) {   // once a minute
+    long pages = 0; if (FILE* f = std::fopen("/proc/self/statm", "r")) { long total = 0, resident = 0; if (std::fscanf(f, "%ld %ld", &total, &resident) == 2) pages = resident; std::fclose(f); }
+    std::vector<std::pair<double, std::string>> rows;
+    for (auto& [key, e] : Totals()) { char line[200]; std::snprintf(line, sizeof line, "%s n=%ld %.0f ms", key.c_str(), e.first, e.second); rows.push_back({e.second, line}); }
+    std::sort(rows.rbegin(), rows.rend());
+    const time_t wall = time(nullptr); char clock[16] = ""; if (const tm* local = localtime(&wall)) strftime(clock, sizeof clock, "%H:%M:%S", local);
+    std::string text; for (size_t i = 0; i < rows.size() && i < 9; ++i) text += " | " + rows[i].second;
+    std::fprintf(stderr, "stats %s rss=%ldMB cef-busy=%.0fms/s%s\n", clock, pages * sysconf(_SC_PAGESIZE) / 1048576, busy_ms_per_s, text.c_str());
+    Totals().clear();
+  }
+};
 TimerBeginClock pacing_clock;
 DesktopWorker desktop_worker;
 #include "profile_lock.h"
@@ -434,6 +461,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
   void OnDownloadUpdated(CefRefPtr<CefBrowser>,CefRefPtr<CefDownloadItem> item,CefRefPtr<CefDownloadItemCallback> callback) override {if(!DemoDownload::TrustedBlob(item->GetOriginalUrl().ToString()))callback->Cancel();}
   bool OnFileDialog(CefRefPtr<CefBrowser>,FileDialogMode,const CefString&,const CefString&,const std::vector<CefString>&,const std::vector<CefString>&,const std::vector<CefString>&,CefRefPtr<CefFileDialogCallback> callback) override { callback->Cancel();return true; }
   bool GetScreenInfo(CefRefPtr<CefBrowser>,CefScreenInfo& info) override {
+    SlowCall call("screen-info");
     int pw,ph;SDL_GetWindowSizeInPixels(window,&pw,&ph);
     info.device_scale_factor=1;
     info.rect=CefRect(0,0,pw,ph);info.available_rect=info.rect;return true;
@@ -546,10 +574,11 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
   // The one exception: the client's own freeze log (freeze_log.h).
   bool OnConsoleMessage(CefRefPtr<CefBrowser>, cef_log_severity_t, const CefString& message,
                         const CefString& source, int) override {
+    SlowCall call("console");
     if(source.ToString()==kFreezeLogUrl)std::fprintf(stderr,"%s\n",message.ToString().substr(0,600).c_str());
     return true;
   }
-  void GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) override { int w,h; SDL_GetWindowSizeInPixels(window, &w,&h); rect = CefRect(0,0,std::max(w,1),std::max(h,1)); }
+  void GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) override { SlowCall call("view-rect"); int w,h; SDL_GetWindowSizeInPixels(window, &w,&h); rect = CefRect(0,0,std::max(w,1),std::max(h,1)); }
   void OnAfterCreated(CefRefPtr<CefBrowser> b) override {
     browser = b;
     SyncScale();
@@ -597,6 +626,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
   void OnPopupShow(CefRefPtr<CefBrowser>, bool show) override { popup_visible=show; dirty=true; }
   void OnPopupSize(CefRefPtr<CefBrowser>, const CefRect& rect) override { popup_rect=rect; dirty=true; }
   bool OnCursorChange(CefRefPtr<CefBrowser>, CefCursorHandle, cef_cursor_type_t type, const CefCursorInfo&) override {
+    SlowCall call("cursor");
     if (hidden_check || MatchShown()) return true; /* the hidden page does not pick the match's cursor */
     SDL_SystemCursor shape = SDL_SYSTEM_CURSOR_DEFAULT;
     if (type == CT_HAND) shape = SDL_SYSTEM_CURSOR_POINTER;
@@ -720,6 +750,8 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     auto data=Dict(); data->SetString("type","fullscreen"); data->SetBool("value",!!(SDL_GetWindowFlags(window)&SDL_WINDOW_FULLSCREEN)); Send(data);
   }
   bool OnProcessMessageReceived(CefRefPtr<CefBrowser> b, CefRefPtr<CefFrame> frame, CefProcessId source, CefRefPtr<CefProcessMessage> msg) override {
+    SlowCall call("message");
+    if (SlowCall::On()) call.detail = msg->GetName().ToString();
     if(source==PID_RENDERER && frame && frame->IsMain() && msg->GetName()=="qrazy.imageStrength"){
       auto args=msg->GetArgumentList();
       if(args->GetSize()==1 && args->GetType(0)==VTYPE_INT){
@@ -746,6 +778,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
       const int operation = args->GetInt(0);
       if (operation < 0 || operation >= static_cast<int>(std::size(QrazyLinuxNative::bindings)) ||
           args->GetString(1).length() > QrazyLinuxNative::bindings[operation].limit) return true;
+      if (SlowCall::On()) call.detail = "native op " + std::to_string(operation);
       native_view.Message(window, frame, prototype_profile, operation, args->GetString(1).ToString(), pacing.vsync, pacing.max_fps);
       if (native_view.Shown() && captured) Release("native-match");
       return true;
@@ -914,6 +947,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     copy_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-begin).count();
   }
   void OnPaint(CefRefPtr<CefBrowser>, PaintElementType type, const RectList&, const void* pixels, int w, int h) override {
+    SlowCall call("paint");
     if (memory_paint) {
       ++frames;
       if (SkipPaint()) return;
@@ -927,6 +961,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     ++errors; std::fprintf(stderr, "QRAZY required accelerated rendering missing; CPU paint rejected\n"); closing = true;
   }
   void OnAcceleratedPaint(CefRefPtr<CefBrowser>, PaintElementType type, const RectList&, const CefAcceleratedPaintInfo& info) override {
+    SlowCall call("accelerated-paint");
     ++frames;
     if (SkipPaint()) return;
     const auto begin = std::chrono::steady_clock::now();
@@ -1265,15 +1300,35 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
     auto last_present = std::chrono::steady_clock::now();
     auto refresh_at = std::chrono::steady_clock::now();
     bool match_was_shown = false;
+    const bool hide_page = std::getenv("QRAZY_HIDE_PAGE") != nullptr;
+    const bool trace_input = std::getenv("QRAZY_NC_BENCH") != nullptr;
+    std::chrono::steady_clock::time_point pass_began{};
+    double last_cef = 0, last_other = 0, report_pump_ms = 0;
+    std::chrono::steady_clock::time_point report_at{};
     while (!closed) {
       ++passes;
       loop_at = SDL_GetTicks(); paints_this_pass = 0; copied_this_pass = dropped_this_pass = 0;
       const auto pump_begin=std::chrono::steady_clock::now();
-      CefDoMessageLoopWork();client->PumpDesktop();client->PumpRetry();
+      CefDoMessageLoopWork();
+      const auto cef_done=std::chrono::steady_clock::now();
+      if(trace_input){SlowCall::Add("LOOP CefDoMessageLoopWork",std::chrono::duration<double,std::milli>(cef_done-pump_begin).count());if(cef_done>=report_at){if(report_at.time_since_epoch().count())SlowCall::Report((pump_ms-report_pump_ms)/60),report_pump_ms=pump_ms;if(client->browser)if(auto f=client->browser->GetMainFrame())f->ExecuteJavaScript(R"QJS((function(){var q=window.__qs;var nm=function(f){try{return typeof f==="function"?(f.name||String(f).replace(/\s+/g," ").slice(0,60)):"str"}catch(e){return"?"}};var hit=function(m,f){var k=nm(f);m[k]=(m[k]||0)+1};if(!q){q=window.__qs={raf:{},to:{},iv:{},fe:0,loaf:{},loafN:0,loafMs:0,last:performance.now()};var r=window.requestAnimationFrame;window.requestAnimationFrame=function(f){hit(q.raf,f);return r.call(window,f)};var t=window.setTimeout;window.setTimeout=function(f){hit(q.to,f);return t.apply(window,arguments)};var i=window.setInterval;window.setInterval=function(f){hit(q.iv,f);return i.apply(window,arguments)};var fe=window.fetch;if(fe)window.fetch=function(){q.fe++;return fe.apply(window,arguments)};try{new PerformanceObserver(function(l){l.getEntries().forEach(function(e){q.loafN++;q.loafMs+=e.duration;(e.scripts||[]).forEach(function(s){var k=Math.round(s.duration)>0?(s.sourceFunctionName||"?")+" "+String(s.sourceURL||"").split("?")[0].split("/").pop()+":"+s.sourceCharPosition+" "+String(s.invoker||"").split("/").pop():"";if(k)q.loaf[k]=(q.loaf[k]||0)+s.duration})})}).observe({type:"long-animation-frame"})}catch(e){}console.warn("page-stats installed");return}var n=(performance.now()-q.last)/1000;var top=function(m,d){return Object.keys(m).sort(function(a,b){return m[b]-m[a]}).slice(0,4).map(function(k){return k+"="+(d?(m[k]/n).toFixed(1)+"/s":Math.round(m[k])+"ms")}).join(" ; ")};console.warn("page-stats "+document.visibilityState+" qtcOn="+window.__qtcOn+" nodes="+document.getElementsByTagName("*").length+" heapMB="+(performance.memory?(performance.memory.usedJSHeapSize/1048576).toFixed(0):"?")+" fetch/s="+(q.fe/n).toFixed(1)+" loaf="+q.loafN+" ("+Math.round(q.loafMs)+"ms) | raf: "+top(q.raf,1)+" | timeout: "+top(q.to,1)+" | interval-set: "+top(q.iv,0).replace(/ms/g,"")+" | loaf-scripts: "+top(q.loaf,0));q.raf={};q.to={};q.iv={};q.fe=0;q.loaf={};q.loafN=0;q.loafMs=0;q.last=performance.now()})();)QJS",kFreezeLogUrl,0);report_at=cef_done+std::chrono::seconds(60);}}
+      client->PumpDesktop();client->PumpRetry();
 #ifdef QRAZY_NATIVE_VULKAN
       if (client->browser) native_view.Pump(window, client->browser->GetMainFrame());
 #endif
+      /* Bench mode: a pass that kept mouse input from the match, and where the time went. */
+      if(trace_input){
+        const auto ms=[](auto a,auto b){return std::chrono::duration<double,std::milli>(b-a).count();};
+        const double pass=pass_began.time_since_epoch().count()?ms(pass_began,pump_begin):0;
+        if(MatchShown()&&(pass>10||last_cef+last_other>10)){
+          const time_t wall=time(nullptr);char at[16]="";if(const tm* local=localtime(&wall))strftime(at,sizeof at,"%H:%M:%S",local);
+          std::fprintf(stderr,"hitch %s input held %.1f ms (page work %.1f, client work %.1f)\n",at,pass,last_cef,last_other);
+        }
+        last_cef=ms(pump_begin,cef_done);last_other=ms(cef_done,std::chrono::steady_clock::now());pass_began=pump_begin;
+      }
       /* Before this pass's events, so a key still held from the match never reaches the page. */
+      /* Experiment (QRAZY_HIDE_PAGE=1): while a match is shown, tell Chromium the page is hidden so it stops compositing and painting it. */
+      if (hide_page && client->browser && match_was_shown != MatchShown()) client->browser->GetHost()->WasHidden(!match_was_shown);
       if (match_was_shown && !MatchShown()) client->BackFromMatch();
       match_was_shown = MatchShown();
       pump_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-pump_begin).count();
@@ -1296,6 +1351,12 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
       while (SDL_PollEvent(&event)) {
         if (hidden_check) continue; // Never act on input, focus or cursor during background checks.
         if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) closing = true;
+        const bool focus_lost = event.type == SDL_EVENT_WINDOW_FOCUS_LOST || event.type == SDL_EVENT_WINDOW_MINIMIZED;
+        const bool focus_gained = event.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
+        // The page still plays vote announcements while the native match owns the window.
+        if ((focus_lost || focus_gained) && client->browser && event.window.windowID == SDL_GetWindowID(window)) {
+          client->browser->GetHost()->SetAudioMuted(focus_lost || client->recovering || client->loading || appReplayActive());
+        }
 #ifdef QRAZY_NATIVE_VULKAN
         if (native_view.Shown()) {
           if (client->cursor) { SDL_SetCursor(SDL_GetDefaultCursor()); SDL_DestroyCursor(client->cursor); client->cursor=nullptr; } /* a hand left over from the menu */
@@ -1310,15 +1371,15 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
         if ((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) && client->SwallowKey(event.key)) continue;
         if (event.type == SDL_EVENT_WINDOW_EXPOSED || event.type == SDL_EVENT_WINDOW_RESTORED || event.type == SDL_EVENT_WINDOW_SHOWN) client->dirty = client->card_dirty = true;
         if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) client->dirty = true;
-        if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST || event.type == SDL_EVENT_WINDOW_MINIMIZED) {
+        if (focus_lost) {
           client->ConfirmInstall(false);
-          if (client->browser) { client->browser->GetHost()->SetFocus(false); client->browser->GetHost()->SetAudioMuted(true); }
+          if (client->browser) client->browser->GetHost()->SetFocus(false);
           client->Release("focus");client->selection.clear();if(client->browser)client->browser->GetHost()->ImeCancelComposition();client->composing=false;
           auto data=Dict(); data->SetString("type","focus"); data->SetBool("focused",false); client->Send(data);
         }
-        if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
+        if (focus_gained) {
           if(!captured)SDL_StartTextInput(window);
-          if (client->browser) { client->browser->GetHost()->SetFocus(true); client->browser->GetHost()->SetAudioMuted(client->recovering||client->loading||appReplayActive()); client->PacingKick("focus-gained"); }
+          if (client->browser) { client->browser->GetHost()->SetFocus(true); client->PacingKick("focus-gained"); }
           auto data=Dict(); data->SetString("type","focus"); data->SetBool("focused",true); client->Send(data);
         }
         if (event.type == SDL_EVENT_WINDOW_RESIZED || event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
@@ -1329,6 +1390,15 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
         if(event.type==SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED||event.type==SDL_EVENT_WINDOW_DISPLAY_CHANGED){if(client->browser){client->SyncScale();}}
         if(event.type==SDL_EVENT_TEXT_EDITING&&client->browser&&!captured&&!client->recovering&&!client->loading) {
           CefString text(event.edit.text);auto utf16=text.ToString16();
+          /* The same composition again (or "nothing" while nothing is composed) changes nothing, yet each call makes the page lay out and build ranges. */
+          static std::string last_edit;static bool last_edit_valid=false;
+          const std::string edit_key=std::string(event.edit.text?event.edit.text:"")+'|'+std::to_string(event.edit.start)+'|'+std::to_string(event.edit.length);
+          const bool same=(event.edit.text&&event.edit.text[0])?(client->composing&&last_edit_valid&&edit_key==last_edit):!client->composing;
+          if(SlowCall::On())SlowCall::Add(same?"ime-edit skipped":"ime-edit sent",0);
+          if(SlowCall::On()){static int shown=0;if(shown<60){++shown;const time_t w=time(nullptr);char c[16]="";if(const tm* l=localtime(&w))strftime(c,sizeof c,"%H:%M:%S",l);
+            std::fprintf(stderr,"ime-edit %s %s text=[%s] start=%d len=%d composing=%d focus=%d captured=%d match=%d\n",c,same?"skipped":"sent",event.edit.text?event.edit.text:"",event.edit.start,event.edit.length,client->composing?1:0,SDL_GetKeyboardFocus()==window?1:0,captured?1:0,MatchShown()?1:0);}}
+          last_edit=edit_key;last_edit_valid=true;
+          if(same)continue;
           auto index=[&](int points){size_t n=0;for(int i=0;i<std::max(0,points)&&n<utf16.size();++i){char16_t c=utf16[n++];if(c>=0xd800&&c<=0xdbff&&n<utf16.size()&&utf16[n]>=0xdc00&&utf16[n]<=0xdfff)++n;}return static_cast<uint32_t>(n);};
           if(utf16.empty()){client->browser->GetHost()->ImeCancelComposition();client->composing=false;}
           else {client->composing=true;CefCompositionUnderline line;line.range=CefRange(0,utf16.size());line.color=CefColorSetARGB(255,255,255,255);line.thick=false;

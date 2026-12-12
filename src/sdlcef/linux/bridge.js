@@ -332,9 +332,9 @@
   const updates=Object.freeze({
     version:1,
     getState:async()=>combinedState((await rpc('update-state')).data),
-    check:async()=>{await checkSiteUpdate();const state=combinedState((await rpc('update-check')).data);emit(updateListeners,state);return state;},
-    download:async()=>{const state=combinedState((await rpc('update-check')).data);emit(updateListeners,state);return state;},
-    install:()=>rpc('update-install'),
+    check:async()=>{await checkSiteUpdate();return combinedState((await runClientUpdate(false)).data);},
+    download:async()=>{return combinedState((await runClientUpdate(false)).data);},
+    install:()=>runClientUpdate(true),
     refreshGame:async()=>{release();const result=await rpc('refresh-game');if(!result.ok)throw new Error('Unable to refresh game');return true;},
     reportLoadedBuild:async commit=>{if(validBuild(commit)){if(!loadedBuild)loadedBuild=commit;await checkSiteUpdate();}return {outdated:siteOutdated};},
     onChange:fn=>subscribe(updateListeners,fn)
@@ -349,17 +349,59 @@
 
 
   let clientNoticeState=null, clientNoticeDismissed='', clientCheckBusy=false, clientCheckTime=0, clientMessage=null;
+  let clientUpdateBusy=false, clientUpdateMessage='', clientUpdateGeneration=0;
   const clientMessageKey='qrazy-client-message-seen', clientMessageDismissedNow=new Set();
   function clientMessageSeen(id){
     if(clientMessageDismissedNow.has(id))return true;
     try{return localStorage.getItem(clientMessageKey)===id;}catch{return false;}
   }
   function clientMessageDismiss(id){clientMessageDismissedNow.add(id);try{localStorage.setItem(clientMessageKey,id);}catch{}}
+  function updateActivity(text) {
+    const status=document.createElement('section');
+    status.setAttribute('role','status');
+    status.style.cssText='position:fixed;bottom:32px;left:50%;transform:translateX(-50%);z-index:2147483647;width:min(460px,calc(100% - 64px));background:#0b1424;color:#edf2fa;border:2px solid #fbbf24;border-radius:12px;padding:16px;font:16px/1.5 system-ui;box-shadow:0 12px 40px #000a;pointer-events:none';
+    const label=document.createElement('strong');
+    label.textContent=text;
+    const progress=document.createElement('progress');
+    progress.setAttribute('aria-label',text);
+    progress.style.cssText='display:block;width:100%;margin-top:8px;accent-color:#fbbf24';
+    status.append(label,progress);
+    document.body.append(status);
+    return status;
+  }
+  async function runClientUpdate(install, knownAvailable=false) {
+    if(clientUpdateBusy)throw Error('An update action is already running.');
+    const activity=updateActivity(install?'Preparing to install the Qrazy update…':
+      knownAvailable?'Downloading and verifying the Qrazy update…':'Checking for and downloading a Qrazy update…');
+    clientUpdateBusy=true;
+    ++clientUpdateGeneration;
+    clientUpdateMessage='';
+    try {
+      const reply=await rpc(install?'update-install':'update-check');
+      if(!reply.ok||!reply.data)throw Error(reply.error||(install?'Installation could not start.':'Download failed.'));
+      if(install){
+        clientUpdateMessage=reply.data.phase==='cancelled'?'Installation cancelled. Qrazy is still open.':'Closing Qrazy to install the update…';
+      }else{
+        clientNoticeState=reply.data;
+        clientUpdateMessage=reply.data.phase==='ready'?'Download complete. The update is ready to install.':
+          reply.data.phase==='current'?'Qrazy is up to date.':reply.data.message||'Update check complete.';
+        emit(updateListeners,combinedState(reply.data));
+      }
+      return reply;
+    } catch(error) {
+      clientUpdateMessage=(install?'Could not start installation. ':'Could not download the update. ')+error.message+' Try again from the Client menu.';
+      throw Error(clientUpdateMessage);
+    } finally {
+      activity.remove();
+      clientUpdateBusy=false;
+    }
+  }
   async function checkClientNotice() {
     const menu=document.getElementById('overlay');
-    if(!menu||!menu.getClientRects().length||document.visibilityState==='hidden'||!document.hasFocus()||clientCheckBusy||Date.now()-clientCheckTime<5*60*1000)return;
+    if(!menu||!menu.getClientRects().length||document.visibilityState==='hidden'||!document.hasFocus()||clientCheckBusy||clientUpdateBusy||Date.now()-clientCheckTime<5*60*1000)return;
     clientCheckBusy=true;
-    try { const reply=await rpc('update-notice');if(reply.ok&&reply.data){clientCheckTime=Date.now();clientNoticeState=reply.data;clientMessage=reply.data.notice||null;renderClientNotice();} }
+    const generation=clientUpdateGeneration;
+    try { const reply=await rpc('update-notice');if(generation===clientUpdateGeneration&&reply.ok&&reply.data){clientCheckTime=Date.now();clientNoticeState=reply.data;clientMessage=reply.data.notice||null;renderClientNotice();} }
     catch { /* Offline checks stay quiet; the manual check remains available. */ }
     finally { clientCheckBusy=false; }
   }
@@ -383,11 +425,12 @@
     }
     if(showClient){
       add('h3','Client update · v'+state.version);
-      add('p','Installed: v'+state.installedVersion+'. Installing closes Qrazy. Reopen it manually afterward; the game will then load the latest site.');
+      add('p','Installed: v'+state.installedVersion+'. Installing closes Qrazy. Reopen it after installation finishes.');
+      if(clientUpdateMessage)add('p',clientUpdateMessage);
       if(state.notes)add('pre',state.notes).style.cssText='white-space:pre-wrap;overflow-wrap:anywhere;font:inherit';
       action(state.phase==='ready'?'Install client update':'Download client update',async()=>{
-        if(state.phase==='ready'){const reply=await rpc('update-install');if(!reply.ok)throw Error(reply.error||'Installation could not start');return;}
-        const reply=await rpc('update-check');if(!reply.ok)throw Error(reply.error||'Download failed');clientNoticeState=reply.data;emit(updateListeners,combinedState(reply.data));renderClientNotice();
+        try { await runClientUpdate(state.phase==='ready',true); }
+        finally { renderClientNotice(); }
       });
     }
     if(showGame){
@@ -503,14 +546,22 @@
       const panel=document.createElement('section');panel.id='qrazy-client-panel';panel.style.cssText='position:fixed;inset:10% 15%;overflow:auto;z-index:2147483647;background:#0b1424;color:#edf2fa;border:2px solid #fbbf24;border-radius:12px;padding:24px;font:16px/1.5 system-ui';
       const heading=document.createElement('h2');heading.textContent='Qrazy client';panel.append(heading);
       const versions=document.createElement('p');versions.textContent='Installed version: loading… · Next version: not checked';panel.append(versions);
-      const report=document.createElement('pre');report.textContent='Check for updates to find and download a newer verified client, or open Changelog to read the notes.';report.style.cssText='white-space:pre-wrap;overflow-wrap:anywhere';panel.append(report);
+      const report=document.createElement('pre');report.textContent='Check for updates to find and download a newer verified client, or open Changelog to read the notes.';report.style.cssText='white-space:pre-wrap;overflow-wrap:anywhere';report.setAttribute('role','status');panel.append(report);
       const actions=document.createElement('div');actions.style.cssText='display:flex;flex-wrap:wrap;gap:12px;margin-top:20px';panel.append(actions);
       let installButton=null,checkButton=null;
       const action=(label,fn,parent=actions)=>{const b=document.createElement('button');b.type='button';b.textContent=label;b.style.cssText='width:auto;margin:0;padding:10px 16px;font:15px system-ui;letter-spacing:normal';b.onclick=async event=>{if(!event.isTrusted||b.disabled)return;b.disabled=true;try{await fn();}catch(e){report.textContent=e.message;}finally{b.disabled=b===installButton?b.hidden:false;}};parent.append(b);return b;};
       let installedVersion='loading…';
       const showUpdate=state=>{installedVersion=state.installedVersion||installedVersion;versions.textContent=`Installed version: v${installedVersion} · Next version: ${state.version?'v'+state.version:state.phase==='current'?'none available':'not checked'}`;if(installButton){installButton.hidden=state.phase!=='ready';installButton.disabled=installButton.hidden;if(state.version)installButton.textContent=`Update to v${state.version}`;}if(checkButton)checkButton.hidden=state.phase==='ready';report.textContent=[state.phase?`Status: ${state.phase}`:'',(state.message||'').replace('Click Update to check and download.','Click Check for updates to check and download.'),state.notes||''].filter(Boolean).join('\n\n');};
-      checkButton=action('Check for updates',async()=>{report.textContent='Checking regular releases and downloading a verified update, if available…';showUpdate((await rpc('update-check')).data);});
-      installButton=action('Install downloaded update',async()=>{showUpdate((await rpc('update-install')).data);});installButton.disabled=true;installButton.hidden=true;
+      checkButton=action('Check for updates',async()=>{
+        const reply=await runClientUpdate(false);
+        showUpdate({...reply.data,message:clientUpdateMessage});
+        renderClientNotice();
+      });
+      installButton=action('Install downloaded update',async()=>{
+        await runClientUpdate(true);
+        report.textContent=clientUpdateMessage;
+        renderClientNotice();
+      });installButton.disabled=true;installButton.hidden=true;
       action('Changelog',async()=>{report.textContent=(await rpc('changelog')).data;});
       action('Open install folder',async()=>{const reply=await rpc('open-folder');if(reply.ok===false)throw Error(reply.error);report.textContent='Opened the install folder. To uninstall, close Qrazy and delete that folder; your settings are inside it.';});
       action('Close panel',async()=>panel.remove());
