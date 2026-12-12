@@ -7,7 +7,9 @@
 #include <cstring>
 #include <vector>
 #include "text_api.h"
-#if !defined(NC_WINDOWS)
+#if defined(NC_WINDOWS)
+#include <future>
+#else
 #include <SDL3/SDL.h>
 #endif
 
@@ -17,25 +19,23 @@ double inputSeconds(int64_t at) {
   return double(at) / qpcFrequency();
 }
 
-void Input::motion(double dx, double dy, int64_t at) {
+void Input::motion(double dx, double dy, int64_t at, long messageTime) {
   if (dx == 0 && dy == 0) return;
   if (recordMotion) {
-#if defined(NC_WINDOWS)
-    const long message = GetMessageTime();
-#else
-    const long message = 0;
-#endif
     if (!motionReceipt.oldQpc) {
       motionReceipt.oldQpc = at;
-      motionReceipt.oldMessage = message;
+      motionReceipt.oldMessage = messageTime;
     }
     motionReceipt.newQpc = at;
-    motionReceipt.newMessage = message;
+    motionReceipt.newMessage = messageTime;
   }
   qc_ses_mouse(dx, dy, inputSeconds(at));
 }
 
 void Input::reset(double now) {
+#if defined(NC_WINDOWS)
+  rawResetAt_ = int64_t(now * qpcFrequency());
+#endif
   qc_ses_reset(now, yaw, pitch);
   motionReceipt = {};
 }
@@ -248,23 +248,139 @@ void Input::cacheCodes() {
 
 #if defined(NC_WINDOWS)
 // ---- Windows: raw input and window messages
-void Input::attach(HWND hwnd) {
-  hwnd_ = capWnd_ = hwnd;
-  rawKeys_ = false;
-  gate_ = [hwnd] { return GetForegroundWindow() == hwnd; };
-  RAWINPUTDEVICE rid = {0x01, 0x02, 0, hwnd};   // generic desktop / mouse, delivered to this window even when the legacy mouse messages are not
-  if (!RegisterRawInputDevices(&rid, 1, sizeof rid)) logf("RegisterRawInputDevices failed: %lu", GetLastError());
+namespace {
+constexpr size_t rawCapacity = 4096;
 }
 
-void Input::attachRaw(HWND msgWnd, HWND host, std::function<bool()> gate) {
-  hwnd_ = msgWnd; capWnd_ = host; rawKeys_ = true; gate_ = std::move(gate);
-  RAWINPUTDEVICE rid[2] = {{0x01, 0x02, RIDEV_INPUTSINK, msgWnd}, {0x01, 0x06, RIDEV_INPUTSINK, msgWnd}};   // mouse and keyboard
-  if (!RegisterRawInputDevices(rid, 2, sizeof(RAWINPUTDEVICE))) logf("RegisterRawInputDevices failed: %lu", GetLastError());
+int advanceTimedInput(double previous, double now) {
+  // The core clamps each advance to 100 ms. Keep its clock and fixed tick
+  // phase intact when a present or swapchain rebuild takes longer.
+  constexpr double maxStep = 0.064;
+  int ticks = 0;
+  while (now - previous > maxStep) {
+    previous += maxStep;
+    ticks += qc_ses_advance(previous);
+  }
+  return ticks + qc_ses_advance(now);
+}
+
+LRESULT CALLBACK Input::rawProc(HWND window, UINT msg, WPARAM w, LPARAM l) {
+  if (msg == WM_NCCREATE) {
+    auto* create = reinterpret_cast<const CREATESTRUCTW*>(l);
+    SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+  } else if (msg == WM_INPUT) {
+    auto* input = reinterpret_cast<Input*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (input) input->captureRaw(reinterpret_cast<HRAWINPUT>(l));
+  }
+  return DefWindowProcW(window, msg, w, l);
+}
+
+void Input::attachRaw(HWND host, std::function<bool()> gate, bool embedded) {
+  capWnd_ = host;
+  gate_ = std::move(gate);
+  embedded_ = embedded;
+  rawLastCheck_ = 0;
+  rawPending_.reserve(rawCapacity);
+  rawDrain_.reserve(rawCapacity);
+  rawStop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!rawStop_) fatal("could not create the raw input stop event");
+  std::promise<HWND> ready;
+  auto window = ready.get_future();
+  rawThread_ = std::thread([this, ready = std::move(ready)]() mutable {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    const auto instance = GetModuleHandleW(nullptr);
+    WNDCLASSW cls{};
+    cls.hInstance = instance;
+    cls.lpszClassName = L"QrazyNativeRawCapture";
+    cls.lpfnWndProc = rawProc;
+    RegisterClassW(&cls);
+    const HWND target = CreateWindowExW(0, cls.lpszClassName, L"", 0, 0, 0, 0, 0,
+                                       HWND_MESSAGE, nullptr, instance, this);
+    ready.set_value(target);
+    if (!target) return;
+    while (MsgWaitForMultipleObjectsEx(1, &rawStop_, INFINITE, QS_RAWINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 + 1) {
+      MSG message;
+      while (PeekMessageW(&message, target, WM_INPUT, WM_INPUT, PM_REMOVE)) {
+        DispatchMessageW(&message);
+        if (WaitForSingleObject(rawStop_, 0) == WAIT_OBJECT_0) break;
+      }
+    }
+    DestroyWindow(target);
+  });
+  hwnd_ = window.get();
+  if (!hwnd_) fatal("could not create the raw input capture window");
+  ensureRaw();
+}
+
+void Input::detachRaw() {
+  if (!rawStop_) return;
+  SetEvent(rawStop_);
+  if (rawThread_.joinable()) rawThread_.join();
+  CloseHandle(rawStop_);
+  rawStop_ = nullptr;
+  hwnd_ = nullptr;
+  rawPending_.clear();
+  rawDrain_.clear();
+  rawHadFocus_ = rawLostFocus_ = rawOverflow_ = false;
+  gate_ = {};
+}
+
+void Input::captureRaw(HRAWINPUT input) {
+  RAWINPUT packet{};
+  UINT size = sizeof packet;
+  if (GetRawInputData(input, RID_INPUT, &packet, &size, sizeof(RAWINPUTHEADER)) == UINT(-1)) return;
+  const bool inGame = gate_();
+  std::lock_guard<std::mutex> lock(rawMutex_);
+  if (!inGame) {
+    rawPending_.clear();
+    rawLostFocus_ |= rawHadFocus_;
+    rawHadFocus_ = false;
+    return;
+  }
+  rawHadFocus_ = true;
+  if (rawPending_.size() == rawCapacity) {
+    rawOverflow_ = true;
+    return;
+  }
+  // Timestamp in capture order, under the same lock as the consumer's cutoff.
+  rawPending_.push_back({packet, qpcNow(), GetMessageTime()});
+}
+
+int64_t Input::drainRaw() {
+  int64_t cutoff;
+  bool lostFocus, full;
+  {
+    std::lock_guard<std::mutex> lock(rawMutex_);
+    cutoff = qpcNow();
+    rawPending_.swap(rawDrain_);
+    lostFocus = rawLostFocus_;
+    full = rawOverflow_;
+    rawLostFocus_ = rawOverflow_ = false;
+  }
+  if (lostFocus || full) {
+    tabEdge = 2;
+    releaseAllKeys();
+    if (full) overflow_ = true;
+  }
+  if (!full && gate_()) {
+    // Following a focus interruption the queue contains only packets from the
+    // newly focused view. On other resets, discard packets from the old state.
+    const int64_t resetAt = lostFocus ? 0 : rawResetAt_;
+    for (const auto& packet : rawDrain_) {
+      if (packet.at < resetAt) continue;
+      if (packet.data.header.dwType == RIM_TYPEMOUSE && !embedded_ && !captured_ && !followingPov.load()) continue;
+      routeRaw(packet.data, packet.at, packet.messageTime);
+    }
+  }
+  rawDrain_.clear();
+  return cutoff;
 }
 
 void Input::ensureRaw() {
-  if (!rawKeys_ || !hwnd_) return;
-  static int64_t lastCheck = 0; const int64_t n = qpcNow(); if (lastCheck && (n - lastCheck) * 4 < qpcFrequency()) return; lastCheck = n;   // 4 checks a second
+  if (!hwnd_) return;
+  const int64_t now = qpcNow();
+  if (rawLastCheck_ && (now - rawLastCheck_) * 4 < qpcFrequency()) return;
+  rawLastCheck_ = now;
   UINT count = 0; GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE));
   std::vector<RAWINPUTDEVICE> have(count ? count : 1); bool mouse = false, keys = false;
   if (count && GetRegisteredRawInputDevices(have.data(), &count, sizeof(RAWINPUTDEVICE)) != (UINT)-1)
@@ -290,40 +406,47 @@ void Input::setCapture(bool on) {
     void release() { ClipCursor(nullptr); }
     void hide() { if (!raw) while (ShowCursor(FALSE) >= 0) {} }
     void show() { if (!raw) while (ShowCursor(TRUE) < 0) {} }
-  } platform{capWnd_, rawKeys_};
+  } platform{capWnd_, embedded_};
   reconcileCapture(on, (!gate_ || gate_()) && !mouseFree(), captured_, platform);
 }
 
-bool Input::handle(UINT msg, WPARAM w, LPARAM l) {
-  switch (msg) {
-    case WM_INPUT: {
-      if (gate_ && !gate_()) return true;   // embedded and not the active view: raw input is ignored
-      if (!captured_ && !rawKeys_ && !followingPov.load()) return false;
-      alignas(8) uint8_t buf[64]; UINT size = sizeof buf;
-      if (GetRawInputData((HRAWINPUT)l, RID_INPUT, buf, &size, sizeof(RAWINPUTHEADER)) == (UINT)-1) return true;
-      const RAWINPUT* ri = (const RAWINPUT*)buf;
-      if (ri->header.dwType == RIM_TYPEKEYBOARD && rawKeys_) { const RAWKEYBOARD& k = ri->data.keyboard; keyScan(k.VKey == VK_PAUSE ? 0x245 : (k.MakeCode | ((k.Flags & RI_KEY_E0) ? 0x100 : 0)), !(k.Flags & RI_KEY_BREAK), false, 0); return true; }
-      if (ri->header.dwType == RIM_TYPEMOUSE && !(ri->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
-        const bool uiMouse = uiWantsMouse();
-        const bool look = !uiMouse && !followingPov.load();
-        const int64_t at = qpcNow();
-        if (look) motion(ri->data.mouse.lLastX, ri->data.mouse.lLastY, at);
-        const USHORT bf = ri->data.mouse.usButtonFlags;
-        static const struct { USHORT down, up; int dom; } buttons[] = {{RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, 0}, {RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP, 1}, {RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, 2}, {RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP, 3}, {RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, 4}};
-        // POV keeps the cursor free while still accepting the spectator's button binds.
-        for (const auto& bt : buttons) { if ((bf & bt.down) && !uiMouse) mouseButton(bt.dom, true, at); if (bf & bt.up) mouseButton(bt.dom, false, at); }
-        if ((bf & RI_MOUSE_WHEEL) && look) { const short delta = (short)ri->data.mouse.usButtonData; wheel(double(delta) / WHEEL_DELTA, at); }
-      }
-      return true;
-    }
-    case WM_KEYDOWN: case WM_SYSKEYDOWN: case WM_KEYUP: case WM_SYSKEYUP: {
-      if (rawKeys_) return false;   // embedded: keys come from raw input, not from this window's messages
-      const bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN; return keyScan((int)(((l >> 16) & 0xFF) | (((l >> 24) & 1) ? 0x100 : 0)), down, (l & (1 << 30)) != 0, 0);
-    }
-    case WM_LBUTTONDOWN: case WM_LBUTTONUP: return true;   // the attack key comes from raw input
-    case WM_KILLFOCUS: tabEdge = 2; releaseAllKeys(); setCapture(false); return false;   // keys do not stay stuck when focus leaves
+void Input::routeRaw(const RAWINPUT& packet, int64_t at, long messageTime) {
+  if (packet.header.dwType == RIM_TYPEKEYBOARD) {
+    const auto& key = packet.data.keyboard;
+    if (key.MakeCode != KEYBOARD_OVERRUN_MAKE_CODE && key.VKey != 0xff)
+      keyScan(key.VKey == VK_PAUSE ? 0x245 : (key.MakeCode | ((key.Flags & RI_KEY_E0) ? 0x100 : 0)),
+              !(key.Flags & RI_KEY_BREAK), false, at);
+    return;
   }
-  return false;
+  if (packet.header.dwType != RIM_TYPEMOUSE || (packet.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) return;
+  const auto& mouse = packet.data.mouse;
+  const bool uiMouse = uiWantsMouse();
+  const bool look = !uiMouse && !followingPov.load();
+  if (look) motion(mouse.lLastX, mouse.lLastY, at, messageTime);
+  const USHORT flags = mouse.usButtonFlags;
+  static constexpr struct { USHORT down, up; int dom; } buttons[] = {
+    {RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, 0},
+    {RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP, 1},
+    {RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, 2},
+    {RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP, 3},
+    {RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, 4}
+  };
+  // POV keeps the cursor free while still accepting the spectator's button binds.
+  for (const auto& button : buttons) {
+    if ((flags & button.down) && !uiMouse) mouseButton(button.dom, true, at);
+    if (flags & button.up) mouseButton(button.dom, false, at);
+  }
+  if ((flags & RI_MOUSE_WHEEL) && look)
+    wheel(double(static_cast<short>(mouse.usButtonData)) / WHEEL_DELTA, at);
+}
+
+bool Input::handle(UINT msg) {
+  if (msg == WM_KILLFOCUS) {
+    tabEdge = 2;
+    releaseAllKeys();
+    setCapture(false);
+  }
+  return msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP;  // attack comes from raw input
 }
 
 #else

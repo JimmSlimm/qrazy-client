@@ -211,10 +211,12 @@
         if (count > 64) throw new TypeError('Roster exceeds 64 players');
         spectators = value.multiplayer.spectators.map(player);
       }
+      const viewerRank = r => r.yourRank === null || (Number.isSafeInteger(r.yourRank) && r.yourRank > 0)
+        ? {yourRank: r.yourRank} : {};
       if (value.records !== undefined && (!Array.isArray(value.records) || value.records.length > 6)) throw new TypeError('Invalid records');
       const records = (value.records || []).map(r => {
         if (!['pql','vql'].includes(r.physics) || !['w','s','h'].includes(r.category) || !states.includes(r.state)) throw new TypeError('Invalid record board');
-        return {...clan(r), physics:r.physics, category:r.category, state:r.state, name:infoText(r.name, 96), coloredName:infoText(r.coloredName, 192), time:infoText(r.time, 48)};
+        return {...clan(r), ...viewerRank(r), physics:r.physics, category:r.category, state:r.state, name:infoText(r.name, 96), coloredName:infoText(r.coloredName, 192), time:infoText(r.time, 48)};
       });
       if (value.profileRecords !== undefined && (!Array.isArray(value.profileRecords) || value.profileRecords.length > 1)) throw new TypeError('Invalid profile records');
       const profileRecords = (value.profileRecords || []).map(r => {
@@ -222,7 +224,7 @@
             typeof r.label !== 'string' || !r.label.trim() || r.label.length > 64 ||
             !['pql','vql'].includes(r.physics) || !['w','s','h'].includes(r.category) ||
             !['loading','ready','unavailable'].includes(r.state)) throw new TypeError('Invalid profile record board');
-        return {...clan(r), profileId:r.profileId, label:r.label, physics:r.physics, category:r.category, state:r.state,
+        return {...clan(r), ...viewerRank(r), profileId:r.profileId, label:r.label, physics:r.physics, category:r.category, state:r.state,
           name:infoText(r.name, 96), coloredName:infoText(r.coloredName, 192), time:infoText(r.time, 48)};
       });
       const profileActive = value.activeProfileRecord;
@@ -615,7 +617,7 @@
     host('release', 0, 'null');
     if (captured) { captured = false; emit(states, { captured: false }); }
   }
-  const vsyncListeners=new Set(),maxFpsListeners=new Set(),presentationListeners=new Set();
+  const vsyncListeners=new Set(),maxFpsListeners=new Set(),backgroundMaxFpsListeners=new Set(),presentationListeners=new Set();
   let presentationState={fps:null,intervalMs:0,presents:0,source:'sdl-present'};
   function updatePresentationLabel(){
     const label=document.getElementById('fps');if(!label||presentationState.fps===null)return;
@@ -631,6 +633,45 @@
     window.addEventListener('pagehide',()=>observer.disconnect(),{once:true});updatePresentationLabel();
   },{once:true});
   const vsync={getState:()=>rpc('vsync-get'),setEnabled(enabled){if(typeof enabled!=='boolean')return Promise.reject(new TypeError('VSync must be a boolean'));return rpc('vsync-set',{enabled});},onChange:fn=>subscribe(vsyncListeners,fn)};
+  const backgroundMaxFps = Object.freeze({
+    getState: async () => rpc('background-max-fps-get'),
+    setValue: async value => {
+      if (!Number.isSafeInteger(value) || value < 0 || value > 10000)
+        throw new TypeError('com_maxfps_background must be a whole number from 0 to 10000');
+      return rpc('background-max-fps-set', { value });
+    },
+    onChange: fn => subscribe(backgroundMaxFpsListeners, fn)
+  });
+  function backgroundFpsSetting() {
+    const section = document.getElementById('display-section');
+    if (!section || document.getElementById('qrazy-background-max-fps')) return;
+    const label = document.createElement('label');
+    const input = document.createElement('input');
+    const error = document.createElement('p');
+    Object.assign(input, { id: 'qrazy-background-max-fps', type: 'number', min: '0', max: '10000', step: '1', disabled: true });
+    error.hidden = true;
+    error.style.color = '#fbbf24';
+    label.append('Background FPS limit (0 = off) ', input);
+    section.append(label, error);
+
+    let saved;
+    const show = state => { saved = state.value; input.value = String(saved); };
+    backgroundMaxFps.onChange(show);
+    backgroundMaxFps.getState().then(state => {
+      show(state);
+      input.disabled = false;
+    }).catch(e => { error.textContent = e.message; error.hidden = false; });
+    input.addEventListener('change', async e => {
+      if (!e.isTrusted) return;
+      input.disabled = true;
+      error.hidden = true;
+      try { show(await backgroundMaxFps.setValue(input.valueAsNumber)); }
+      catch (e) { input.value = String(saved); error.textContent = e.message; error.hidden = false; }
+      finally { input.disabled = false; }
+    });
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', backgroundFpsSetting, { once: true });
+  else backgroundFpsSetting();
   const maxFps={getState:()=>rpc('max-fps-get'),setValue(value){if(!Number.isSafeInteger(value)||value<30||value>10000)return Promise.reject(new TypeError('com_maxfps must be a whole number from 30 to 10000'));return rpc('max-fps-set',{value});},onChange:fn=>subscribe(maxFpsListeners,fn)};
   if(nativeWindow){ // Native mode: Chromium has no frame cap, so enforce com_maxfps by batching requestAnimationFrame callbacks (applies to the game's own rAF loop)
     const nativeRaf=window.requestAnimationFrame.bind(window);let cap=0,vsyncOn=false,lastRun=-Infinity,nextId=1,pumping=false;const queue=new Map();
@@ -737,6 +778,7 @@
     status: Object.freeze({ version: 1, report: reportStatus }),
     vsync: Object.freeze(vsync),
     maxFps: Object.freeze(maxFps),
+    backgroundMaxFps,
     pacingDump: () => (window.__qrazyPacingDump?window.__qrazyPacingDump():'not available'), // local debug text for the game console; nothing is sent anywhere
     presentation: Object.freeze({version:1,getState:async()=>({...presentationState}),onChange:fn=>subscribe(presentationListeners,fn)}),
     graphics: Object.freeze({ getState: async () => (await rpc('diagnostics')).data }),
@@ -787,6 +829,7 @@
       }
       return;
     }
+    if (message.type === 'background-max-fps') { emit(backgroundMaxFpsListeners, message.backgroundMaxFps); return; }
     if(message.type==='render-settings'){emit(vsyncListeners,message.vsync);emit(maxFpsListeners,message.maxFps);return;}
     if (message.type === 'reply') {
       if (buffer && message.value.ok) message.value.data.buffer = buffer;

@@ -1,4 +1,5 @@
 #pragma once
+#include "../background_frame_cap.h"
 // Frame pacing for Linux VSync-off mode (r_swapinterval 0); the saved setting
 // applies on the NEXT start. A run that does not exit cleanly turns VSync back on, so a broken start cannot repeat.
 #include <algorithm>
@@ -16,6 +17,7 @@ struct FramePacing {
   bool active=false;  // this process runs the VSync-off pacing
   bool vsync=true;    // saved preference for the next start
   int max_fps=250;
+  int background_fps=QrazyRender::kDefaultBackgroundFps;
   std::filesystem::path file,running;
   void Load(const std::filesystem::path& profile) {
     file=profile/"experimental-pacing.json";running=profile/"experimental-pacing.running";
@@ -25,6 +27,10 @@ struct FramePacing {
       if(d) {
         if(d->GetType("vsync")==VTYPE_BOOL)vsync=d->GetBool("vsync");
         if(d->GetType("com_maxfps")==VTYPE_INT){int n=d->GetInt("com_maxfps");if(n>=30&&n<=10000)max_fps=n;}
+        if(d->GetType("com_maxfps_background")==VTYPE_INT) {
+          const int fps=d->GetInt("com_maxfps_background");
+          if(QrazyRender::ValidBackgroundFps(fps))background_fps=fps;
+        }
       }
     }
     std::error_code error;
@@ -34,7 +40,7 @@ struct FramePacing {
     }
   }
   bool Save() const {
-    auto d=CefDictionaryValue::Create();d->SetBool("vsync",vsync);d->SetInt("com_maxfps",max_fps);
+    auto d=CefDictionaryValue::Create();d->SetBool("vsync",vsync);d->SetInt("com_maxfps",max_fps);d->SetInt("com_maxfps_background",background_fps);
     auto v=CefValue::Create();v->SetDictionary(d);const auto text=CefWriteJSON(v,JSON_WRITER_DEFAULT).ToString();
     auto temporary=file;temporary+=".tmp";
     {std::ofstream out(temporary,std::ios::binary|std::ios::trunc);out<<text;out.flush();if(!out)return false;}
@@ -47,6 +53,12 @@ struct FramePacing {
   int Target(int refresh) const {return active?max_fps:refresh;}
   CefRefPtr<CefDictionaryValue> VSyncState() const {
     auto d=CefDictionaryValue::Create();d->SetBool("enabled",vsync);d->SetBool("activeEnabled",!active);d->SetBool("restartRequired",vsync==active);d->SetBool("canDisable",true);return d;
+  }
+  CefRefPtr<CefDictionaryValue> BackgroundMaxFpsState() const {
+    auto d=CefDictionaryValue::Create();
+    d->SetInt("value",background_fps);d->SetInt("minimum",0);
+    d->SetInt("maximum",QrazyRender::kMaxBackgroundFps);d->SetInt("defaultValue",QrazyRender::kDefaultBackgroundFps);
+    return d;
   }
   CefRefPtr<CefDictionaryValue> MaxFpsState() const {
     auto d=CefDictionaryValue::Create();d->SetInt("value",max_fps);d->SetInt("minimum",30);d->SetInt("maximum",10000);d->SetInt("defaultValue",250);return d;

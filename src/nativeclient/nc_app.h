@@ -48,7 +48,7 @@ void appTextCommit(const char* utf8);          // an IME result
 void appTextPreedit(const char* utf8, unsigned curFrom, unsigned curTo, unsigned ulFrom, unsigned ulTo);   // the IME composition (UTF-8 byte offsets); empty ends it
 bool appTextComposing();
 bool appCaretRect(float out[4]);               // the caret in framebuffer px (valid while composing), false before the first draw
-int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* hostVisible, const std::atomic<bool>* hostStop, std::atomic<int>* hostFrameCap = nullptr);
+int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* hostVisible, const std::atomic<bool>* hostStop, std::atomic<int>* hostFrameCap = nullptr, const std::atomic<int>* hostBackgroundCap = nullptr);
 
 namespace nc { struct FileSource; }
 // The host owns view visibility. These operations are consumed by the render thread.

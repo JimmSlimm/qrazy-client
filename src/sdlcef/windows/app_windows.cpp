@@ -58,6 +58,7 @@ void tc_start(HWND hwnd,const char* cmdline);void tc_set_visible(bool visible);v
 #ifdef QRAZY_NATIVE_CLIENT
 /* Native client (dev builds, CMake QRAZY_NATIVE_CLIENT_DIR): the page tells the host when a match starts or ends (qrazyNativeMatch, bridge_binding.h); the host starts or stops the native view. The token never touches the command line. */
 void tc_set_frame_cap(int fps);
+void tc_set_background_frame_cap(int fps);
 bool tc_take_error(char* buf,size_t n);void tc_set_menu_request(void (*f)());static std::atomic<bool> native_menu_requested{false};static void NativeMenuRequest(){native_menu_requested=true;}
 void tc_set_menu_frame(void (*callback)(const uint8_t*, int, int));
 static std::mutex menu_frame_mutex;
@@ -923,6 +924,22 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
     auto result=Dict();result->SetBool("ok",true);
     auto payload=CefParseJSON(command_json,JSON_PARSER_RFC);auto d=payload&&payload->GetType()==VTYPE_DICTIONARY?payload->GetDictionary():nullptr;
     bool menu=!closing&&!recovering&&!loading&&!captured&&Focused();
+    if(op=="background-max-fps-get"){Reply(id,render_preferences.BackgroundMaxFpsState());return true;}
+    if(op=="background-max-fps-set"){
+      if(closing||recovering||loading||!Focused()||!d||d->GetType("value")!=VTYPE_INT||
+         !QrazyRender::ValidBackgroundFps(d->GetInt("value"))){
+        Reply(id,QrazyWindows::Error("Return to the focused game and give com_maxfps_background as an integer from 0 to 10000"));return true;
+      }
+      const auto previous=render_preferences;
+      render_preferences.background_fps=d->GetInt("value");
+      if(!render_preferences.Save()){render_preferences=previous;Reply(id,QrazyWindows::Error("Setting could not be saved"));return true;}
+#ifdef QRAZY_NATIVE_CLIENT
+      tc_set_background_frame_cap(QrazyRender::BackgroundFps(render_preferences.background_fps, render_preferences.max_fps));
+#endif
+      Reply(id,render_preferences.BackgroundMaxFpsState());
+      auto event=Dict();event->SetString("type","background-max-fps");
+      event->SetDictionary("backgroundMaxFps",render_preferences.BackgroundMaxFpsState());Send(event);return true;
+    }
     if(op=="native-window-get"){Reply(id,render_preferences.NativeWindowState(native_window));return true;}
     if(op=="native-window-set"){Reply(id,QrazyWindows::Error("The native window is always on; there is no setting to change"));return true;}
     if(native_window&&op=="vsync-get"){Reply(id,render_preferences.VSyncState());return true;}
@@ -942,6 +959,7 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
       if(!render_preferences.Save()){render_preferences=previous;Reply(id,QrazyWindows::Error("Setting could not be saved"));return true;}
 #ifdef QRAZY_NATIVE_CLIENT
       tc_set_frame_cap(render_preferences.vsync ? 0 : render_preferences.max_fps);
+      tc_set_background_frame_cap(QrazyRender::BackgroundFps(render_preferences.background_fps, render_preferences.max_fps));
 #endif
       Reply(id,render_preferences.MaxFpsState());
       auto event=Dict();event->SetString("type","render-settings");event->SetDictionary("vsync",render_preferences.VSyncState());event->SetDictionary("maxFps",render_preferences.MaxFpsState());Send(event);return true;
@@ -1121,7 +1139,11 @@ int Run(HINSTANCE instance,void* sandbox) {
   RefreshLauncher(base,root);
 #endif
   NetDiag::Start(profile);
-  render_preferences.Load(profile);native_window=render_preferences.native_window;startup_vsync=render_preferences.vsync;
+  render_preferences.Load(profile);
+#ifdef QRAZY_NATIVE_CLIENT
+  tc_set_background_frame_cap(QrazyRender::BackgroundFps(render_preferences.background_fps, render_preferences.max_fps));
+#endif
+  native_window=render_preferences.native_window;startup_vsync=render_preferences.vsync;
   mt_loop=native_window;
 #ifdef QRAZY_NATIVE_CLIENT
 #ifdef QRAZY_STAGE0
@@ -1241,7 +1263,14 @@ int Run(HINSTANCE instance,void* sandbox) {
       if(!frame_clock.UpdateDisplay(hwnd)){client->fatal=true;closing=true;return;}
       int rate=RefreshRate();if(rate&&rate!=render_rate){render_rate=rate;if(client->browser)client->browser->GetHost()->SetWindowlessFrameRate(render_preferences.CefTarget(rate));}
     };
-    auto render_frame=[&](){if(!renderer)return;client->dirty=false;SDL_SetRenderDrawColor(renderer,6,12,22,255);SDL_RenderClear(renderer);
+    Uint64 last_present = 0;
+    auto render_frame=[&](){
+        if(!renderer)return;
+        const Uint64 now=SDL_GetTicksNS();
+        if(!QrazyRender::FrameDue(Focused(), QrazyRender::BackgroundFps(render_preferences.background_fps, render_preferences.max_fps),
+                                  now-last_present, 1000000000))return;
+        last_present=now;
+        client->dirty=false;SDL_SetRenderDrawColor(renderer,6,12,22,255);SDL_RenderClear(renderer);
         if(client->loading||client->recovering){
           SDL_SetRenderScale(renderer,2,2);SDL_SetRenderDrawColor(renderer,251,191,36,255);
           SDL_RenderDebugText(renderer,20,35,client->server_retry.expired?"Still can't reach the server.":client->server_retry.active?"The Qrazy server is waking up.":client->recovering?"Connection failed - R to retry":"Connecting to game - please wait");

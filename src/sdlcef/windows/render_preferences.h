@@ -1,7 +1,9 @@
 #pragma once
+#include "../background_frame_cap.h"
 struct RenderPreferences {
   bool vsync=true;
   int max_fps=250;
+  int background_fps=QrazyRender::kDefaultBackgroundFps;
   bool native_window=true; // windowed CEF child (always on). Offscreen shared-texture rendering stays in the code only as a manual backup: "forceOffscreen": true in the file (never written automatically)
   std::filesystem::path file;
   void Load(const std::filesystem::path& profile) {
@@ -13,9 +15,13 @@ struct RenderPreferences {
     if(d->GetType("vsync")==VTYPE_BOOL)vsync=d->GetBool("vsync");
     if(d->GetType("forceOffscreen")==VTYPE_BOOL&&d->GetBool("forceOffscreen"))native_window=false; /* the old "nativeWindow" key is ignored: native is on for everyone */
     if(d->GetType("com_maxfps")==VTYPE_INT){int n=d->GetInt("com_maxfps");if(n>=30&&n<=10000)max_fps=n;}
+    if(d->GetType("com_maxfps_background")==VTYPE_INT) {
+      const int fps=d->GetInt("com_maxfps_background");
+      if(QrazyRender::ValidBackgroundFps(fps))background_fps=fps;
+    }
   }
   bool Save() const {
-    auto d=CefDictionaryValue::Create();d->SetBool("vsync",vsync);d->SetInt("com_maxfps",max_fps);d->SetBool("forceOffscreen",!native_window);
+    auto d=CefDictionaryValue::Create();d->SetBool("vsync",vsync);d->SetInt("com_maxfps",max_fps);d->SetInt("com_maxfps_background",background_fps);d->SetBool("forceOffscreen",!native_window);
     auto v=CefValue::Create();v->SetDictionary(d);const auto text=CefWriteJSON(v,JSON_WRITER_DEFAULT).ToString();
     auto temporary=file;temporary+=L".tmp";
     HANDLE handle=CreateFileW(temporary.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
@@ -33,6 +39,12 @@ struct RenderPreferences {
   }
   CefRefPtr<CefDictionaryValue> NativeWindowState(bool active) const {
     auto d=CefDictionaryValue::Create();d->SetBool("enabled",native_window);d->SetBool("activeEnabled",active);d->SetBool("restartRequired",native_window!=active);return d;
+  }
+  CefRefPtr<CefDictionaryValue> BackgroundMaxFpsState() const {
+    auto d=CefDictionaryValue::Create();
+    d->SetInt("value",background_fps);d->SetInt("minimum",0);
+    d->SetInt("maximum",QrazyRender::kMaxBackgroundFps);d->SetInt("defaultValue",QrazyRender::kDefaultBackgroundFps);
+    return d;
   }
   CefRefPtr<CefDictionaryValue> MaxFpsState() const {
     auto d=CefDictionaryValue::Create();d->SetInt("value",max_fps);d->SetInt("minimum",30);d->SetInt("maximum",10000);d->SetInt("defaultValue",250);return d;

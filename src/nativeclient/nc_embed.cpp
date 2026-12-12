@@ -79,6 +79,8 @@ bool tc_hub_ready() { return tc_prepare_core() && bool(nc::coreNet()); }
 void tc_hub_service() { nc::appHub().service(); }
 void tc_hub_shutdown() { nc::appHub().shutdown(); }
 
+static std::atomic<int> g_backgroundFrameCap{0};
+
 void tc_start(NativeWindow hwnd, const char* cmdline) {
   nc::g_throwOnFatal = true; appClearOps(); appTakeStarted(); { std::lock_guard<std::mutex> g(g_errMu); g_error.clear(); g_errorCode.clear(); }
   if (!tc_prepare_core()) return;
@@ -94,7 +96,7 @@ void tc_start(NativeWindow hwnd, const char* cmdline) {
   g_stop = false;
   g_th = std::thread([hwnd, args]() mutable {
     std::vector<char*> argv; for (auto& a : args) argv.push_back(&a[0]);
-    try { const int rc = appRun((int)argv.size(), argv.data(), hwnd, &g_visible, &g_stop, &g_pendingFrameCap); if (rc != 0) setError("The graphics self-check failed.", "unsupported"); }
+    try { const int rc = appRun((int)argv.size(), argv.data(), hwnd, &g_visible, &g_stop, &g_pendingFrameCap, &g_backgroundFrameCap); if (rc != 0) setError("The graphics self-check failed.", "unsupported"); }
     catch (const std::exception& e) { nc::logf("native client stopped: %s", e.what()); setError(e.what()); }
     nc::logf("match stop: run-returned at=%lld", (long long)(nc::qpcNow() * 1000 / nc::qpcFrequency()));
   });
@@ -138,6 +140,7 @@ void tc_settings(const char* json) { appSetSettings(json ? json : ""); }
 void tc_hud(const char* json) { appSetPageHud(json ? json : ""); }
 // The host polls this: true once, with the reason, after the native view stopped on its own (graphics could not start, the device was lost, the map would not load).
 bool tc_take_error(char* buf, size_t n) { std::lock_guard<std::mutex> g(g_errMu); if (g_error.empty() || !buf || n == 0) return false; std::snprintf(buf, n, "%s", g_error.c_str()); g_error.clear(); return true; }
+void tc_set_background_frame_cap(int fps) { g_backgroundFrameCap = fps; }
 void tc_set_frame_cap(int fps) { g_pendingFrameCap = fps; }
 void tc_set_visible(bool visible) { g_visible = visible; }
 void tc_stop() {

@@ -1,6 +1,19 @@
 {
   "releases": [
     {
+      "version": "0.8.8",
+      "date": "2026-12-12",
+      "added": [
+        "Windows and Linux: New Background FPS limit setting (off by default) caps rendering while Qrazy is not focused."
+      ],
+      "changed": [],
+      "fixed": [
+        "Windows and Linux: Ghost paths stay visible over translucent map surfaces.",
+        "Windows: Input timing stays consistent across frame caps and when a frame takes long to present.",
+        "Windows and Linux: Your leaderboard ranks stay on the Tab cards while you spectate."
+      ]
+    },
+    {
       "version": "0.8.7",
       "date": "2026-12-12",
       "added": [],

@@ -191,7 +191,7 @@ class Native final : public CefV8Handler {
     if (!frame || !frame->IsMain() || !Trusted(frame->GetURL()) || args.size() != 3 || !args[2]->IsString() || args[2]->GetStringValue().length()>1500000 ||
         !args[0]->IsString() || !args[1]->IsInt()) { exception = "Unauthorized native bridge call"; return true; }
     const auto op = args[0]->GetStringValue().ToString();
-    if (op != "model-import" && op != "capture" && op != "release" && op != "clock" && op != "quit" && op != "fullscreen-state" && op != "fullscreen-toggle" && op != "assets" && op != "status" && op != "refresh-game" && op != "retry" && op != "diagnostics" && op != "clipboard-write" && op != "config-import" && op != "config-export" && op != "update-notice" && op != "update-state" && op != "update-check" && op != "update-install" && op != "changelog" && op != "open-folder" && op != "menu-entry-get" && op != "menu-entry-set" && op != "vsync-get" && op != "vsync-set" && op != "max-fps-get" && op != "max-fps-set" && op != "steam-start" && op != "steam-cancel") {
+    if (op != "model-import" && op != "capture" && op != "release" && op != "clock" && op != "quit" && op != "fullscreen-state" && op != "fullscreen-toggle" && op != "assets" && op != "status" && op != "refresh-game" && op != "retry" && op != "diagnostics" && op != "clipboard-write" && op != "config-import" && op != "config-export" && op != "update-notice" && op != "update-state" && op != "update-check" && op != "update-install" && op != "changelog" && op != "open-folder" && op != "menu-entry-get" && op != "menu-entry-set" && op != "vsync-get" && op != "vsync-set" && op != "max-fps-get" && op != "max-fps-set" && op != "background-max-fps-get" && op != "background-max-fps-set" && op != "steam-start" && op != "steam-cancel") {
       exception = "Unknown native operation"; return true;
     }
     auto message = CefProcessMessage::Create("qrazy-command-v1");
@@ -582,7 +582,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
   void OnAfterCreated(CefRefPtr<CefBrowser> b) override {
     browser = b;
     SyncScale();
-    browser->GetHost()->SetWindowlessFrameRate(pacing.active ? pacing.Target(render_rate) : render_rate);
+    SetMenuFrameRate();
     if (hidden_check) browser->GetHost()->SetAudioMuted(true);
     else browser->GetHost()->SetFocus(SDL_GetKeyboardFocus() == window);
     server_retry.BeginNavigation(SDL_GetTicks(),connect_started);
@@ -659,10 +659,25 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
   unsigned lp_passes=0;double lp_pump=0,lp_copy=0,lp_swap=0,lp_import=0,lp_wait=0;unsigned trace_n=0,trace_passes=0,trace_req=0,trace_present=0;int trace_frames=0;double trace_pump=0,trace_copy=0,trace_swap=0;Uint64 trace_at=SDL_GetTicksNS();
   /* Re-applies what Alt+Tab re-applies on the host side, with no focus/blur sent to the page (that would release the mouse and clear keys): the CEF rate (toggled, so it is not skipped as unchanged), the view size, a repaint, and the adaptive-rate history. Players saw a persistent ~130 fps ceiling after a map load that only Alt+Tab cleared. */
   PacingWatchdog watchdog;
+  int MenuBackgroundCap() const {
+    return !MatchShown() && SDL_GetKeyboardFocus()!=window
+        ? QrazyRender::BackgroundFps(pacing.background_fps,pacing.max_fps) : 0;
+  }
+  int MenuFrameRate() const {
+    const int normal=pacing.Target(render_rate), background=MenuBackgroundCap();
+    return background ? std::min(normal,background) : normal;
+  }
+  void SetMenuFrameRate() {
+    if (!browser || closing) return;
+    auto host=browser->GetHost();
+    const int target=MenuFrameRate();
+    if (target!=host->GetWindowlessFrameRate()) host->SetWindowlessFrameRate(target);
+  }
   void PacingKick(const char* why) {
     if(!browser||closing)return;
     auto host=browser->GetHost();
-    host->SetWindowlessFrameRate(30);host->SetWindowlessFrameRate(pacing.Target(render_rate));
+    const int target=MenuFrameRate();
+    host->SetWindowlessFrameRate(std::min(30,target));host->SetWindowlessFrameRate(target);
     host->WasResized();host->Invalidate(PET_VIEW);
     adapt_at=0;adapt_ring_n=0;adapt_ring_i=0;watchdog.Reset();
     {auto event=Dict();event->SetString("type","pacing-kick");event->SetString("why",why);event->SetInt("target",request_target);event->SetInt("cefRate",host->GetWindowlessFrameRate());Send(event);}
@@ -727,8 +742,8 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
   }
   void RequestFrame() { /* VSync-off pacing only; request after input and presentation */
     if(!pacing.active)return;
-    request_target=pacing.Target(render_rate);
-    request_target=AdaptiveTarget(request_target);
+    const int background=MenuBackgroundCap();
+    request_target=background ? MenuFrameRate() : AdaptiveTarget(pacing.Target(render_rate));
     pacing_clock.Configure(request_target);
     if(!browser||closing||!pacing_clock.Take())return;
     ++begin_count;
@@ -882,6 +897,30 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
       result->SetBool("ok", !hidden_check && SDL_SetWindowFullscreen(window, enabled));
       result->SetBool("fullscreen", !!(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN));
     } else if (op == "fullscreen-state") result->SetBool("fullscreen", !!(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN));
+    else if (op == "background-max-fps-get" || op == "background-max-fps-set") {
+      if (op == "background-max-fps-get") result->SetDictionary("data", pacing.BackgroundMaxFpsState());
+      else if (closing || recovering || loading || hidden_check || SDL_GetKeyboardFocus() != window ||
+               !data_payload || data_payload->GetType("value") != VTYPE_INT ||
+               !QrazyRender::ValidBackgroundFps(data_payload->GetInt("value"))) {
+        result->SetBool("ok", false);
+        result->SetString("error", "Return to the focused game and give com_maxfps_background as an integer from 0 to 10000");
+      } else {
+        const int previous = pacing.background_fps;
+        pacing.background_fps = data_payload->GetInt("value");
+        if (!pacing.Save()) {
+          pacing.background_fps = previous;
+          result->SetBool("ok", false);
+          result->SetString("error", "Rendering setting could not be saved");
+        } else {
+#ifdef QRAZY_NATIVE_VULKAN
+          tc_set_background_frame_cap(QrazyRender::BackgroundFps(pacing.background_fps, pacing.max_fps));
+#endif
+          result->SetDictionary("data", pacing.BackgroundMaxFpsState());
+          auto event=Dict();event->SetString("type","background-max-fps");
+          event->SetDictionary("backgroundMaxFps",pacing.BackgroundMaxFpsState());Send(event);
+        }
+      }
+    }
     else if (op == "vsync-get" || op == "max-fps-get" || op == "vsync-set" || op == "max-fps-set") {
       const bool is_vsync = op == "vsync-get" || op == "vsync-set", is_set = op == "vsync-set" || op == "max-fps-set";
       const bool focused = SDL_GetKeyboardFocus() == window; /* menu or match: the same window */
@@ -900,8 +939,9 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
         } else {
 #ifdef QRAZY_NATIVE_VULKAN
           native_view.SetFrameCap(pacing.vsync ? 0 : pacing.max_fps);
+          tc_set_background_frame_cap(QrazyRender::BackgroundFps(pacing.background_fps, pacing.max_fps));
 #endif
-          if (pacing.active && browser) browser->GetHost()->SetWindowlessFrameRate(pacing.Target(render_rate));
+          SetMenuFrameRate();
           result->SetDictionary("data", is_vsync ? VSyncState() : pacing.MaxFpsState());
           RenderSettingsChanged();
         }
@@ -1245,6 +1285,9 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
     /* Frame pacing for VSync off. The marker file is removed on a clean exit; if it is still there
        next start, the experiment is switched off again. */
     pacing.Load(prototype_profile);
+#ifdef QRAZY_NATIVE_VULKAN
+    tc_set_background_frame_cap(QrazyRender::BackgroundFps(pacing.background_fps, pacing.max_fps));
+#endif
     if(!pacing.vsync) {
       pacing.active=pacing_clock.Start();
       if(pacing.active){pacing_clock.SetSpin(true);pacing.MarkRunning();std::fprintf(stderr,"QRAZY frame pacing for VSync off active\n");}
@@ -1337,7 +1380,7 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
         int rate = DisplayRenderRate();
         if (rate && rate != render_rate) {
           render_rate = rate;
-          if (client->browser) client->browser->GetHost()->SetWindowlessFrameRate(pacing.active ? pacing.Target(rate) : rate);
+          client->SetMenuFrameRate();
         } else if (!rate) {
           std::fprintf(stderr, "QRAZY display refresh unavailable; retaining last known target=%d\n", render_rate);
         }
@@ -1459,6 +1502,7 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
           client->wheel_x-=static_cast<int>(client->wheel_x);client->wheel_y-=static_cast<int>(client->wheel_y);
         }
       }
+      client->SetMenuFrameRate();
       client->FlushMotion();
       if (closing && client->browser && !close_sent) { client->Release("close"); client->browser->GetHost()->CloseBrowser(true); close_sent=true; }
 #ifdef QRAZY_NATIVE_VULKAN
@@ -1471,12 +1515,15 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
       const auto present_now=std::chrono::steady_clock::now();
       const int present_rate=pacing.Target(render_rate);
       const auto present_period=std::chrono::nanoseconds(1000000000ll/std::clamp(present_rate,30,10000));
-      const bool present_due=!pacing.active||present_now-last_present>=present_period*9/10;
+      const bool background_due=QrazyRender::FrameDue(SDL_GetKeyboardFocus()==window,
+          QrazyRender::BackgroundFps(pacing.background_fps,pacing.max_fps),
+          std::chrono::duration_cast<std::chrono::nanoseconds>(present_now-last_present).count(),1000000000);
+      const bool present_due=background_due&&(!pacing.active||present_now-last_present>=present_period*9/10);
       /* Back from a match: keep its last frame up until a fresh menu picture of the window's size arrives, 100 ms at most. */
       const bool awaiting_page = SDL_GetTicks() < client->stale_deadline && (client->page_stale || !menu_presenter.Fits(MenuPresenter::kView));
       auto shown = MenuPresenter::Result::Skipped;
       auto begin = std::chrono::steady_clock::now();
-      if (window_free && !hidden_check) {
+      if (window_free && !hidden_check && background_due) {
         if (client->install_confirmation) shown = client->DrawCard("INSTALL VERIFIED UPDATE","QRAZY WILL CLOSE. REOPEN MANUALLY",true);
         else if (native_card) {
           char status[160];auto now=SDL_GetTicks();

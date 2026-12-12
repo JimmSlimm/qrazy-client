@@ -208,10 +208,12 @@
         if (count > 64) throw new TypeError('Roster exceeds 64 players');
         spectators = value.multiplayer.spectators.map(player);
       }
+      const viewerRank = r => r.yourRank === null || (Number.isSafeInteger(r.yourRank) && r.yourRank > 0)
+        ? {yourRank: r.yourRank} : {};
       if (value.records !== undefined && (!Array.isArray(value.records) || value.records.length > 6)) throw new TypeError('Invalid records');
       const records = (value.records || []).map(r => {
         if (!['pql','vql'].includes(r.physics) || !['w','s','h'].includes(r.category) || !states.includes(r.state)) throw new TypeError('Invalid record board');
-        return {...clan(r), physics:r.physics, category:r.category, state:r.state, name:infoText(r.name, 96), coloredName:infoText(r.coloredName, 192), time:infoText(r.time, 48)};
+        return {...clan(r), ...viewerRank(r), physics:r.physics, category:r.category, state:r.state, name:infoText(r.name, 96), coloredName:infoText(r.coloredName, 192), time:infoText(r.time, 48)};
       });
       if (value.profileRecords !== undefined && (!Array.isArray(value.profileRecords) || value.profileRecords.length > 1)) throw new TypeError('Invalid profile records');
       const profileRecords = (value.profileRecords || []).map(r => {
@@ -219,7 +221,7 @@
             typeof r.label !== 'string' || !r.label.trim() || r.label.length > 64 ||
             !['pql','vql'].includes(r.physics) || !['w','s','h'].includes(r.category) ||
             !['loading','ready','unavailable'].includes(r.state)) throw new TypeError('Invalid profile record board');
-        return {...clan(r), profileId:r.profileId, label:r.label, physics:r.physics, category:r.category, state:r.state,
+        return {...clan(r), ...viewerRank(r), profileId:r.profileId, label:r.label, physics:r.physics, category:r.category, state:r.state,
           name:infoText(r.name, 96), coloredName:infoText(r.coloredName, 192), time:infoText(r.time, 48)};
       });
       const profileActive = value.activeProfileRecord;
@@ -636,12 +638,51 @@
     window.addEventListener('pagehide',()=>observer.disconnect(),{once:true});updatePresentationLabel();
   });
   // VSync and Maximum FPS settings (saved; VSync off takes effect after a restart).
-  const vsyncListeners = new Set(), maxFpsListeners = new Set();
+  const vsyncListeners = new Set(), maxFpsListeners = new Set(), backgroundMaxFpsListeners = new Set();
   const vsync = Object.freeze({
     getState: async () => (await rpc('vsync-get')).data,
     setEnabled: async enabled => { if (typeof enabled !== 'boolean') throw new TypeError('VSync must be a boolean'); return (await rpc('vsync-set', { enabled })).data; },
     onChange: fn => subscribe(vsyncListeners, fn)
   });
+  const backgroundMaxFps = Object.freeze({
+    getState: async () => (await rpc('background-max-fps-get')).data,
+    setValue: async value => {
+      if (!Number.isSafeInteger(value) || value < 0 || value > 10000)
+        throw new TypeError('com_maxfps_background must be a whole number from 0 to 10000');
+      return (await rpc('background-max-fps-set', { value })).data;
+    },
+    onChange: fn => subscribe(backgroundMaxFpsListeners, fn)
+  });
+  function backgroundFpsSetting() {
+    const section = document.getElementById('display-section');
+    if (!section || document.getElementById('qrazy-background-max-fps')) return;
+    const label = document.createElement('label');
+    const input = document.createElement('input');
+    const error = document.createElement('p');
+    Object.assign(input, { id: 'qrazy-background-max-fps', type: 'number', min: '0', max: '10000', step: '1', disabled: true });
+    error.hidden = true;
+    error.style.color = '#fbbf24';
+    label.append('Background FPS limit (0 = off) ', input);
+    section.append(label, error);
+
+    let saved;
+    const show = state => { saved = state.value; input.value = String(saved); };
+    backgroundMaxFps.onChange(show);
+    backgroundMaxFps.getState().then(state => {
+      show(state);
+      input.disabled = false;
+    }).catch(e => { error.textContent = e.message; error.hidden = false; });
+    input.addEventListener('change', async e => {
+      if (!e.isTrusted) return;
+      input.disabled = true;
+      error.hidden = true;
+      try { show(await backgroundMaxFps.setValue(input.valueAsNumber)); }
+      catch (e) { input.value = String(saved); error.textContent = e.message; error.hidden = false; }
+      finally { input.disabled = false; }
+    });
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', backgroundFpsSetting, { once: true });
+  else backgroundFpsSetting();
   const maxFps = Object.freeze({
     getState: async () => (await rpc('max-fps-get')).data,
     setValue: async value => { if (!Number.isSafeInteger(value) || value < 30 || value > 10000) throw new TypeError('com_maxfps must be a whole number from 30 to 10000'); return (await rpc('max-fps-set', { value })).data; },
@@ -698,7 +739,7 @@
     config: Object.freeze({ version: 1, importFile: async () => (await rpc('config-import')).data, exportFile: async (name, text) => (await rpc('config-export', {name,text})).data }),
     models: Object.freeze({ version: 1, pickFile: async () => { const d=(await rpc('model-import')).data;if(d.cancelled)return null;const s=atob(d.base64),b=new Uint8Array(s.length);for(let i=0;i<s.length;i++)b[i]=s.charCodeAt(i);return new File([b],d.name,{type:'model/gltf-binary'}); } }),
     quit: () => rpc('quit'),
-    vsync, maxFps,
+    vsync, maxFps, backgroundMaxFps,
     pacingDump: () => window.__qrazyPacingDump(), // local debug text for the game console; nothing is sent anywhere
     fullscreen: Object.freeze({ getState: async () => (await rpc('fullscreen-state')).fullscreen, toggle: async () => (await rpc('fullscreen-toggle')).fullscreen, onChange: fn => subscribe(fullscreen, fn) })
   }) });
@@ -730,6 +771,7 @@
     else if (message.type === 'focus') {
       window.dispatchEvent(new Event(message.focused ? 'focus' : 'blur'));
     } else if (message.type === 'fullscreen') emit(fullscreen, message.value);
+    else if (message.type === 'background-max-fps') emit(backgroundMaxFpsListeners, message.backgroundMaxFps);
     else if (message.type === 'render-settings') { emit(vsyncListeners, message.vsync); emit(maxFpsListeners, message.maxFps); }
     else if (message.type === 'button') {
       // CEF's native click API covers only three buttons. The existing game accepts

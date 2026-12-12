@@ -17,6 +17,7 @@ void tc_start(NativeWindow window, const char* args);
 void tc_stop();
 void tc_set_visible(bool visible);
 void tc_set_frame_cap(int fps);
+void tc_set_background_frame_cap(int fps);
 void tc_set_menu_request(void (*callback)());
 void tc_set_menu_frame(void (*callback)(const uint8_t*, int, int));
 void tc_set_tab(void (*callback)(bool));

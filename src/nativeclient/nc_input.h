@@ -9,6 +9,8 @@
 #include <vector>
 #if defined(NC_WINDOWS)
 #include "nc_vk.h"
+#include <mutex>
+#include <thread>
 #else
 union SDL_Event; struct SDL_Window;
 #endif
@@ -16,16 +18,19 @@ union SDL_Event; struct SDL_Window;
 namespace nc {
 
 double inputSeconds(int64_t at);
+#if defined(NC_WINDOWS)
+int advanceTimedInput(double previous, double now);
+#endif
 
 class Input {
  public:
 #if defined(NC_WINDOWS)
-  void attach(HWND hwnd);                      // registers raw input for the mouse (a normal window)
-  // Embedded in a host window: raw mouse AND keyboard are delivered to this thread's own message-only window `msgWnd`, even when the host window has the focus. `gate` says when they count (host visible and focused).
-  void attachRaw(HWND msgWnd, HWND host, std::function<bool()> gate);   // host: the window whose client area the cursor is confined to while captured
-  void ensureRaw();   // re-registers the raw mouse / keyboard when another registration in the process (the page's pointer lock) removed ours
-  // Window messages. Returns true when the message was consumed. The event time is the QPC time at which the message was handled.
-  bool handle(UINT msg, WPARAM w, LPARAM l);
+  void attachRaw(HWND host, std::function<bool()> gate, bool embedded);
+  void detachRaw();
+  void ensureRaw();
+  int64_t drainRaw();                          // render thread: route packets and return the capture cutoff
+  bool handle(UINT msg);                       // standalone window lifecycle
+  void routeRaw(const RAWINPUT& packet, int64_t at, long messageTime);
 #else
   // Linux: SDL delivers the events. Standalone, the client pumps SDL itself; embedded, the host forwards every event to onSdlEvent (SDL events can only be pumped on the main thread).
   // `window` is the SDL window the mouse is captured in (relative mouse mode); `gate` says when events count (the native view is showing and the window has the focus).
@@ -78,13 +83,22 @@ class Input {
   bool captured_ = false, focused_ = true, overflow_ = false;
   double wheelRemainder_ = 0;
   std::function<bool()> gate_;
-  void motion(double dx, double dy, int64_t at);
+  void motion(double dx, double dy, int64_t at, long messageTime = 0);
   void sendKey(int scan, int kind, int64_t at);
   void mouseButton(int dom, bool down, int64_t at);
   void wheel(double notches, int64_t at);
   bool keyScan(int scan, bool down, bool repeat, int64_t at);
 #if defined(NC_WINDOWS)
-  HWND hwnd_ = nullptr, capWnd_ = nullptr; bool rawKeys_ = false;
+  struct RawPacket { RAWINPUT data; int64_t at; long messageTime; };
+  static LRESULT CALLBACK rawProc(HWND, UINT, WPARAM, LPARAM);
+  void captureRaw(HRAWINPUT input);
+  HWND hwnd_ = nullptr, capWnd_ = nullptr;
+  HANDLE rawStop_ = nullptr;
+  std::thread rawThread_;
+  std::mutex rawMutex_;
+  std::vector<RawPacket> rawPending_, rawDrain_;
+  bool rawHadFocus_ = false, rawLostFocus_ = false, rawOverflow_ = false, embedded_ = false;
+  int64_t rawResetAt_ = 0, rawLastCheck_ = 0;
 #else
   SDL_Window* window_ = nullptr; bool mainThread_ = true; std::atomic<bool> wantCapture_{false};
 #endif

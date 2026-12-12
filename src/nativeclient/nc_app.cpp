@@ -1,3 +1,4 @@
+#include "../sdlcef/background_frame_cap.h"
 #include "image_strength.h"
 #include <array>
 #include <bitset>
@@ -222,11 +223,6 @@ void appLogWheel(double notches, int px, int py) { if (g_hudPtr) g_hudPtr->logWh
 
 // ---- the platform: window, event pump, size. Windows: Win32 window or the CEF host's HWND with a message-only window for raw input. Linux: an SDL3 (Wayland) window, or the host's SDL_Window with its events forwarded.
 #if defined(NC_WINDOWS)
-static LRESULT CALLBACK InputProc(HWND h, UINT m, WPARAM w, LPARAM l) {   // the message-only window of an embedded client: raw input only
-  if (g_input.handle(m, w, l)) return 0;
-  return DefWindowProcW(h, m, w, l);
-}
-
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
   if (g_input.typing.load()) {   // the pointer on the open chat box / console (the log view): selection, wheel
     const int x = (short)LOWORD(l), y = (short)HIWORD(l); const bool shift = (w & MK_SHIFT) != 0;
@@ -236,7 +232,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_MOUSEWHEEL) { POINT at = {x, y}; ScreenToClient(h, &at); appLogWheel(GET_WHEEL_DELTA_WPARAM(w) / 120.0, at.x, at.y); return 0; }
   }
   if (m == WM_CHAR) { appTextUnit((unsigned)w); return 0; }   // standalone: the window's own text input (the embedded host's native view does the same, and the IME)
-  if (g_input.handle(m, w, l)) { if (g_input.quitRequested) g_quit = true; return 0; }
+  if (g_input.handle(m)) return 0;
   switch (m) {
     case WM_SIZE: g_w = LOWORD(l); g_h = HIWORD(l); g_resized = true; return 0;
     case WM_SETFOCUS: if (optSim) (!optHidden && (g_input.setCapture(!g_input.mouseFree()), true)); return 0;
@@ -245,26 +241,30 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
   return DefWindowProcW(h, m, w, l);
 }
 
-struct Plat { NativeWindow win = nullptr; void* aux = nullptr; void* instance = nullptr; };
+struct Plat { NativeWindow win = nullptr; HINSTANCE instance = GetModuleHandleW(nullptr); };
 static void platProcess() { SetProcessDPIAware(); timeBeginPeriod(1); }
 static Plat platCreate(NativeWindow host, bool windowed, int w, int h) {
-  Plat p; HINSTANCE hi = GetModuleHandleW(nullptr); p.instance = hi;
+  Plat p; HINSTANCE hi = p.instance;
   WNDCLASSW wc = {}; wc.lpfnWndProc = WndProc; wc.hInstance = hi; wc.lpszClassName = L"QrazyNative"; wc.hCursor = LoadCursor(nullptr, IDC_ARROW); if (!host) RegisterClassW(&wc);
-  if (host) {   // embedded: draw into the host's window; raw input comes to a message-only window of this thread
-    WNDCLASSW ic = {}; ic.lpfnWndProc = InputProc; ic.hInstance = hi; ic.lpszClassName = L"QrazyNativeInput"; RegisterClassW(&ic);
-    p.aux = CreateWindowExW(0, L"QrazyNativeInput", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hi, nullptr); p.win = host;
-  } else p.win = windowed ? CreateWindowW(L"QrazyNative", L"Qrazy native", WS_OVERLAPPEDWINDOW | (optHidden ? 0 : WS_VISIBLE), 100, 100, w, h, nullptr, nullptr, hi, nullptr)
+  if (host) p.win = host;
+  else p.win = windowed ? CreateWindowW(L"QrazyNative", L"Qrazy native", WS_OVERLAPPEDWINDOW | (optHidden ? 0 : WS_VISIBLE), 100, 100, w, h, nullptr, nullptr, hi, nullptr)
                           : CreateWindowExW(0, L"QrazyNative", L"Qrazy native", WS_POPUP | WS_VISIBLE, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), nullptr, nullptr, hi, nullptr);
   return p;
 }
 static void platSize(NativeWindow win, int& w, int& h) { RECT r; GetClientRect(win, &r); w = r.right; h = r.bottom; }
 static float platDensity(NativeWindow) { return 1.f; }   // Windows takes the system DPI in Hud::init
+static bool platForeground(NativeWindow window) {
+  const HWND foreground = GetAncestor(GetForegroundWindow(), GA_ROOT);
+  return foreground && foreground == GetAncestor(window, GA_ROOT);
+}
 static void platAttachInput(const Plat& p, NativeWindow host, const std::atomic<bool>* hostVisible) {
-  if (host) g_input.attachRaw((HWND)p.aux, host, [host, hostVisible] { return !appReplayActive() && hostVisible->load() && GetAncestor(GetForegroundWindow(), GA_ROOT) == GetAncestor(host, GA_ROOT); });
-  else g_input.attach(p.win);
+  g_input.attachRaw(p.win, [window = p.win, hostVisible] {
+    if (hostVisible && (!hostVisible->load() || appReplayActive())) return false;
+    return platForeground(window);
+  }, host != nullptr);
 }
 static void platPump(NativeWindow) { MSG msg; while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); } }
-static void platShutdown(const Plat& p) { if (p.aux) DestroyWindow((HWND)p.aux); timeEndPeriod(1); }
+static void platShutdown(const Plat&) { g_input.detachRaw(); timeEndPeriod(1); }
 #else
 // Events the host forwards (embedded): queued here, processed on the render thread so Input is only ever touched by one thread.
 static std::mutex g_evMu; static std::vector<SDL_Event> g_evQueue;
@@ -477,7 +477,7 @@ void appReplayLog(int id, std::string json) {
   if (replayVisibleId.load()) replayMessages.push_back({ReplayMessage::Kind::Log, id, {}, {}, {}, 0, 0, 0, std::move(json)});
 }
 
-int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* hostVisible, const std::atomic<bool>* hostStop, std::atomic<int>* hostFrameCap) {
+int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* hostVisible, const std::atomic<bool>* hostStop, std::atomic<int>* hostFrameCap, const std::atomic<int>* hostBackgroundCap) {
   resetMatchOptions(); g_started = false; g_hudFeed = false; g_hudReady = false; g_audioFeed = false;
   traceHitches = getenv("QRAZY_TRACE_HITCHES") != nullptr;
   optBench = getenv("QRAZY_NC_BENCH") != nullptr;   // also available to the embedded client
@@ -556,6 +556,10 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     nc::logf("glslang self-check: %s (%zu words)", ok ? "ok" : lg.c_str(), sp.size()); if (!ok) return 1; }
   platProcess();
   const Plat plat = platCreate(host, windowed, w, h); NativeWindow hwnd = plat.win;
+  struct ShutdownPlatform {
+    const Plat& plat;
+    ~ShutdownPlatform() { platShutdown(plat); }
+  } shutdownPlatform{plat};
   platSize(hwnd, g_w, g_h);
   platAttachInput(plat, host, hostVisible);
   g_input.cacheCodes();
@@ -1027,6 +1031,9 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
 #endif
     if (g_input.focused()) syncCapture();
     platPump(host);
+#if defined(NC_WINDOWS)
+    g_input.drainRaw();
+#endif
     if (latency.active()) pumpEnd = nc::qpcNow();
   };
   unsigned netGeneration = hub.generation();
@@ -1158,6 +1165,9 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   const uint32_t captureAttack = !host && optAttack ? qc_ses_code("Mouse0", 6) : 0;
   const int64_t freq = nc::qpcFrequency(), t0 = nc::qpcNow();
   int64_t last = t0, ticksRun = 0;
+#if defined(NC_WINDOWS)
+  double lastInputAdvance = nc::inputSeconds(t0);
+#endif
   bool wasHidden = false; double hiddenPushAt = 0;
 #if !defined(NC_WINDOWS)
   // The host's menu draws in this same window while the match is hidden.
@@ -1242,6 +1252,39 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     g_pageJs(js.c_str());
   };
   // ---- one frame path for live matches and replays: they supply the scene and the HUD, this paces, post-processes and presents
+  int64_t lastRender = 0, lastService = last;
+  const auto backgroundFps = [&] {
+    if (!hostBackgroundCap) return 0;
+    const int fps = hostBackgroundCap->load();
+#if NC_WIN
+    return fps && !platForeground(hwnd) ? fps : 0;
+#else
+    return fps && !(SDL_GetWindowFlags(host) & SDL_WINDOW_INPUT_FOCUS) ? fps : 0;
+#endif
+  };
+  const auto renderDue = [&](int fps) {
+    return QrazyRender::FrameDue(false, fps, nc::qpcNow() - lastRender, freq);
+  };
+  const auto publishMatchFrame = [&] {
+    if (g_pageJs) {
+      for (size_t i = 0; i < g_deferredTextCount; ++i) g_pageJs(g_deferredTextJs[i].c_str());
+      if (sharedMatch) {
+        const std::string delta = matchFeed.delta(sessionHud, optMapName);
+        if (!delta.empty() || !simPush.empty()) {
+          if (simPush.empty()) simPush = "{";
+          else if (!delta.empty()) simPush += ',';
+          if (!delta.empty()) { simPush += "\"hud\":"; simPush += delta; }
+          simPush += '}';
+          const std::string script = "window.qrazyNativeSim&&window.qrazyNativeSim(" + simPush + ")";
+          g_pageJs(script.c_str());
+          simPush.clear();
+        }
+        // Use the same ordered bridge queue for the finish HUD and the result.
+        g_runs.service(nc::inputSeconds(nc::qpcNow()), g_pageJs);
+      }
+    }
+    g_deferredTextCount = 0;
+  };
   const auto paceFrame = [&](bool limitFps = true) {   // vsync / max fps, a resized window, the frame cap
     if (hostFrameCap) {
       const int fps = hostFrameCap->exchange(-1);
@@ -1264,7 +1307,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     }
     if (limitFps && capFps > 0) {   // spin the last 2 ms: Sleep granularity is not enough at 240 fps
       const int64_t target = (int64_t)((double)freq / capFps);
-      for (;;) { const int64_t dt = nc::qpcNow() - last; if (dt >= target || g_quit) break; if ((target - dt) * 1000 > 2 * freq) nc::sleepMs(1); }
+      for (;;) { const int64_t dt = nc::qpcNow() - std::max(last, lastService); if (dt >= target || g_quit) break; if ((target - dt) * 1000 > 2 * freq) nc::sleepMs(1); }
     }
   };
   const auto acquireFrame = [&](uint32_t& idx) {
@@ -1525,6 +1568,9 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       }
       // The match behind the replay stays connected: server messages go to the page at once and its chat shows here.
       if (sharedMatch) nc::matchOp(QC_MATCH_CLOCK, nc::inputSeconds(nc::qpcNow()));
+#if defined(NC_WINDOWS)
+      lastInputAdvance = nc::inputSeconds(nc::qpcNow());
+#endif
       if (networkMatch) netService(true); else nc::appHub().service();
       applyPageHud();
       if (sharedMatch) {
@@ -1568,12 +1614,13 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       replay->setPixelDensity(platDensity(hwnd));
 #endif
       paceFrame(replayReady);
+      if (!renderDue(backgroundFps())) { drainAudio(); nc::sleepMs(1); continue; }
       if (g_quit) break;
       NC_CK(vkWaitForFences(c.dev, 1, &fence, VK_TRUE, UINT64_MAX));
       replay->refreshPicmip();
       uint32_t image = 0;
       if (!acquireFrame(image)) continue;
-      last = nc::qpcNow();
+      last = lastRender = nc::qpcNow();
       vkResetCommandBuffer(cb, 0);
       VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
       NC_CK(vkBeginCommandBuffer(cb, &begin));
@@ -1671,7 +1718,11 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         qc_ses_active(0, -1);
         if (sharedMatch) {
           nc::matchOp(QC_MATCH_PAUSE, QC_MATCH_MENU | (g_pagePaused ? QC_MATCH_HOLD : 0));
-          qc_ses_advance(nc::inputSeconds(nc::qpcNow()));
+          const double now = nc::inputSeconds(nc::qpcNow());
+          qc_ses_advance(now);
+#if defined(NC_WINDOWS)
+          lastInputAdvance = now;
+#endif
         }
         netService(true);
         soundMute(false);
@@ -1714,10 +1765,18 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     }
     mmQueryValid = false;
     markStep(__LINE__);
-    uint32_t idx; if (!acquireFrame(idx)) continue;
-    const int64_t acquiredAt = nc::qpcNow();
-    const double ft = double(acquiredAt - last) / freq;
-    last = acquiredAt;
+    const int background = backgroundFps();
+    lastService = nc::qpcNow();
+    uint32_t idx = 0;
+    double ft = 0;
+    const auto acquireLiveFrame = [&] {
+      if (!acquireFrame(idx)) return false;
+      const int64_t acquiredAt = nc::qpcNow();
+      ft = double(acquiredAt - last) / freq;
+      last = lastRender = acquiredAt;
+      return true;
+    };
+    if (!background && !acquireLiveFrame()) continue;
     // While paused, collect the unpause bind without advancing the simulation.
     const auto peerZoom = [&] { return followN > 0 ? int(haveFollow && followPose.zoomed) : -1; };
     qc_ses_active(optSim, peerZoom());
@@ -1941,6 +2000,16 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     if ((g_quit || g_input.menuRequested) && !host) break;
     markStep(__LINE__);
     if (optSim) {
+#if defined(NC_WINDOWS)
+      g_input.pollFocus();
+      const double now = nc::inputSeconds(g_input.drainRaw());
+      if (g_input.takeOverflow()) {
+        nc::logf("session input queue overflow");
+        g_input.releaseAllKeys();
+      }
+#else
+      const double now = nc::inputSeconds(nc::qpcNow());
+#endif
       if (sharedMatch) {
         nc::matchOp(QC_MATCH_PAUSE, (g_input.menuRequested ? QC_MATCH_MENU : 0) |
                     (g_pagePaused ? QC_MATCH_HOLD : 0) |
@@ -1950,10 +2019,14 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         (sharedMatch || (!g_pagePaused && (haveNet || !g_input.typing.load())));
       qc_ses_active(active, peerZoom());
       soundMute(!g_input.menuRequested && !g_pagePaused);
-      const double now = nc::inputSeconds(nc::qpcNow());
       if (active && captureAttack) qc_ses_key(captureAttack, 1, now);
       const double teleportBefore = traceMapLoad && sim.out() ? sim.out()[33] : 0;
+#if defined(NC_WINDOWS)
+      const int ran = active && g_set->tickInput ? nc::advanceTimedInput(lastInputAdvance, now) : qc_ses_advance(now);
+      lastInputAdvance = now;
+#else
       const int ran = qc_ses_advance(now);
+#endif
       if (traceHitches && ran >= 3 && active && frames > 0) hitchLog("ticks caught up", ran * 8.0);
       if (ran > 0) {
         if (awaitingMovement && active && !g_pagePaused && !g_input.typing.load() && followN < 0 &&
@@ -2054,6 +2127,16 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       }
     }
     markStep(__LINE__);
+    if (background) {
+      // Keep input, match ticks, networking and event delivery on the normal service path.
+      // Only a due render acquires a swapchain image.
+      if ((!captureMenuFrame && !renderDue(backgroundFps())) || !acquireLiveFrame()) {
+        publishMatchFrame();
+        drainAudio();
+        nc::sleepMs(1);
+        continue;
+      }
+    }
     if (optSim && haveWorld) {   // the leaderboard ghost this frame (the core's): whether it is drawn, its clock, route line and minimap track; camera-independent
       QcComposeIn in{}; in.now = nc::inputSeconds(nc::qpcNow()); in.duration = ghost.time; in.followT = ghostClock.t; in.followAt = ghostClock.at; in.ownRun = -1; in.plateKey = (int32_t)ghost.plateKey;
       in.flags = (ghost.on ? QC_COMPOSE_GHOST : 0) | (ghost.show.value_or(g_set->showGhost != 0) ? QC_COMPOSE_SHOW : 0) | (ghost.path.value_or(g_set->ghostPath != 0) ? QC_COMPOSE_PATH : 0)
@@ -2422,26 +2505,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     }
     markStep(__LINE__);
     const int64_t presentReturned = latency.active() ? nc::qpcNow() : 0;
-    if (g_pageJs) {
-      for (size_t i = 0; i < g_deferredTextCount; ++i) g_pageJs(g_deferredTextJs[i].c_str());
-      if (sharedMatch) {
-        const std::string delta = matchFeed.delta(sessionHud, optMapName);
-        if (!delta.empty() || !simPush.empty()) {
-          if (simPush.empty()) simPush = "{";
-          else if (!delta.empty()) simPush += ',';
-          if (!delta.empty()) { simPush += "\"hud\":"; simPush += delta; }
-          simPush += '}';
-          const std::string script = "window.qrazyNativeSim&&window.qrazyNativeSim(" + simPush + ")";
-          g_pageJs(script.c_str());
-          simPush.clear();
-        }
-    markStep(__LINE__);
-        // Use the same ordered bridge queue for the finish HUD and the result.
-        g_runs.service(nc::inputSeconds(nc::qpcNow()), g_pageJs);
-      }
-    }
-    markStep(__LINE__);
-    g_deferredTextCount = 0;
+    publishMatchFrame();
     markStep(__LINE__);
     if (haveAudio) {
       audio.setListener(p_listener, g_input.yaw);
@@ -2518,7 +2582,6 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   replay.reset();
   nc::destroyMatchGraphics(c, sc); gpuGuard.done = true;   // release all match resources before the next match
   stopStep("graphics-freed");
-  platShutdown(plat);
   stopStep("window-released");
   nc::activeRouteTrace = nullptr;
   if (!routeIntervals.empty()) {

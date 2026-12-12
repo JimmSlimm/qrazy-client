@@ -53,7 +53,7 @@ static void objInit(World::Impl& w) {
   rc_scene_reset();
   int32_t* matId = (int32_t*)rc_scene_array(A_MAT_ID); uint32_t* matFlags = (uint32_t*)rc_scene_array(A_MAT_FLAGS);
   for (int i = 0; i < 9; ++i) { matFlags[i] = 0; matId[i] = 10 + i; }
-  matFlags[2] = matFlags[6] = matFlags[7] = 1;   // transparent sorting for attachment and other alpha materials   // class 1 = opaque lit meshes
+  matFlags[2] = matFlags[6] = matFlags[7] = matFlags[8] = 1;   // transparent sorting for alpha materials
   // the pipeline state of class 1: three.js's MeshBasicMaterial defaults (an opaque, depth-tested, depth-writing, front-face material); the core derives the record
   std::map<std::string, int> factIndex; for (int i = 0, n = rc_object_state_fact_count(); i < n; ++i) factIndex[rc_object_state_fact_name(i)] = i;
   const char* defaults = "transparent=0 blending=1 blendEquation=100 blendSrc=204 blendDst=205 blendEquationAlpha=-1 blendSrcAlpha=-1 blendDstAlpha=-1 blendColorR=0 blendColorG=0 blendColorB=0 blendAlpha=0 premultipliedAlpha=0 depthTest=1 depthWrite=1 depthFunc=3 colorWrite=1 polygonOffset=0 polygonOffsetFactor=0 polygonOffsetUnits=0 side=0 allowTwoPass=1 alphaTest=0 spriteRotation=0 lineWidth=1 dashSize=1 gapSize=1 dashScale=1 dashOffset=0 dashed=0 worldUnits=0";
