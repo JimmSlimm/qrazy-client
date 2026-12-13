@@ -1,6 +1,18 @@
 {
   "releases": [
     {
+      "version": "0.8.10",
+      "date": "2026-12-13",
+      "added": [],
+      "changed": [
+        "Windows and Linux: Improved how the menu loads at startup."
+      ],
+      "fixed": [
+        "Windows and Linux: Held movement keys stay active after resetting a run.",
+        "Linux: Fixed menus slowing down while typing is idle."
+      ]
+    },
+    {
       "version": "0.8.9",
       "date": "2026-12-13",
       "added": [],

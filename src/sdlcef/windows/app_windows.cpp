@@ -12,6 +12,7 @@
 #include <chrono>
 #include <atomic>
 #include <thread>
+#include <future>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -981,7 +982,7 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
       auto event=Dict();event->SetString("type","render-settings");event->SetDictionary("vsync",render_preferences.VSyncState());event->SetDictionary("maxFps",render_preferences.MaxFpsState());Send(event);return true;
     }
     if(op=="assets") {
-      static const std::map<std::string,size_t> operations={{"has",2},{"openRead",2},{"readChunk",1},{"readBinary",1},{"closeRead",1},{"beginWrite",1},{"writeChunk",2},{"finishWrite",1},{"abortWrite",1}};
+      static const std::map<std::string,size_t> operations={{"has",2},{"hasMaps",1},{"openRead",2},{"readChunk",1},{"readBinary",1},{"closeRead",1},{"beginWrite",1},{"writeChunk",2},{"finishWrite",1},{"abortWrite",1}};
       if(!d||d->GetType("op")!=VTYPE_STRING||d->GetType("args")!=VTYPE_LIST)return true;
       std::string operation=d->GetString("op");auto list=d->GetList("args");auto it=operations.find(operation);
       if(it==operations.end()||list->GetSize()!=it->second)return true;
@@ -1117,6 +1118,13 @@ int Run(HINSTANCE instance,void* sandbox) {
 #ifndef QRAZY_STAGE0
   Production::RefreshLauncher(base,root);
 #endif
+  // Overlap the installed-version lookup with SDL and CEF initialization.
+  // Keep JSON parsing and the title change on the main thread.
+  auto version_lookup=std::async(std::launch::async | std::launch::deferred,[base] {
+    std::string output;
+    if(!Production::Helper(base,L"state",output))output.clear();
+    return output;
+  });
   NetDiag::Start(profile);
   render_preferences.Load(profile);
 #ifdef QRAZY_NATIVE_CLIENT
@@ -1169,9 +1177,8 @@ int Run(HINSTANCE instance,void* sandbox) {
   CefString(&settings.root_cache_path)=profile.wstring();CefString(&settings.cache_path)=profile.wstring();
   CefString(&settings.resources_dir_path)=root.wstring();CefString(&settings.locales_dir_path)=(root/"locales").wstring();
   if(!CefInitialize(args,settings,app,sandbox))return 4;
-  // The state helper authenticates current.json and its runtime inventory.
-  std::string version_state;
-  if(Production::Helper(base,L"state",version_state)) {
+  const auto version_state=version_lookup.get();
+  if(!version_state.empty()) {
     auto parsed=CefParseJSON(version_state,JSON_PARSER_RFC);
     auto outer=parsed&&parsed->GetType()==VTYPE_DICTIONARY?parsed->GetDictionary():nullptr;
     auto data=outer&&outer->GetBool("ok")?outer->GetDictionary("data"):nullptr;

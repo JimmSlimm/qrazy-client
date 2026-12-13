@@ -50,6 +50,7 @@ class Input {
   bool focused() const { return focused_; }
   void reset(double now);
   void resetForPlacement(double now);
+  void restoreHeldKeys(double now);
   const char* domCode(uint32_t id, int* scan = nullptr) const;
   bool keyStillDown(int scan) const { return scan > 0 && scan < int(down_.size()) && down_[scan]; }
   bool takeOverflow() { const bool had = overflow_; overflow_ = false; return had; }

@@ -1,5 +1,38 @@
 (function(host) {
   'use strict';
+  // Fetch the menu scripts together. Only the page runs them and decides when Play is ready.
+  if (location.pathname === '/' || location.pathname === '/index.html') {
+    const preloadMenu = () => {
+      if (!document.head && document.readyState === 'loading') return;
+      observer.disconnect();
+      if (!document.head) return;
+      for (const path of ['/boot.js?v=003', '/desktop-status.js', '/main.js?v=003', '/desktop-updates.js']) {
+        const link = document.createElement('link');
+        if (path.startsWith('/boot.js')) {
+          link.rel = 'preload';
+          link.as = 'script';
+        } else {
+          link.rel = 'modulepreload';
+        }
+        link.href = location.origin + path;
+        document.head.appendChild(link);
+      }
+      // Match the game's default fetch credentials and let blocking scripts take priority.
+      // The game still owns compilation, retries and graphics warm-up.
+      for (const path of ['/command-registry.wasm', '/render-core.wasm', '/core.wasm', '/models-manifest.json', '/pk3-list.json']) {
+        const link = document.createElement('link');
+        link.rel = 'preload';
+        link.as = 'fetch';
+        link.crossOrigin = 'anonymous';
+        link.fetchPriority = 'low';
+        link.href = location.origin + path;
+        document.head.appendChild(link);
+      }
+    };
+    const observer = new MutationObserver(preloadMenu);
+    observer.observe(document, {childList:true, subtree:true});
+    preloadMenu();
+  }
   (() => {
     function setup(){
       const section=document.getElementById('display-section'), key='qrazy-image-strength';
@@ -263,17 +296,39 @@
     for (let i=0;i<bytes.length;i+=8192) text += String.fromCharCode(...bytes.subarray(i,i+8192));
     return btoa(text);
   }
+  // Group only same-turn map probes. Never reuse results across scans or downloads.
+  let mapChecks = null;
+  function hasAsset(kind,key) {
+    if (kind !== 'map' || typeof key !== 'string') return assetCall('has',[kind,key]);
+    return new Promise((resolve,reject) => {
+      if (!mapChecks) {
+        const batch = mapChecks = [];
+        queueMicrotask(async () => {
+          if (mapChecks === batch) mapChecks = null;
+          if (batch.length > 1) {
+            try {
+              const results = await assetCall('hasMaps',[batch.map(item => item.key)]);
+              if (Array.isArray(results) && results.length === batch.length && results.every(v => typeof v === 'boolean')) {
+                batch.forEach((item,i) => item.resolve(results[i]));
+                return;
+              }
+            } catch { /* Retry individually so a corrupt entry cannot hide other maps. */ }
+          }
+          for (const item of batch) assetCall('has',['map',item.key]).then(item.resolve,item.reject);
+        });
+      }
+      mapChecks.push({key,resolve,reject});
+      if (mapChecks.length === 4) mapChecks = null;
+    });
+  }
   const assets = {
     version: 1, supportedKinds: Object.freeze(['map','sound','shader','texture','model']),
-    has: (kind,key) => assetCall('has',[kind,key]),
+    has: hasAsset,
     openRead: (kind,key) => assetCall('openRead',[kind,key]),
     async readChunk(token) {
-      const value=await assetCall('readChunk',[token]);
-      if(Uint8Array.fromBase64)return {bytes:Uint8Array.fromBase64(value.base64),done:value.done};
-      const text=atob(value.base64), bytes=new Uint8Array(text.length);
-      // Avoid string iteration and a callback for every byte of cached assets.
-      for(let i=0;i<text.length;i++)bytes[i]=text.charCodeAt(i);
-      return {bytes,done:value.done};
+      const value=await assetCall('readBinary',[token]);
+      if (!(value.buffer instanceof ArrayBuffer)) throw new Error('Missing asset chunk');
+      return {bytes:new Uint8Array(value.buffer),done:value.done};
     },
     closeRead: token => assetCall('closeRead',[token]),
     beginWrite: descriptor => assetCall('beginWrite',[descriptor]),
@@ -593,11 +648,6 @@
     const observer=new MutationObserver(checkClientNotice);observer.observe(menu,{attributes:true,attributeFilter:['style','class','hidden']});
     states.add(checkClientNotice);const timer=setInterval(checkClientNotice,30000);window.addEventListener('focus',checkClientNotice);
     window.addEventListener('pagehide',()=>{clearInterval(timer);observer.disconnect();},{once:true});checkClientNotice();
-    const noticeObserver=new MutationObserver(()=>{checkClientNotice();});noticeObserver.observe(menu,{attributes:true,attributeFilter:['style','class','hidden']});
-    states.add(()=>checkClientNotice());
-    const noticeTimer=setInterval(checkClientNotice,30000);window.addEventListener('focus',checkClientNotice);
-    window.addEventListener('pagehide',()=>{clearInterval(noticeTimer);noticeObserver.disconnect();},{once:true});
-    checkClientNotice();
   }
   window.addEventListener('DOMContentLoaded',desktopPanel,{once:true});
   let next = 0, captured = false, generation = 0, sequence = 0, offset = 0, lastTime = -Infinity;
@@ -750,7 +800,7 @@
   window.addEventListener('pagehide', release);
   // Element blur bubbles through capture listeners; it is not window focus loss.
   window.addEventListener('blur', event => { if(event.target===window)release(); });
-  return function dispatch(json) {
+  return function dispatch(json, buffer) {
     const message = JSON.parse(json);
     if (message.type === 'presentation-rate' || message.type === 'focus' || message.type === 'pacing-kick') diagPush(message);
     if (message.type === 'presentation-rate') {
@@ -758,7 +808,11 @@
         updatePresentationLabel(); }
       return;
     }
-    if (message.type === 'reply') { const fn = pending.get(message.id); pending.delete(message.id); fn?.(message.value); }
+    if (message.type === 'reply') {
+      const fn = pending.get(message.id); pending.delete(message.id);
+      if (buffer && message.value.ok) message.value.data.buffer = buffer;
+      fn?.(message.value);
+    }
     else if (message.type === 'state') {
       // release() already invalidated and notified synchronously. Its host
       // acknowledgement must not cancel a newer console/menu capture request.

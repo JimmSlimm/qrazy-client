@@ -97,12 +97,18 @@ class Assets:
         t = self.metadata(kind,key)
         if t: t['file'].close()
         return bool(t)
+    def hasMaps(self, keys):
+        if not isinstance(keys,list) or not 1 <= len(keys) <= 4: raise ValueError('Invalid map list')
+        return [self.has('map',key) for key in keys]
     def openRead(self, kind, key):
         self.room(); t = self.metadata(kind,key)
         if not t: return None
         token = str(uuid.uuid4()); self.transfers[token] = dict(t, mode='read', offset=0, hash=hashlib.sha256(), touched=time.monotonic())
         return dict(token=token,size=t['size'],sha256=t['sha256'])
     def readChunk(self, token):
+        data,done=self.readBinary(token)
+        return dict(base64=base64.b64encode(data).decode(), done=done)
+    def readBinary(self, token):
         t = self.transfer(token,'read')
         try:
             data = read_all(t['file'], min(CHUNK,t['size']-t['offset']))
@@ -110,7 +116,7 @@ class Assets:
             if done:
                 if t['hash'].hexdigest() != t['sha256']: raise ValueError('Asset checksum mismatch; download it again')
                 self.dispose(token)
-            return dict(base64=base64.b64encode(data).decode(), done=done)
+            return data,done
         except Exception:
             if token in self.transfers: self.dispose(token)
             raise
@@ -195,24 +201,70 @@ def refresh_packaged_launcher(profile):
         return
     runpy.run_path(str(template))['refresh_launcher'](root)
 
-def serve(profile):
+def run_update(profile,lock,op,args):
+    if args or op not in ('update-notice','update-state','update-check','update-install'): raise ValueError('Invalid production update action')
+    import subprocess
+    root=pathlib.Path(profile).parent
+    operation={'update-notice':'check','update-state':'state','update-check':'update','update-install':'prepare'}[op]
+    env=dict(os.environ);env.pop('NODE_OPTIONS',None);env.pop('NODE_PATH',None);env.pop('LD_PRELOAD',None);env.pop('LD_LIBRARY_PATH',None)
+    # Keep exclusion through Node's lifetime, even if this worker
+    # is interrupted during a download. A new launch/install must
+    # wait for that operation rather than racing its staged files.
+    script=root/'runtime/update-notice.cjs' if op=='update-notice' else root/'runtime/update-download.cjs' if op=='update-check' else root/'updater/production-runtime.cjs'
+    result=subprocess.run([str(root/'updater/node'),'--no-addons',str(script),operation,str(root)],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=880,env=env,pass_fds=(lock.fileno(),),check=False)
+    if result.returncode or len(result.stdout)>1500000: raise ValueError('Signed update failed; preserve the folder and reopen manually')
+    reply=json.loads(result.stdout)
+    if not reply.get('ok'): raise ValueError('Signed update verification failed')
+    value=reply['data']
+    if op=='update-install':value=dict(phase='close-required',message='Closing to install. Open Qrazy manually afterward.')
+    return value
+
+def serve_updates(fd,profile,lock):
+    # Keep every update operation in order without holding up asset requests.
+    with os.fdopen(fd,'r+b',buffering=0) as channel:
+        import io
+        reader=io.BufferedReader(channel)
+        for line in reader:
+            try:
+                if len(line)>1500000: raise ValueError('Request too large')
+                request=json.loads(line)
+                op,args=request['op'],request['args']
+                value=None if op=='reset' else run_update(profile,lock,op,args)
+                result=dict(ok=True,data=value)
+            except Exception as e:
+                result=dict(ok=False,error=str(e)[:160] if isinstance(e,ValueError) else 'Update unavailable')
+            write_all(channel,encoded(result)+b'\n')
+
+def serve(profile,update_fd=None):
     assets=Assets(profile)
     # Exclude a second worker, without touching or deleting any stored data.
     import fcntl
     lock=open_file(safe_directory(profile)/'desktop-worker.lock',os.O_RDWR|os.O_CREAT)
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    operations={'has':2,'openRead':2,'readChunk':1,'closeRead':1,'beginWrite':1,'writeChunk':2,'finishWrite':1,'abortWrite':1}
+    operations={'has':2,'hasMaps':1,'openRead':2,'readChunk':1,'closeRead':1,'beginWrite':1,'writeChunk':2,'finishWrite':1,'abortWrite':1}
     try: refresh_packaged_launcher(profile)
     except (OSError,ValueError,SyntaxError) as error:
         print('Qrazy launcher refresh failed: '+str(error),file=sys.stderr)
     try: menu_entry(profile)
     except (OSError, ValueError): pass  # The icon is optional; storage must still work.
+    updates=None
+    if update_fd is not None:
+        import threading
+        updates=threading.Thread(target=serve_updates,args=(update_fd,profile,lock))
+        updates.start()
     try:
         for line in sys.stdin.buffer:
             try:
                 if len(line)>1500000: raise ValueError('Request too large')
                 request=json.loads(line); op,args=request['op'],request['args']
                 if op=='reset': assets.reset(); value=None
+                elif op=='readBinary' and isinstance(args,list) and len(args)==1:
+                    data,done=assets.readBinary(args[0])
+                    # Only successful reads use binary framing. Errors remain JSON lines.
+                    sys.stdout.buffer.write(struct.pack('>c?I',b'B',done,len(data)))
+                    sys.stdout.buffer.write(data)
+                    sys.stdout.buffer.flush()
+                    continue
                 elif op=='changelog':
                     with open_file(pathlib.Path(__file__).resolve().parent/'CHANGES.txt',os.O_RDONLY) as f: value=f.read(16000).decode()
                 elif op=='menu-entry-get': value=menu_entry(profile)
@@ -226,22 +278,8 @@ def serve(profile):
                     env={k:v for k,v in os.environ.items() if k not in ('LD_LIBRARY_PATH','LD_PRELOAD')}
                     subprocess.Popen(['/usr/bin/xdg-open',str(pathlib.Path(profile).parent)],env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
                     value=None
-                elif op.startswith('update-'):
-                    if args or op not in ('update-notice','update-state','update-check','update-install'): raise ValueError('Invalid production update action')
-                    import subprocess
-                    root=pathlib.Path(profile).parent
-                    operation={'update-notice':'check','update-state':'state','update-check':'update','update-install':'prepare'}[op]
-                    env=dict(os.environ);env.pop('NODE_OPTIONS',None);env.pop('NODE_PATH',None);env.pop('LD_PRELOAD',None);env.pop('LD_LIBRARY_PATH',None)
-                    # Keep exclusion through Node's lifetime, even if this worker
-                    # is interrupted during a download. A new launch/install must
-                    # wait for that operation rather than racing its staged files.
-                    script=root/'runtime/update-notice.cjs' if op=='update-notice' else root/'runtime/update-download.cjs' if op=='update-check' else root/'updater/production-runtime.cjs'
-                    result=subprocess.run([str(root/'updater/node'),'--no-addons',str(script),operation,str(root)],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=880,env=env,pass_fds=(lock.fileno(),),check=False)
-                    if result.returncode or len(result.stdout)>1500000: raise ValueError('Signed update failed; preserve the folder and reopen manually')
-                    reply=json.loads(result.stdout)
-                    if not reply.get('ok'): raise ValueError('Signed update verification failed')
-                    value=reply['data']
-                    if op=='update-install':value=dict(phase='close-required',message='Closing to install. Open Qrazy manually afterward.')
+                elif op.startswith('update-') and update_fd is None:
+                    value=run_update(profile,lock,op,args)
                 elif op=='model-read':
                     path=pathlib.Path(args[0])
                     if len(args)!=1 or not path.is_absolute() or path.suffix.lower()!='.glb' or path.is_symlink(): raise ValueError('Expected a regular GLB file')
@@ -279,10 +317,13 @@ def serve(profile):
                 # Fixed, bounded error messages; never echo input, paths or credentials.
                 result=dict(ok=False,error=str(e)[:160] if isinstance(e,ValueError) else 'Desktop storage unavailable; normal loading can continue')
             sys.stdout.buffer.write(encoded(result)+b'\n'); sys.stdout.buffer.flush()
-    finally: assets.reset(); lock.close()
+    finally:
+        assets.reset()
+        if updates: updates.join()
+        lock.close()
 
 if __name__=='__main__':
-    if len(sys.argv)!=2: raise SystemExit('Expected the isolated profile directory')
+    if len(sys.argv) not in (2,3): raise SystemExit('Expected the isolated profile directory')
     os.umask(0o077)
-    try: serve(sys.argv[1])
+    try: serve(sys.argv[1],int(sys.argv[2]) if len(sys.argv)==3 else None)
     except Exception: raise SystemExit('Isolated desktop worker could not acquire its profile or storage')

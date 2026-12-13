@@ -117,7 +117,8 @@ struct SlowCall {
   }
 };
 TimerBeginClock pacing_clock;
-DesktopWorker desktop_worker;
+DesktopWorker desktop_worker,update_worker;
+static void ResetWorkers(){desktop_worker.Reset();update_worker.Reset();}
 #include "profile_lock.h"
 #include "desktop_policy.h"
 #include "window_state.h"
@@ -357,7 +358,18 @@ class App final : public CefApp, public CefRenderProcessHandler, public CefBrows
     if (it == bindings.end() || !it->second.context->IsValid()) return true;
     auto& binding = it->second;
     binding.context->Enter();
-    binding.dispatch->ExecuteFunction(nullptr, {CefV8Value::CreateString(message->GetArgumentList()->GetString(0))});
+    auto args = message->GetArgumentList();
+    CefV8ValueList values{CefV8Value::CreateString(args->GetString(0))};
+    if (args->GetSize() == 2 && args->GetType(1) == VTYPE_BINARY) {
+      auto bytes = args->GetBinary(1);
+      const size_t size = bytes->GetSize();
+      auto store = size && size <= 1048576 ? CefV8BackingStore::Create(size) : nullptr;
+      if (store && bytes->GetData(store->Data(), size, 0) == size) {
+        auto buffer = CefV8Value::CreateArrayBufferFromBackingStore(store);
+        if (buffer) values.push_back(buffer);
+      }
+    }
+    binding.dispatch->ExecuteFunction(nullptr, values);
     binding.context->Exit(); return true;
   }
  private:
@@ -439,6 +451,11 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
   bool page_stale = false;
   SDL_Cursor* cursor = nullptr;
   bool composing=false;
+  void CancelPreedit() {
+    if(!composing)return;
+    composing=false;
+    if(browser)browser->GetHost()->ImeCancelComposition();
+  }
   bool install_confirmation=false;
   int install_reply=0;
   void ConfirmInstall(bool accepted) {
@@ -449,7 +466,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
       auto data=Dict();data->SetString("phase","cancelled");data->SetString("message","Installation cancelled. Qrazy remains open.");result->SetDictionary("data",data);Reply(install_reply,result);return;
     }
     auto request=Dict();request->SetString("op","update-install");request->SetList("args",CefListValue::Create());auto value=CefValue::Create();value->SetDictionary(request);
-    if(!desktop_worker.Submit(install_reply,desktop_worker.epoch.load(),CefWriteJSON(value,JSON_WRITER_DEFAULT))){result->SetBool("ok",false);result->SetString("error","Updater busy; try again");Reply(install_reply,result);}
+    if(!update_worker.Submit(install_reply,update_worker.epoch.load(),CefWriteJSON(value,JSON_WRITER_DEFAULT))){result->SetBool("ok",false);result->SetString("error","Updater busy; try again");Reply(install_reply,result);}
   }
   std::string selection;
   double wheel_x=0,wheel_y=0;
@@ -512,9 +529,9 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     if(frame->IsMain()&&loading&&!recovering&&code!=ERR_ABORTED)Fail("CONNECTION FAILED",Trusted(failed_url)&&(code==ERR_CONNECTION_TIMED_OUT||code==ERR_TIMED_OUT||code==ERR_CONNECTION_RESET||code==ERR_CONNECTION_CLOSED||code==ERR_CONNECTION_REFUSED||code==ERR_CONNECTION_FAILED||code==ERR_NAME_NOT_RESOLVED||code==ERR_INTERNET_DISCONNECTED||code==ERR_NETWORK_CHANGED));
   }
   void Fail(const char* title,bool temporary=false) {
-    Release("failure");desktop_worker.Reset();FailLoad();popup_visible=false;selection.clear();
+    Release("failure");ResetWorkers();FailLoad();popup_visible=false;selection.clear();
     if(temporary){server_retry.Failure(SDL_GetTicks());}else server_retry.Stop();
-    if(browser){browser->GetHost()->ImeCancelComposition();browser->GetHost()->SetAudioMuted(true);}composing=false;
+    CancelPreedit();if(browser)browser->GetHost()->SetAudioMuted(true);
     SDL_SetWindowTitle(window,installed_title.c_str());std::fprintf(stderr,"QRAZY %s; Retry now or R; Alt-F4 exit\n",title);
   }
   void Retry(bool automatic=false) {
@@ -522,8 +539,8 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     auto now=SDL_GetTicks();
     if(!automatic){if(hidden_check||!PageFocused())return;if(server_retry.pending)return;if(!server_retry.active)server_retry.Start(now);}
     if(!server_retry.Attempt(now))return;
-    browser->StopLoad();Release("retry");desktop_worker.Reset();BeginLoad();connect_started=now;popup_visible=false;selection.clear();composing=false;
-    browser->GetHost()->ImeCancelComposition();browser->GetHost()->SetAudioMuted(true);
+    browser->StopLoad();Release("retry");ResetWorkers();BeginLoad();connect_started=now;popup_visible=false;selection.clear();CancelPreedit();
+    browser->GetHost()->SetAudioMuted(true);
     browser->GetMainFrame()->LoadURL(Origin());
   }
   void PumpRetry() {
@@ -533,12 +550,12 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     if(loading&&server_retry.pending&&now-connect_started>=QrazyWindows::ServerConnectTimeoutMs){browser->StopLoad();Fail("CONNECTION TIMED OUT",true);}
     if(server_retry.Due(now))Retry(true);
   }
-  void Reply(int id,CefRefPtr<CefDictionaryValue> result) {
-    auto data=Dict();data->SetString("type","reply");data->SetInt("id",id);data->SetDictionary("value",result);Send(data);
+  void Reply(int id,CefRefPtr<CefDictionaryValue> result,CefRefPtr<CefBinaryValue> binary=nullptr) {
+    auto data=Dict();data->SetString("type","reply");data->SetInt("id",id);data->SetDictionary("value",result);Send(data,binary);
   }
   void PumpDesktop() {
-    for(auto& job:desktop_worker.Take()) {
-      if(job.epoch!=desktop_worker.epoch.load())continue;
+    for(auto* worker:{&desktop_worker,&update_worker})for(auto& job:worker->Take()) {
+      if(job.epoch!=worker->epoch.load())continue;
       auto value=CefParseJSON(job.response,JSON_PARSER_RFC);
       if(value&&value->GetType()==VTYPE_DICTIONARY) {
         auto response=value->GetDictionary();
@@ -551,7 +568,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
             close_action="install";closing=true;
           }else{response->SetBool("ok",false);response->SetString("error","Installation cancelled: return to the focused menu and select it again");}
         }
-        Reply(job.id,response);
+        Reply(job.id,response,job.binary.empty()?nullptr:CefBinaryValue::Create(job.binary.data(),job.binary.size()));
       }
     }
     std::deque<DialogResult> results;{std::lock_guard<std::mutex> lock(dialog_mutex);results.swap(dialog_results);}
@@ -612,9 +629,9 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
 #ifdef QRAZY_NATIVE_VULKAN
       native_view.Stop(window);
 #endif
-      Release("navigation");desktop_worker.Reset();selection.clear();popup_visible=false;BeginLoad();
+      Release("navigation");ResetWorkers();selection.clear();popup_visible=false;BeginLoad();
       server_retry.BeginNavigation(SDL_GetTicks(),connect_started);
-      if(browser){browser->GetHost()->ImeCancelComposition();browser->GetHost()->SetAudioMuted(true);}composing=false;
+      CancelPreedit();if(browser)browser->GetHost()->SetAudioMuted(true);
       return false;
     }
     return false;
@@ -636,10 +653,11 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     if (next) { SDL_SetCursor(next); if (cursor) SDL_DestroyCursor(cursor); cursor = next; }
     return true;
   }
-  void Send(CefRefPtr<CefDictionaryValue> data) {
+  void Send(CefRefPtr<CefDictionaryValue> data,CefRefPtr<CefBinaryValue> binary=nullptr) {
     if (!browser || !Trusted(browser->GetMainFrame()->GetURL())) return;
     auto value = CefValue::Create(); value->SetDictionary(data);
     auto msg = CefProcessMessage::Create("qrazy-event-v1"); msg->GetArgumentList()->SetString(0, CefWriteJSON(value, JSON_WRITER_DEFAULT));
+    if(binary)msg->GetArgumentList()->SetBinary(1,binary);
     browser->GetMainFrame()->SendProcessMessage(PID_RENDERER, msg);
   }
   void Release(const char* reason) {
@@ -810,7 +828,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
         result->SetBool("ok",false);result->SetString("error","This action requires a focused menu");Reply(id,result);return true;
       }
       if(op=="assets") {
-        static const std::map<std::string,size_t> operations={{"has",2},{"openRead",2},{"readChunk",1},{"closeRead",1},{"beginWrite",1},{"writeChunk",2},{"finishWrite",1},{"abortWrite",1}};
+        static const std::map<std::string,size_t> operations={{"has",2},{"hasMaps",1},{"openRead",2},{"readChunk",1},{"readBinary",1},{"closeRead",1},{"beginWrite",1},{"writeChunk",2},{"finishWrite",1},{"abortWrite",1}};
         if(!data_payload||data_payload->GetType("op")!=VTYPE_STRING||data_payload->GetType("args")!=VTYPE_LIST)return true;
         auto operation=data_payload->GetString("op").ToString();auto list=data_payload->GetList("args");auto it=operations.find(operation);
         if(it==operations.end()||list->GetSize()!=it->second)return true;
@@ -826,7 +844,8 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
         }
         request->SetList("args",list); }
       auto value=CefValue::Create();value->SetDictionary(request);
-      if(desktop_worker.Submit(id,desktop_worker.epoch.load(),CefWriteJSON(value,JSON_WRITER_DEFAULT)))return true;
+      auto& worker=op.rfind("update-",0)==0?update_worker:desktop_worker;
+      if(worker.Submit(id,worker.epoch.load(),CefWriteJSON(value,JSON_WRITER_DEFAULT)))return true;
       result->SetBool("ok",false);result->SetString("error","Desktop worker unavailable or busy; normal loading can continue");Reply(id,result);return true;
     }
     if(op=="status") {
@@ -838,7 +857,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
       if(phase=="error")Release("game-error");
     } else if(op=="refresh-game") {
       bool ok=browser&&!closing&&!loading&&!hidden_check&&PageFocused();result->SetBool("ok",ok);
-      if(ok){Release("refresh");desktop_worker.Reset();BeginLoad();connect_started=SDL_GetTicks();server_retry.Start(connect_started);server_retry.Attempt(connect_started);popup_visible=false;selection.clear();composing=false;browser->GetHost()->ImeCancelComposition();browser->GetHost()->SetAudioMuted(true);browser->ReloadIgnoreCache();}
+      if(ok){Release("refresh");ResetWorkers();BeginLoad();connect_started=SDL_GetTicks();server_retry.Start(connect_started);server_retry.Attempt(connect_started);popup_visible=false;selection.clear();CancelPreedit();browser->GetHost()->SetAudioMuted(true);browser->ReloadIgnoreCache();}
     } else if(op=="retry") { Retry(); }
     else if(op=="steam-cancel") SteamClaim::Cancel();
     else if(op=="steam-start") {
@@ -1280,7 +1299,7 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
   }
   native_view.InstallHub();
 #endif
-  if(!desktop_worker.Start(executable,prototype_profile))std::fprintf(stderr,"QRAZY desktop worker unavailable; browser loading fallback retained\n");
+  if(!desktop_worker.Start(executable,prototype_profile,&update_worker))std::fprintf(stderr,"QRAZY desktop worker unavailable; browser loading fallback retained\n");
   if(!hidden_check) {
     /* Frame pacing for VSync off. The marker file is removed on a clean exit; if it is still there
        next start, the experiment is switched off again. */
@@ -1417,7 +1436,7 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
         if (focus_lost) {
           client->ConfirmInstall(false);
           if (client->browser) client->browser->GetHost()->SetFocus(false);
-          client->Release("focus");client->selection.clear();if(client->browser)client->browser->GetHost()->ImeCancelComposition();client->composing=false;
+          client->Release("focus");client->selection.clear();client->CancelPreedit();
           auto data=Dict(); data->SetString("type","focus"); data->SetBool("focused",false); client->Send(data);
         }
         if (focus_gained) {
@@ -1433,17 +1452,14 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
         if(event.type==SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED||event.type==SDL_EVENT_WINDOW_DISPLAY_CHANGED){if(client->browser){client->SyncScale();}}
         if(event.type==SDL_EVENT_TEXT_EDITING&&client->browser&&!captured&&!client->recovering&&!client->loading) {
           CefString text(event.edit.text);auto utf16=text.ToString16();
-          /* The same composition again (or "nothing" while nothing is composed) changes nothing, yet each call makes the page lay out and build ranges. */
-          static std::string last_edit;static bool last_edit_valid=false;
-          const std::string edit_key=std::string(event.edit.text?event.edit.text:"")+'|'+std::to_string(event.edit.start)+'|'+std::to_string(event.edit.length);
-          const bool same=(event.edit.text&&event.edit.text[0])?(client->composing&&last_edit_valid&&edit_key==last_edit):!client->composing;
-          if(SlowCall::On())SlowCall::Add(same?"ime-edit skipped":"ime-edit sent",0);
-          if(SlowCall::On()){static int shown=0;if(shown<60){++shown;const time_t w=time(nullptr);char c[16]="";if(const tm* l=localtime(&w))strftime(c,sizeof c,"%H:%M:%S",l);
-            std::fprintf(stderr,"ime-edit %s %s text=[%s] start=%d len=%d composing=%d focus=%d captured=%d match=%d\n",c,same?"skipped":"sent",event.edit.text?event.edit.text:"",event.edit.start,event.edit.length,client->composing?1:0,SDL_GetKeyboardFocus()==window?1:0,captured?1:0,MatchShown()?1:0);}}
-          last_edit=edit_key;last_edit_valid=true;
-          if(same)continue;
+          if(SlowCall::On())SlowCall::Add(utf16.empty()?(client->composing?"ime-edit cancel":"ime-edit finish"):"ime-edit set",0);
           auto index=[&](int points){size_t n=0;for(int i=0;i<std::max(0,points)&&n<utf16.size();++i){char16_t c=utf16[n++];if(c>=0xd800&&c<=0xdbff&&n<utf16.size()&&utf16[n]>=0xdc00&&utf16[n]<=0xdfff)++n;}return static_cast<uint32_t>(n);};
-          if(utf16.empty()){client->browser->GetHost()->ImeCancelComposition();client->composing=false;}
+          if(utf16.empty()){
+            // Wayland can end a batch without preedit. OSR cancel sends an empty
+            // SetComposition, which Blink can reject and send back as another cancel.
+            if(client->composing)client->CancelPreedit();
+            else client->browser->GetHost()->ImeFinishComposingText(true);
+          }
           else {client->composing=true;CefCompositionUnderline line;line.range=CefRange(0,utf16.size());line.color=CefColorSetARGB(255,255,255,255);line.thick=false;
             client->browser->GetHost()->ImeSetComposition(text,{line},CefRange(UINT32_MAX,UINT32_MAX),CefRange(index(event.edit.start),index(event.edit.start+std::max(0,event.edit.length))));}
         }
@@ -1577,7 +1593,7 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
     native_view.ShutdownHub();
     quit_step("hub-closed");
 #endif
-    desktop_worker.Reset();if(!hidden_check)saved_window.Save();
+    ResetWorkers();if(!hidden_check)saved_window.Save();
     CefRefPtr<CookieFlushed> flushed=new CookieFlushed;
     bool requested=CefCookieManager::GetGlobalManager(nullptr)->FlushStore(flushed);
     auto flush_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
@@ -1601,7 +1617,7 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
   const Uint64 shutdown_at = SDL_GetTicks();
   auto shutdown_step = [shutdown_at](const char* step) { std::fprintf(stderr, "QRAZY quit %s after-loop-ms=%llu\n", step, static_cast<unsigned long long>(SDL_GetTicks() - shutdown_at)); };
   CefShutdown(); shutdown_step("chromium-closed"); app=nullptr; menu_presenter.Shutdown(); SDL_DestroyWindow(window); SDL_Quit();
-  desktop_worker.Stop(); std::fprintf(stderr, "QRAZY quit worker-stopped\n");
+  update_worker.Stop();desktop_worker.Stop(); std::fprintf(stderr, "QRAZY quit worker-stopped\n");
   if(result==0)pacing.MarkClean(); /* anything else leaves the marker, which switches the experiment off next start */
   if(result==0&&!close_action.empty())return 42; // Launcher installs only after this orderly, flushed shutdown.
   return result;

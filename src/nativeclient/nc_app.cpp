@@ -1821,6 +1821,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           sim.restart();
         }
         if (keepFly && followN == 0) sim.setNoclip(true);
+        if (sharedMatch) g_input.restoreHeldKeys(nc::inputSeconds(r0));
         afterRespawn(why, r0);
       };
       for (const PageMessage& message : ops) {

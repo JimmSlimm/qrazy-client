@@ -42,6 +42,10 @@ void Input::reset(double now) {
 
 void Input::resetForPlacement(double now) {
   reset(now);
+  restoreHeldKeys(now);
+}
+
+void Input::restoreHeldKeys(double now) {
   // Repeat events restore the core's held state without firing press-only binds again.
   for (size_t scan = 0; scan < down_.size(); ++scan) {
     if (down_[scan] && qc_ses_key(codes_[scan].id, 2, now) < 0) overflow_ = true;

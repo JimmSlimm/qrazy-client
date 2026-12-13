@@ -38,10 +38,12 @@ struct File {
 class Hash {
   BCRYPT_ALG_HANDLE algorithm_=nullptr;
   BCRYPT_HASH_HANDLE hash_=nullptr;
+  // Metadata probes never read payload bytes, so defer creating their hash.
+  bool started_=false;
+  void Start(){started_=true;if(BCryptOpenAlgorithmProvider(&algorithm_,BCRYPT_SHA256_ALGORITHM,nullptr,0)>=0)BCryptCreateHash(algorithm_,&hash_,nullptr,0,nullptr,0,0);}
  public:
-  Hash(){if(BCryptOpenAlgorithmProvider(&algorithm_,BCRYPT_SHA256_ALGORITHM,nullptr,0)>=0)BCryptCreateHash(algorithm_,&hash_,nullptr,0,nullptr,0,0);}
   ~Hash(){if(hash_)BCryptDestroyHash(hash_);if(algorithm_)BCryptCloseAlgorithmProvider(algorithm_,0);}
-  bool Add(const void* data,size_t size){return hash_&&size<=UINT32_MAX&&BCryptHashData(hash_,reinterpret_cast<PUCHAR>(const_cast<void*>(data)),static_cast<ULONG>(size),0)>=0;}
+  bool Add(const void* data,size_t size){if(!started_)Start();return hash_&&size<=UINT32_MAX&&BCryptHashData(hash_,reinterpret_cast<PUCHAR>(const_cast<void*>(data)),static_cast<ULONG>(size),0)>=0;}
   std::string Finish(){unsigned char bytes[32];if(!hash_||BCryptFinishHash(hash_,bytes,32,0)<0)return {};static const char hex[]="0123456789abcdef";std::string value;for(auto b:bytes){value+=hex[b>>4];value+=hex[b&15];}return value;}
 };
 inline std::string Serialize(CefRefPtr<CefDictionaryValue> d){auto v=CefValue::Create();v->SetDictionary(d);return CefWriteJSON(v,JSON_WRITER_DEFAULT);}
@@ -108,7 +110,10 @@ class Assets {
     return used<=total_&&reserved<=total_-used&&required<=total_-used-reserved&&GetDiskFreeSpaceExW(directory_.c_str(),&free,nullptr,nullptr)&&free.QuadPart>=reserve_+reserved+required;
   }
   std::unique_ptr<Transfer> ReadMetadata(const std::string& kind,const std::string& key,bool& missing) {
-    auto result=std::make_unique<Transfer>();auto filename=Filename(kind,key);missing=GetFileAttributesW(filename.c_str())==INVALID_FILE_ATTRIBUTES&&GetLastError()==ERROR_FILE_NOT_FOUND;
+    auto filename=Filename(kind,key);
+    missing=GetFileAttributesW(filename.c_str())==INVALID_FILE_ATTRIBUTES&&GetLastError()==ERROR_FILE_NOT_FOUND;
+    if(missing)return nullptr;
+    auto result=std::make_unique<Transfer>();
     if(!result->file.Open(filename,GENERIC_READ,OPEN_EXISTING))return nullptr;
     unsigned char header[AssetHeader];if(!result->file.Read(header,AssetHeader)||memcmp(header,"QAS1",4))return nullptr;
     uint32_t len=0;memcpy(&len,header+4,4);if(!len||len>AssetHeader-8)return nullptr;
@@ -125,6 +130,21 @@ class Assets {
   CefRefPtr<CefDictionaryValue> Call(const std::string& op,CefRefPtr<CefListValue> args, CefRefPtr<CefBinaryValue>* chunkOut=nullptr) {
     if(op=="reset"){Reset();return Success();}
     if(!args)return Error("Invalid asset request");
+    if(op=="hasMaps") {
+      if(args->GetSize()!=1||args->GetType(0)!=VTYPE_LIST)return Error("Invalid map list");
+      auto keys=args->GetList(0);
+      if(!keys||!keys->GetSize()||keys->GetSize()>4)return Error("Invalid map list");
+      auto results=CefListValue::Create();
+      for(size_t i=0;i<keys->GetSize();++i) {
+        if(keys->GetType(i)!=VTYPE_STRING)return Error("Invalid asset key");
+        std::string key=keys->GetString(i);
+        if(!Key("map",key))return Error("Invalid asset key");
+        bool missing=false;auto entry=ReadMetadata("map",key,missing);
+        if(!entry&&!missing)return Error("Desktop asset is corrupt or unavailable; download it again");
+        results->SetBool(i,!!entry);
+      }
+      auto value=CefValue::Create();value->SetList(results);return Success(value);
+    }
     if(op=="has"||op=="openRead") {
       if(args->GetSize()!=2||args->GetType(0)!=VTYPE_STRING||args->GetType(1)!=VTYPE_STRING)return Error("Invalid asset key");
       std::string kind=args->GetString(0),key=args->GetString(1);if(!Key(kind,key))return Error("Invalid asset key");
