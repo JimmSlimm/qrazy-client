@@ -78,6 +78,12 @@ subprocess.run([str(control/'node'),'--version'],check=True)
 if args.native_core:
  subprocess.run([str(control/'node'),str(source.parent/'bundle-core.cjs'),str(args.native_core.resolve()),
                  str(runtime),'--build',str(core_build)],check=True)
+pins={p.relative_to(target).as_posix():sha(p) for p in control.iterdir()}
+template=(linux/'launch.py').read_text()
+if 'QRAZY_LOCALHOST_SMOKE:BOOL=ON' in build_options:
+ template=template.replace("profile=ROOT/'profile-sdlcef-linux'", "profile=ROOT/'profile-sdlcef-linux-dev'")
+(runtime/'launcher-template.py').write_text(template)
+(runtime/'launcher-template.py').chmod(0o644)
 inventory=[]
 for p in sorted(runtime.rglob('*')):
  if p.is_file():inventory.append(dict(path=p.relative_to(runtime).as_posix(),size=p.stat().st_size,sha256=sha(p),mode=493 if p.stat().st_mode&0o111 else 420))
@@ -88,10 +94,7 @@ with zipfile.ZipFile(asset,'x',zipfile.ZIP_DEFLATED,compresslevel=6,allowZip64=F
   with p.open('rb') as stream,z.open(info,'w') as dest:shutil.copyfileobj(stream,dest)
 manifest=dict(schema='qrazy-sdlcef-release-v1',product='qrazy-sdlcef',platform='linux-x64',channel='stable',version=args.version,sequence=args.sequence,notes=notes,files=inventory,asset=dict(name=asset.name,size=asset.stat().st_size,sha256=sha(asset)))
 (out/'runtime-manifest.json').write_text(json.dumps(manifest,separators=(',',':')))
-pins={p.relative_to(target).as_posix():sha(p) for p in control.iterdir()}
-launch=(linux/'launch.py').read_text().replace('CONTROL_PINS = {}', 'CONTROL_PINS = '+repr(pins))
-if 'QRAZY_LOCALHOST_SMOKE:BOOL=ON' in build_options:
- launch=launch.replace("profile=ROOT/'profile-sdlcef-linux'", "profile=ROOT/'profile-sdlcef-linux-dev'")
+launch=template.replace('CONTROL_PINS = {}', 'CONTROL_PINS = '+repr(pins), 1)
 (target/'launch.py').write_text(launch);(target/'launch.py').chmod(0o644)
 shutil.copyfile(linux/'launch.sh',target/'launch.sh');(target/'launch.sh').chmod(0o755)
 shutil.copyfile(linux/'SYSTEM-REQUIREMENTS.txt',target/'SYSTEM-REQUIREMENTS.txt');(target/'SYSTEM-REQUIREMENTS.txt').chmod(0o644)

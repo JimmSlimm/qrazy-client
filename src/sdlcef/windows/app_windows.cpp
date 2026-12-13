@@ -42,6 +42,7 @@
 #include "../desktop_policy.h"
 #include "asset_worker.h"
 #include "updater_worker.h"
+#include "launcher_refresh.h"
 #include "server_retry.h"
 #include "client_destination.h"
 #include "../date_binding.h"
@@ -1085,28 +1086,6 @@ class CookieFlushed final : public CefCompletionCallback {
  private:IMPLEMENT_REFCOUNTING(CookieFlushed);
 };
 
-static bool SameFile(const std::filesystem::path& a,const std::filesystem::path& b) {
-  std::error_code error;
-  if(std::filesystem::file_size(a,error)!=std::filesystem::file_size(b,error)||error)return false;
-  std::ifstream first(a,std::ios::binary),second(b,std::ios::binary);
-  std::ostringstream x,y;x<<first.rdbuf();y<<second.rdbuf();
-  return x.str()==y.str();
-}
-// The launcher sits outside the runtime folder that updates replace, so a newer one
-// ships inside the runtime and is swapped in here. A running exe can be renamed.
-[[maybe_unused]] static void RefreshLauncher(const std::filesystem::path& base,const std::filesystem::path& runtime) {
-  std::error_code error;
-  const auto fresh=runtime/L"Qrazy-launcher.exe",live=base/L"Qrazy.exe",staged=base/L"Qrazy.exe.new",previous=base/L"Qrazy.exe.old";
-  std::filesystem::remove(previous,error);std::filesystem::remove(staged,error);
-  if(!std::filesystem::is_regular_file(fresh,error)||!std::filesystem::is_regular_file(live,error)||SameFile(fresh,live))return;
-  std::filesystem::copy_file(fresh,staged,std::filesystem::copy_options::overwrite_existing,error);
-  if(error)return;
-  std::filesystem::rename(live,previous,error);
-  if(error){std::filesystem::remove(staged,error);return;}
-  std::filesystem::rename(staged,live,error);
-  if(error){std::error_code undo;std::filesystem::rename(previous,live,undo);std::filesystem::remove(staged,undo);}
-}
-
 int Run(HINSTANCE instance,void* sandbox) {
   if(!sandbox)return 2; // Bootstrap sandbox is required, never silently disabled.
   wchar_t name[32768];DWORD n=GetModuleFileNameW(nullptr,name,32768);if(!n||n>=32768)return 2;
@@ -1136,7 +1115,7 @@ int Run(HINSTANCE instance,void* sandbox) {
 #endif
 #endif
 #ifndef QRAZY_STAGE0
-  RefreshLauncher(base,root);
+  Production::RefreshLauncher(base,root);
 #endif
   NetDiag::Start(profile);
   render_preferences.Load(profile);

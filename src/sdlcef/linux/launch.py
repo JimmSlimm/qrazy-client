@@ -28,6 +28,43 @@ def controls():
         with file.open('rb') as stream:
             if hashlib.file_digest(stream,'sha256').hexdigest()!=expected:raise ValueError('Updater helper checksum mismatch')
 
+def refresh_launcher(root):
+    """Promote the launcher from the verified runtime, keeping installed helper pins."""
+    import ast, tempfile
+    candidate=root/'runtime/launcher-template.py'
+    if not candidate.exists():
+        return
+    target=root/'launch.py'
+    if regular(candidate).st_size>65536 or regular(target).st_size>65536:
+        raise ValueError('Launcher exceeds the size limit')
+    source=candidate.read_text(encoding='utf-8')
+    old=target.read_text(encoding='utf-8')
+    prefix='CONTROL_PINS = '
+    pins=[line for line in old.splitlines() if line.startswith(prefix)]
+    placeholder=prefix+'{}'
+    if len(pins)!=1 or pins[0].startswith(placeholder) or source.count(placeholder)!=1:
+        raise ValueError('Launcher helper pins unavailable')
+    pins=ast.literal_eval(pins[0][len(prefix):].strip())
+    if not isinstance(pins,dict) or not pins:
+        raise ValueError('Launcher helper pins unavailable')
+    new=source.replace(placeholder,prefix+repr(pins),1)
+    if new==old:
+        return
+    compile(new,str(target),'exec')
+    with tempfile.NamedTemporaryFile(dir=root,prefix='.launch-',delete=False) as stage:
+        temporary=pathlib.Path(stage.name)
+        try:
+            stage.write(new.encode('utf-8'))
+            os.fchmod(stage.fileno(),0o644)
+            stage.flush()
+            os.fsync(stage.fileno())
+            os.replace(temporary,target)
+            fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY)
+            try: os.fsync(fd)
+            finally: os.close(fd)
+        finally:
+            temporary.unlink(missing_ok=True)
+
 def helper(operation):
     environment=dict(os.environ)
     for key in ('NODE_OPTIONS','NODE_PATH','LD_PRELOAD','LD_LIBRARY_PATH'):environment.pop(key,None)
@@ -37,11 +74,11 @@ def helper(operation):
     if not reply.get('ok'):raise ValueError('Signed updater refused the operation')
     return reply['data']
 
-def update_notification(message, previous=None, installing=False):
+def update_notification(message, previous=None):
     """Use the desktop's notification area while the browser is closed."""
     environment={k:v for k,v in os.environ.items() if k not in ('LD_LIBRARY_PATH','LD_PRELOAD')}
     command=['/usr/bin/notify-send','--app-name=Qrazy','--print-id',
-             '--expire-time='+('0' if installing else '10000')]
+             '--expire-time=10000']
     if previous:
         command+=['--replace-id='+previous]
     try:
@@ -64,9 +101,27 @@ def update_dialog():
     except (OSError,AttributeError):
         return None
 
+def show_update_result(dialog, notification, message, failed):
+    """Show an acknowledgement even when desktop notifications are suppressed."""
+    if dialog is not None and dialog(0x10 if failed else 0x40,b'Qrazy update',message.encode(),None):
+        return
+    environment={k:v for k,v in os.environ.items() if k not in ('LD_LIBRARY_PATH','LD_PRELOAD')}
+    for command in (
+        ['/usr/bin/kdialog','--title','Qrazy update','--error' if failed else '--msgbox',message],
+        ['/usr/bin/zenity','--title=Qrazy update','--error' if failed else '--info','--text='+message],
+    ):
+        try:
+            result=subprocess.run(command,env=environment,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+            # Closing the dialog via Escape or the title bar also acknowledges it.
+            if result.returncode==0 or (result.returncode==1 and not result.stderr):
+                return
+        except OSError:
+            pass
+    update_notification(message,notification)
+
 def install_update(profile, version):
     dialog=update_dialog()
-    notification=update_notification('Installing and verifying the update. Please wait before reopening Qrazy.',installing=True)
+    notification=update_notification('Installing and verifying the update. Please wait before reopening Qrazy.')
     error=None
     try:
         worker_lock=lock(profile/'desktop-worker.lock')
@@ -75,6 +130,7 @@ def install_update(profile, version):
             installed=helper('verify')['manifest']['version']
             if installed==version:
                 raise ValueError('The installed version did not change')
+            refresh_launcher(ROOT)
         finally:
             os.close(worker_lock)
     except Exception as failure:
@@ -122,8 +178,11 @@ def main():
     host_lock=lock(profile/'host.lock')
     # Recovery/verification may touch runtimes only with all live users excluded.
     worker_lock=lock(profile/'desktop-worker.lock')
-    selected=helper('verify')
-    os.close(worker_lock)
+    try:
+        selected=helper('verify')
+        refresh_launcher(ROOT)
+    finally:
+        os.close(worker_lock)
     version=selected['manifest']['version']
     if os.environ.get('XDG_SESSION_TYPE')!='wayland' or not os.environ.get('WAYLAND_DISPLAY'):
         raise ValueError('A native Wayland desktop session is required; Xorg is not supported')
@@ -140,12 +199,7 @@ def main():
     if outcome is not None:
         dialog,notification,message,error=outcome
         print(message, file=sys.stderr if error else sys.stdout)
-        if notification or dialog is None:
-            notified=update_notification(message,notification)
-        else:
-            notified=None
-        if not notified and dialog is not None:
-            dialog(0x10 if error else 0x40,b'Qrazy update',message.encode(),None)
+        show_update_result(dialog,notification,message,error is not None)
         if error is not None:
             raise ValueError('Update installation did not complete: '+str(error)) from error
 

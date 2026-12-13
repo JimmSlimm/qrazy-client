@@ -689,7 +689,9 @@ bool World::load(const Context& ctx, const FileSource& fsrc, const std::string& 
       logf("could not read the map's shader scripts"); return false;
     }
     for (const std::string& name : fsrc.listArchives()) {
-      files.insert(files.end(), name.begin(), name.end());
+      // The core's file index expects lowercase paths, like the browser's archive index.
+      const std::string key = lower(name);
+      files.insert(files.end(), key.begin(), key.end());
       files.push_back('\n');
     }
   }

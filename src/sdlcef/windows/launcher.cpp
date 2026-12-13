@@ -6,7 +6,7 @@
 #include <sddl.h>
 #include <shlobj.h>
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
-#include "updater_control.h"
+#include "launcher_refresh.h"
 #include "client_destination.h"
 namespace {
 struct Lock {
@@ -113,6 +113,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR command,int) {
         text+=L"\n\nReason: "+reason;}}
       return Failure(text.c_str());
     }
+    Production::RefreshLauncher(root,runtime);
     MessageBoxW(nullptr,L"Update installed. Open Qrazy manually.",L"Qrazy",MB_OK|MB_ICONINFORMATION);return 0;
   }
   return static_cast<int>(code);

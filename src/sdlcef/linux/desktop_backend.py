@@ -184,6 +184,17 @@ def menu_entry(profile, show=None):
         finally: temporary.unlink(missing_ok=True)
     return dict(shown=show)
 
+def refresh_packaged_launcher(profile):
+    # Older launchers already verify the installed runtime before starting it.
+    # Their desktop worker promotes the new launcher on the first reopen.
+    import runpy
+    root=pathlib.Path(profile).parent
+    template=root/'runtime/launcher-template.py'
+    if (pathlib.Path(__file__).parent != template.parent or
+        not os.environ.get('QRAZY_INSTALLED_VERSION') or not template.is_file() or template.is_symlink()):
+        return
+    runpy.run_path(str(template))['refresh_launcher'](root)
+
 def serve(profile):
     assets=Assets(profile)
     # Exclude a second worker, without touching or deleting any stored data.
@@ -191,6 +202,9 @@ def serve(profile):
     lock=open_file(safe_directory(profile)/'desktop-worker.lock',os.O_RDWR|os.O_CREAT)
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     operations={'has':2,'openRead':2,'readChunk':1,'closeRead':1,'beginWrite':1,'writeChunk':2,'finishWrite':1,'abortWrite':1}
+    try: refresh_packaged_launcher(profile)
+    except (OSError,ValueError,SyntaxError) as error:
+        print('Qrazy launcher refresh failed: '+str(error),file=sys.stderr)
     try: menu_entry(profile)
     except (OSError, ValueError): pass  # The icon is optional; storage must still work.
     try:

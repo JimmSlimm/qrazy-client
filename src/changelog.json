@@ -1,6 +1,19 @@
 {
   "releases": [
     {
+      "version": "0.8.9",
+      "date": "2026-12-13",
+      "added": [],
+      "changed": [
+        "Linux: In-app updates can now deliver launcher fixes without a new AppImage download.",
+        "Windows: Launcher fixes are applied before the update completion dialog shows."
+      ],
+      "fixed": [
+        "Linux: A dismissible confirmation shows after an update finishes, even when notifications are muted.",
+        "Windows and Linux: Slick floor textures are restored on kool_slart and other maps with mixed-case texture paths."
+      ]
+    },
+    {
       "version": "0.8.8",
       "date": "2026-12-12",
       "added": [
