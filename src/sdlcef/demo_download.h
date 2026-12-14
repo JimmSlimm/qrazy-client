@@ -8,8 +8,8 @@
 #include <SDL3/SDL.h>
 
 namespace DemoDownload {
-inline bool TrustedBlob(const std::string& url) {
-  const std::string prefix="blob:https://qrazy-game.onrender.com/";
+inline bool TrustedBlob(const std::string& url,const std::string& origin) {
+  const std::string prefix="blob:"+origin;  /* page origin, e.g. http://localhost:5173/ under --localhost */
   return url.size()>prefix.size() && url.compare(0,prefix.size(),prefix)==0;
 }
 inline bool ExportName(const std::string& name) {

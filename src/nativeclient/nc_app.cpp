@@ -268,13 +268,13 @@ static void platPump(NativeWindow) { MSG msg; while (PeekMessageW(&msg, nullptr,
 static void platShutdown(const Plat&) { g_input.detachRaw(); timeEndPeriod(1); }
 #else
 // Events the host forwards (embedded): queued here, processed on the render thread so Input is only ever touched by one thread.
-static std::mutex g_evMu; static std::vector<SDL_Event> g_evQueue;
+static std::mutex g_evMu; static std::vector<SDL_Event> g_evQueue; static bool g_evOverflow = false;
 void appOnSdlEvent(const SDL_Event& e) {
   switch (e.type) {
     case SDL_EVENT_TEXT_INPUT: if (e.text.text) nc::tf::queueCommit(e.text.text); break;   // the toolkit's text input (needs SDL_StartTextInput while a box is open: appTextInputWanted)
     case SDL_EVENT_TEXT_EDITING: if (e.edit.text) { const std::string t = e.edit.text; uint32_t from = 0, to = 0; if (e.edit.start >= 0) { size_t i = 0; int32_t cp = 0; while (i < t.size() && cp < e.edit.start) { ++i; while (i < t.size() && ((unsigned char)t[i] & 0xC0) == 0x80) ++i; ++cp; } from = to = (uint32_t)i; } nc::tf::queuePreedit(t, from, to, 0, 0); } break;
     case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: case SDL_EVENT_MOUSE_MOTION: case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP: case SDL_EVENT_MOUSE_WHEEL: case SDL_EVENT_WINDOW_FOCUS_LOST: {
-      std::lock_guard<std::mutex> g(g_evMu); if (g_evQueue.size() < 4096) g_evQueue.push_back(e); break; }
+      std::lock_guard<std::mutex> g(g_evMu); if (g_evQueue.size() < nc::inputQueueCapacity) g_evQueue.push_back(e); else g_evOverflow = true; break; }
     default: break;
   }
 }
@@ -348,7 +348,25 @@ static void platAttachInput(const Plat& p, NativeWindow host, const std::atomic<
   else g_input.attachSdl(p.win, [window = p.win] { return (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0; }, true);
 }
 static void platPump(NativeWindow host) {
-  if (host) { static thread_local std::vector<SDL_Event> q; q.clear(); { std::lock_guard<std::mutex> g(g_evMu); q.swap(g_evQueue); } for (const SDL_Event& e : q) { platPointer(e); g_input.onSdlEvent(e); if (traceHitches && g_input.captureWanted()) hitchMouse(e); } return; }
+  if (host) {
+    static thread_local std::vector<SDL_Event> q;
+    q.clear();
+    bool overflow;
+    {
+      std::lock_guard<std::mutex> g(g_evMu);
+      q.swap(g_evQueue);
+      overflow = g_evOverflow;
+      g_evOverflow = false;
+    }
+    // A dropped release must not leave movement held.
+    if (overflow) { g_input.releaseAllKeys(); return; }
+    for (const SDL_Event& e : q) {
+      platPointer(e);
+      g_input.onSdlEvent(e);
+      if (traceHitches && g_input.captureWanted()) hitchMouse(e);
+    }
+    return;
+  }
   SDL_Event e; while (SDL_PollEvent(&e)) {
     if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) g_quit = true;
     else if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED && optSim) (!optHidden && (g_input.setCapture(!g_input.mouseFree()), true));
@@ -1169,8 +1187,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
 #if defined(NC_WINDOWS)
   nc::JumpTrace jumpLog;
   if (optSim) jumpLog.start(t0, freq);
-  double lastInputAdvance = nc::inputSeconds(t0);
 #endif
+  g_input.syncClock(nc::inputSeconds(t0));
   bool wasHidden = false; double hiddenPushAt = 0;
 #if !defined(NC_WINDOWS)
   // The host's menu draws in this same window while the match is hidden.
@@ -1579,9 +1597,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       }
       // The match behind the replay stays connected: server messages go to the page at once and its chat shows here.
       if (sharedMatch) nc::matchOp(QC_MATCH_CLOCK, nc::inputSeconds(nc::qpcNow()));
-#if defined(NC_WINDOWS)
-      lastInputAdvance = nc::inputSeconds(nc::qpcNow());
-#endif
+      g_input.syncClock(nc::inputSeconds(nc::qpcNow()));
       if (networkMatch) netService(true); else nc::appHub().service();
       applyPageHud();
       if (sharedMatch) {
@@ -1719,7 +1735,9 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     if (host) {
       if (!hostVisible->load()) yieldSurface();
       if (sharedMatch && !g_hudReady) {
-        nc::matchOp(QC_MATCH_CLOCK, nc::inputSeconds(nc::qpcNow()));
+        const double now = nc::inputSeconds(nc::qpcNow());
+        g_input.syncClock(now);
+        nc::matchOp(QC_MATCH_CLOCK, now);
         netService(true);
         nc::sleepMs(4);
         continue;
@@ -1730,10 +1748,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         if (sharedMatch) {
           nc::matchOp(QC_MATCH_PAUSE, QC_MATCH_MENU | (g_pagePaused ? QC_MATCH_HOLD : 0));
           const double now = nc::inputSeconds(nc::qpcNow());
-          qc_ses_advance(now);
-#if defined(NC_WINDOWS)
-          lastInputAdvance = now;
-#endif
+          g_input.advance(now, false);
         }
         netService(true);
         soundMute(false);
@@ -1755,7 +1770,14 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
 #if !NC_WIN
     if (haveHud) hud.setPixelDensity(platDensity(hwnd));
 #endif
-    if (g_w < 2 || g_h < 2) { pump(); if (sharedMatch) nc::matchOp(QC_MATCH_CLOCK, nc::inputSeconds(nc::qpcNow())); nc::sleepMs(10); continue; }
+    if (g_w < 2 || g_h < 2) {
+      pump();
+      const double now = nc::inputSeconds(nc::qpcNow());
+      g_input.syncClock(now);
+      if (sharedMatch) nc::matchOp(QC_MATCH_CLOCK, now);
+      nc::sleepMs(10);
+      continue;
+    }
     markStep(__LINE__);
     paceFrame();
     if (g_quit) break;
@@ -2038,11 +2060,10 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
 #if defined(NC_WINDOWS)
       if (nc::jumpTrace) jumpLog.begin(active && !background && g_set->tickInput && followN < 0 &&
           !g_pagePaused && !g_input.typing.load() && !sim.frozen(), capFps, int(sc.actual));
-      const int ran = active && g_set->tickInput ? nc::advanceTimedInput(lastInputAdvance, now) : qc_ses_advance(now);
+#endif
+      const int ran = g_input.advance(now, active && g_set->tickInput);
+#if defined(NC_WINDOWS)
       if (nc::jumpTrace) jumpLog.end(now, ran);
-      lastInputAdvance = now;
-#else
-      const int ran = qc_ses_advance(now);
 #endif
       if (traceHitches && ran >= 3 && active && frames > 0) hitchLog("ticks caught up", ran * 8.0);
       if (ran > 0) {

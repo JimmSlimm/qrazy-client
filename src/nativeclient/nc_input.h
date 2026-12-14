@@ -18,9 +18,8 @@ union SDL_Event; struct SDL_Window;
 namespace nc {
 
 double inputSeconds(int64_t at);
-#if defined(NC_WINDOWS)
-int advanceTimedInput(double previous, double now);
-#endif
+// A second of 8 kHz motion plus room for buttons, keys and scheduling jitter.
+constexpr unsigned inputQueueCapacity = 16384;
 
 class Input {
  public:
@@ -48,6 +47,8 @@ class Input {
   void cacheCodes();
   void pollFocus();
   bool focused() const { return focused_; }
+  void syncClock(double now);
+  int advance(double now, bool timed);
   void reset(double now);
   void resetForPlacement(double now);
   void restoreHeldKeys(double now);
@@ -82,6 +83,10 @@ class Input {
   int typeRepeatScan_ = -1;
   int64_t typeNextUs_ = 0;
   bool captured_ = false, focused_ = true, overflow_ = false;
+  struct Motion { double dx, dy, at; };
+  std::vector<Motion> pendingMotion_;
+  unsigned motionCount_ = 0;
+  double lastAdvance_ = 0;
   double wheelRemainder_ = 0;
   std::function<bool()> gate_;
   void motion(double dx, double dy, int64_t at, long messageTime = 0);

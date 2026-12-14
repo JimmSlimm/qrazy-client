@@ -1,6 +1,17 @@
 {
   "releases": [
     {
+      "version": "0.8.12",
+      "date": "2026-12-14",
+      "added": [],
+      "changed": [],
+      "fixed": [
+        "Linux: File pickers (spray, replays, maps, HUD, config) now open instead of doing nothing.",
+        "Linux: Movement and jumps stay in sync after frame stalls.",
+        "Windows and Linux: Fast mouse movements are kept during longer freezes, and held keys no longer get stuck if input overflows."
+      ]
+    },
+    {
       "version": "0.8.11",
       "date": "2026-12-14",
       "added": [],

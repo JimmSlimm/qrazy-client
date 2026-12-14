@@ -441,7 +441,7 @@ class SteamClaim final : public CefURLRequestClient {
   IMPLEMENT_REFCOUNTING(SteamClaim);
 };
 class Client final : public DesktopPolicy::RecoveryState, public CefClient, public CefRenderHandler, public CefLifeSpanHandler,
-                     public CefRequestHandler, public CefDisplayHandler, public CefLoadHandler, public CefDownloadHandler, public CefDialogHandler,public CefContextMenuHandler {
+                     public CefRequestHandler, public CefDisplayHandler, public CefLoadHandler, public CefDownloadHandler, public CefDialogHandler,public CefPermissionHandler,public CefContextMenuHandler {
  public:
   CefRefPtr<CefBrowser> browser;
   CefRect popup_rect;
@@ -472,11 +472,62 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
   double wheel_x=0,wheel_y=0;
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
   CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
+  /* Chromium asks before a page's second download; allow only that, only for the game page (else every save after the first is dropped). */
+  CefRefPtr<CefPermissionHandler> GetPermissionHandler() override { return this; }
+  bool OnShowPermissionPrompt(CefRefPtr<CefBrowser> value,uint64_t,const CefString& origin,uint32_t requested,CefRefPtr<CefPermissionPromptCallback> callback) override {
+    if(requested!=CEF_PERMISSION_TYPE_MULTIPLE_DOWNLOADS||closing||!value||!Trusted(origin)||!Trusted(value->GetMainFrame()->GetURL()))return false;
+    callback->Continue(CEF_PERMISSION_RESULT_ACCEPT);return true;
+  }
   CefRefPtr<CefDialogHandler> GetDialogHandler() override { return this; }
-  bool CanDownload(CefRefPtr<CefBrowser> value,const CefString& url,const CefString& method) override {return !closing && value && Trusted(value->GetMainFrame()->GetURL()) && method=="GET" && DemoDownload::TrustedBlob(url.ToString());}
-  bool OnBeforeDownload(CefRefPtr<CefBrowser> value,CefRefPtr<CefDownloadItem> item,const CefString& name,CefRefPtr<CefBeforeDownloadCallback> callback) override {if(!closing && !dialog_active && value && Trusted(value->GetMainFrame()->GetURL()) && DemoDownload::TrustedBlob(item->GetOriginalUrl().ToString()) && DemoDownload::ExportName(name.ToString())) {Release("export-save");DemoDownload::Save(window,name.ToString(),callback);}return true;}
-  void OnDownloadUpdated(CefRefPtr<CefBrowser>,CefRefPtr<CefDownloadItem> item,CefRefPtr<CefDownloadItemCallback> callback) override {if(!DemoDownload::TrustedBlob(item->GetOriginalUrl().ToString()))callback->Cancel();}
-  bool OnFileDialog(CefRefPtr<CefBrowser>,FileDialogMode,const CefString&,const CefString&,const std::vector<CefString>&,const std::vector<CefString>&,const std::vector<CefString>&,CefRefPtr<CefFileDialogCallback> callback) override { callback->Cancel();return true; }
+  bool CanDownload(CefRefPtr<CefBrowser> value,const CefString& url,const CefString& method) override {return !closing && value && Trusted(value->GetMainFrame()->GetURL()) && method=="GET" && DemoDownload::TrustedBlob(url.ToString(),Origin());}
+  bool OnBeforeDownload(CefRefPtr<CefBrowser> value,CefRefPtr<CefDownloadItem> item,const CefString& name,CefRefPtr<CefBeforeDownloadCallback> callback) override {if(!closing && !dialog_active && value && Trusted(value->GetMainFrame()->GetURL()) && DemoDownload::TrustedBlob(item->GetOriginalUrl().ToString(),Origin()) && DemoDownload::ExportName(name.ToString())) {Release("export-save");DemoDownload::Save(window,name.ToString(),callback);}return true;}
+  void OnDownloadUpdated(CefRefPtr<CefBrowser>,CefRefPtr<CefDownloadItem> item,CefRefPtr<CefDownloadItemCallback> callback) override {if(!DemoDownload::TrustedBlob(item->GetOriginalUrl().ToString(),Origin()))callback->Cancel();}
+  // Single-file pickers from the trusted page (e.g. replay "choose file"); filter derived from the page's accept list.
+  struct PickerState{CefRefPtr<CefFileDialogCallback> callback;std::string pattern;SDL_DialogFileFilter filter;};
+  static void SDLCALL PickerChosen(void* userdata,const char* const* files,int) {
+    std::unique_ptr<PickerState> state(static_cast<PickerState*>(userdata));
+    std::fprintf(stderr,"QRAZY file picker: %s\n",files?(files[0]?"file selected":"cancelled"):"SDL dialog failed");
+    if(files&&files[0])state->callback->Continue({CefString(std::string(files[0]))});else state->callback->Cancel();
+    dialog_active=false;
+  }
+  static bool BuildPickerPattern(const std::vector<CefString>& filters,std::string& pattern){
+    static const char* denied[]={"exe","dll","bat","cmd","com","scr","msi","ps1","vbs","js","jse","wsf","lnk","reg","hta","jar","sh","pif","cpl","desktop","appimage","so","run","bin"};
+    std::vector<std::string> exts;
+    auto add=[&](const std::string& e)->bool{
+      if(e.empty()||e.size()>8)return false;
+      for(char c:e)if(!std::isalnum(static_cast<unsigned char>(c))&&c!='_')return false;
+      for(const char* d:denied)if(e==d)return false;
+      for(const auto& x:exts)if(x==e)return true;
+      exts.push_back(e);return true;
+    };
+    if(filters.empty())return false;
+    for(const auto& entry:filters){
+      std::string f=entry.ToString();for(char& c:f)c=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      if(f.size()>1&&f[0]=='.'){if(!add(f.substr(1)))return false;}
+      else if(f=="image/*"){for(const char* e:{"png","jpg","jpeg","gif","webp","bmp"})add(e);}
+      else if(f=="image/png"){add("png");}
+      else if(f=="image/jpeg"){add("jpg");add("jpeg");}
+      else if(f=="image/gif"){add("gif");}
+      else if(f=="image/webp"){add("webp");}
+      else if(f=="image/bmp"){add("bmp");}
+      else if(f=="model/gltf-binary"){add("glb");}
+      else if(f=="application/json"){add("json");}
+      else return false;
+    }
+    if(exts.empty())return false;
+    for(size_t i=0;i<exts.size();i++){if(i)pattern+=';';pattern+=exts[i];}
+    return true;
+  }
+  bool OnFileDialog(CefRefPtr<CefBrowser> value,FileDialogMode mode,const CefString&,const CefString&,const std::vector<CefString>& filters,const std::vector<CefString>&,const std::vector<CefString>&,CefRefPtr<CefFileDialogCallback> callback) override {
+    std::string pattern;
+    if((static_cast<int>(mode)&0xFF)!=static_cast<int>(FILE_DIALOG_OPEN)||!BuildPickerPattern(filters,pattern)||closing||recovering||loading||!PageFocused()||DemoDownload::active||!value||!Trusted(value->GetMainFrame()->GetURL())||dialog_active.exchange(true)){
+      std::fprintf(stderr,"QRAZY file picker rejected: mode=%d filters=%zu closing=%d recovering=%d loading=%d focused=%d dialog=%d\n",static_cast<int>(mode),filters.size(),(int)closing,(int)recovering,(int)loading,(int)PageFocused(),(int)dialog_active.load());
+      callback->Cancel();return true;
+    }
+    Release("file-picker");
+    auto* state=new PickerState{callback,std::move(pattern),{}};state->filter={"Files",state->pattern.c_str()};
+    SDL_ShowOpenFileDialog(PickerChosen,state,window,&state->filter,1,nullptr,false);return true;
+  }
   bool GetScreenInfo(CefRefPtr<CefBrowser>,CefScreenInfo& info) override {
     SlowCall call("screen-info");
     int pw,ph;SDL_GetWindowSizeInPixels(window,&pw,&ph);

@@ -476,7 +476,7 @@ class SteamClaim final : public CefURLRequestClient {
 };
 class Client final : public DesktopPolicy::RecoveryState,public CefClient,public CefRenderHandler,
   public CefLifeSpanHandler,public CefRequestHandler,public CefLoadHandler,public CefDisplayHandler,
-  public CefDownloadHandler,public CefDialogHandler,public CefContextMenuHandler,public CefKeyboardHandler,public CefCommandHandler {
+  public CefDownloadHandler,public CefDialogHandler,public CefPermissionHandler,public CefContextMenuHandler,public CefKeyboardHandler,public CefCommandHandler {
  public:
   CefRefPtr<CefBrowser> browser;
   Texture view,popup;
@@ -565,6 +565,12 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
   }
 #endif
   CefRefPtr<CefDownloadHandler> GetDownloadHandler() override{return this;}
+  /* Chromium asks before a page's second download; allow only that, only for the game page (else every save after the first is dropped). */
+  CefRefPtr<CefPermissionHandler> GetPermissionHandler() override { return this; }
+  bool OnShowPermissionPrompt(CefRefPtr<CefBrowser> value,uint64_t,const CefString& origin,uint32_t requested,CefRefPtr<CefPermissionPromptCallback> callback) override {
+    if(requested!=CEF_PERMISSION_TYPE_MULTIPLE_DOWNLOADS||closing||!value||!Trusted(origin)||!Trusted(value->GetMainFrame()->GetURL()))return false;
+    callback->Continue(CEF_PERMISSION_RESULT_ACCEPT);return true;
+  }
   CefRefPtr<CefDialogHandler> GetDialogHandler() override{return this;}
   void GetViewRect(CefRefPtr<CefBrowser>,CefRect& rect) override {
     int w,h;SDL_GetWindowSize(window,&w,&h);rect=CefRect(0,0,std::max(1,static_cast<int>(std::ceil(w/CefScale()))),std::max(1,static_cast<int>(std::ceil(h/CefScale()))));
@@ -687,12 +693,12 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
       cef_window_open_disposition_t,bool gesture,const CefPopupFeatures&,CefWindowInfo&,CefRefPtr<CefClient>&,CefBrowserSettings&,CefRefPtr<CefDictionaryValue>&,bool*) override {
     OpenWebLink(frame,url,gesture);return true;
   }
-  bool CanDownload(CefRefPtr<CefBrowser> value,const CefString& url,const CefString& method) override {return !closing && value && Trusted(value->GetMainFrame()->GetURL()) && method=="GET" && DemoDownload::TrustedBlob(url.ToString());}
-  bool OnBeforeDownload(CefRefPtr<CefBrowser> value,CefRefPtr<CefDownloadItem> item,const CefString& name,CefRefPtr<CefBeforeDownloadCallback> callback) override {if(!closing && !dialog_active && value && Trusted(value->GetMainFrame()->GetURL()) && DemoDownload::TrustedBlob(item->GetOriginalUrl().ToString()) && DemoDownload::ExportName(name.ToString())) {
+  bool CanDownload(CefRefPtr<CefBrowser> value,const CefString& url,const CefString& method) override {return !closing && value && Trusted(value->GetMainFrame()->GetURL()) && method=="GET" && DemoDownload::TrustedBlob(url.ToString(),kOrigin);}
+  bool OnBeforeDownload(CefRefPtr<CefBrowser> value,CefRefPtr<CefDownloadItem> item,const CefString& name,CefRefPtr<CefBeforeDownloadCallback> callback) override {if(!closing && !dialog_active && value && Trusted(value->GetMainFrame()->GetURL()) && DemoDownload::TrustedBlob(item->GetOriginalUrl().ToString(),kOrigin) && DemoDownload::ExportName(name.ToString())) {
     auto save=[self=CefRefPtr<Client>(this),file=name.ToString(),callback]{self->Release("export-save");NudgeCursor();DemoDownload::Save(window,file,callback);};
     if(!ToMain(save))save();
   }return true;}
-  void OnDownloadUpdated(CefRefPtr<CefBrowser>,CefRefPtr<CefDownloadItem> item,CefRefPtr<CefDownloadItemCallback> callback) override {if(!DemoDownload::TrustedBlob(item->GetOriginalUrl().ToString()))callback->Cancel();}
+  void OnDownloadUpdated(CefRefPtr<CefBrowser>,CefRefPtr<CefDownloadItem> item,CefRefPtr<CefDownloadItemCallback> callback) override {if(!DemoDownload::TrustedBlob(item->GetOriginalUrl().ToString(),kOrigin))callback->Cancel();}
   // Single-file pickers from the trusted page are allowed; the dialog filter is derived from the page's accept list
   // (".ext" entries and a few known MIME types). Unparseable or risky entries cancel the dialog.
   struct PickerState{CefRefPtr<CefFileDialogCallback> callback;std::string pattern;SDL_DialogFileFilter filter;};
@@ -707,7 +713,7 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
     std::vector<std::string> exts;
     auto add=[&](const std::string& e)->bool{
       if(e.empty()||e.size()>8)return false;
-      for(char c:e)if(!std::isalnum(static_cast<unsigned char>(c)))return false;
+      for(char c:e)if(!std::isalnum(static_cast<unsigned char>(c))&&c!='_')return false;
       for(const char* d:denied)if(e==d)return false;
       for(const auto& x:exts)if(x==e)return true;
       exts.push_back(e);return true;

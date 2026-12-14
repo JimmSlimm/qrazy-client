@@ -30,10 +30,50 @@ void Input::motion(double dx, double dy, int64_t at, long messageTime) {
     motionReceipt.newQpc = at;
     motionReceipt.newMessage = messageTime;
   }
-  qc_ses_mouse(dx, dy, inputSeconds(at));
+  const double time = inputSeconds(at);
+  // Leave room for unconsumed samples from the previous tick in the core's
+  // 4096-entry mouse queue. Only exceptionally large timed bursts need staging.
+  if (++motionCount_ > 2048 && qc_ses_settings_values()->tickInput) {
+    if (pendingMotion_.size() < inputQueueCapacity) pendingMotion_.push_back({dx, dy, time});
+    else overflow_ = true;
+    return;
+  }
+  qc_ses_mouse(dx, dy, time);
+}
+
+void Input::syncClock(double now) {
+  lastAdvance_ = now;
+  motionCount_ = 0;
+  pendingMotion_.clear();
+}
+
+int Input::advance(double now, bool timed) {
+  double previous = lastAdvance_;
+  lastAdvance_ = now;
+  motionCount_ = 0;
+  // The core clamps each call to 100 ms. Keep the original frame cutoff,
+  // advancing in eight-tick chunks only when catching up after a stall.
+  constexpr double step = 0.064;
+  if (pendingMotion_.empty() && (!timed || now - previous <= step))
+    return qc_ses_advance(now);
+
+  auto next = pendingMotion_.begin();
+  int ticks = 0;
+  while (timed && now - previous > step) {
+    previous += step;
+    while (next != pendingMotion_.end() && next->at <= previous) {
+      qc_ses_mouse(next->dx, next->dy, next->at);
+      ++next;
+    }
+    ticks += qc_ses_advance(previous);
+  }
+  for (; next != pendingMotion_.end(); ++next) qc_ses_mouse(next->dx, next->dy, next->at);
+  pendingMotion_.clear();
+  return ticks + qc_ses_advance(now);
 }
 
 void Input::reset(double now) {
+  syncClock(now);
 #if defined(NC_WINDOWS)
   if (jumpTrace) jumpTrace->invalidate();
 #endif
@@ -264,22 +304,6 @@ void Input::cacheCodes() {
 
 #if defined(NC_WINDOWS)
 // ---- Windows: raw input and window messages
-namespace {
-constexpr size_t rawCapacity = 4096;
-}
-
-int advanceTimedInput(double previous, double now) {
-  // The core clamps each advance to 100 ms. Keep its clock and fixed tick
-  // phase intact when a present or swapchain rebuild takes longer.
-  constexpr double maxStep = 0.064;
-  int ticks = 0;
-  while (now - previous > maxStep) {
-    previous += maxStep;
-    ticks += qc_ses_advance(previous);
-  }
-  return ticks + qc_ses_advance(now);
-}
-
 LRESULT CALLBACK Input::rawProc(HWND window, UINT msg, WPARAM w, LPARAM l) {
   if (msg == WM_NCCREATE) {
     auto* create = reinterpret_cast<const CREATESTRUCTW*>(l);
@@ -296,8 +320,8 @@ void Input::attachRaw(HWND host, std::function<bool()> gate, bool embedded) {
   gate_ = std::move(gate);
   embedded_ = embedded;
   rawLastCheck_ = 0;
-  rawPending_.reserve(rawCapacity);
-  rawDrain_.reserve(rawCapacity);
+  rawPending_.reserve(inputQueueCapacity);
+  rawDrain_.reserve(inputQueueCapacity);
   rawStop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   if (!rawStop_) fatal("could not create the raw input stop event");
   std::promise<HWND> ready;
@@ -354,7 +378,7 @@ void Input::captureRaw(HRAWINPUT input) {
     return;
   }
   rawHadFocus_ = true;
-  if (rawPending_.size() == rawCapacity) {
+  if (rawPending_.size() == inputQueueCapacity) {
     rawOverflow_ = true;
     return;
   }
