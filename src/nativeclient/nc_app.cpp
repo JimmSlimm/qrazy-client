@@ -20,6 +20,7 @@
 #include "nc_world.h"
 #include "nc_sim.h"
 #include "nc_input.h"
+#include "nc_jump_trace.h"
 #include "nc_hud.h"
 #include "nc_audio.h"
 #include "nc_sound.h"
@@ -1166,6 +1167,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   const int64_t freq = nc::qpcFrequency(), t0 = nc::qpcNow();
   int64_t last = t0, ticksRun = 0;
 #if defined(NC_WINDOWS)
+  nc::JumpTrace jumpLog;
+  if (optSim) jumpLog.start(t0, freq);
   double lastInputAdvance = nc::inputSeconds(t0);
 #endif
   bool wasHidden = false; double hiddenPushAt = 0;
@@ -1306,12 +1309,16 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       if (resized && g_input.captured()) { g_input.setCapture(false); syncCapture(); }
     }
     if (limitFps && capFps > 0) {   // spin the last 2 ms: Sleep granularity is not enough at 240 fps
+      NC_JUMP_START(jumpPacing);
       const int64_t target = (int64_t)((double)freq / capFps);
       for (;;) { const int64_t dt = nc::qpcNow() - std::max(last, lastService); if (dt >= target || g_quit) break; if ((target - dt) * 1000 > 2 * freq) nc::sleepMs(1); }
+      NC_JUMP_END(jumpPacing);
     }
   };
   const auto acquireFrame = [&](uint32_t& idx) {
+    NC_JUMP_START(jumpAcquire);
     const VkResult ar = vkAcquireNextImageKHR(c.dev, sc.sc, UINT64_MAX, acq, VK_NULL_HANDLE, &idx);
+    NC_JUMP_END(jumpAcquire);
     if (ar == VK_ERROR_OUT_OF_DATE_KHR) { nc::buildSwapchain(c, sc, g_w, g_h, pm, rp); return false; }
     if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) nc::fatal("acquire: %d", (int)ar);
     return true;
@@ -1356,12 +1363,16 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     sub.commandBufferCount = 1; sub.pCommandBuffers = &cb; sub.signalSemaphoreCount = 1; sub.pSignalSemaphores = &sc.done[idx];
     NC_CK(vkResetFences(c.dev, 1, &fence));
     if (measure && latency.active()) latency.submit();
+    NC_JUMP_START(jumpSubmit);
     NC_CK(vkQueueSubmit(c.queue, 1, &sub, fence));
+    NC_JUMP_END(jumpSubmit);
     VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR}; pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &sc.done[idx]; pi.swapchainCount = 1; pi.pSwapchains = &sc.sc; pi.pImageIndices = &idx;
 #if defined(__linux__)
     if (optBench) nc::ScreenTiming::get().request((SDL_Window*)hwnd);
 #endif
+    NC_JUMP_START(jumpPresent);
     const VkResult pr = vkQueuePresentKHR(c.queue, &pi);
+    NC_JUMP_END(jumpPresent);
     if (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) {
       ++g_presents;
       if (resizeStarted) {
@@ -1749,7 +1760,9 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     paceFrame();
     if (g_quit) break;
     markStep(__LINE__);
+    NC_JUMP_START(jumpFence);
     NC_CK(vkWaitForFences(c.dev, 1, &fence, VK_TRUE, UINT64_MAX));
+    NC_JUMP_END(jumpFence);
     if (hostStop && hostStop->load()) break;
     if (haveWorld && !g_settingsDirty.load()) world.refreshPicmip();
     if (shotPending) { shotPending = false; writePngBgra(optShot, shotBuf.ptr, shotW, shotH); }
@@ -2023,7 +2036,10 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       if (active && captureAttack) qc_ses_key(captureAttack, 1, now);
       const double teleportBefore = traceMapLoad && sim.out() ? sim.out()[33] : 0;
 #if defined(NC_WINDOWS)
+      if (nc::jumpTrace) jumpLog.begin(active && !background && g_set->tickInput && followN < 0 &&
+          !g_pagePaused && !g_input.typing.load() && !sim.frozen(), capFps, int(sc.actual));
       const int ran = active && g_set->tickInput ? nc::advanceTimedInput(lastInputAdvance, now) : qc_ses_advance(now);
+      if (nc::jumpTrace) jumpLog.end(now, ran);
       lastInputAdvance = now;
 #else
       const int ran = qc_ses_advance(now);

@@ -249,6 +249,7 @@ struct World::Impl {
   void buildProgram(Prog& P, const Program& p, const UniformSlot* slots, const uint8_t* b, int idx, bool isWorld = true);
   void prepareMaterial(uint32_t id, TextureUploadBatch* batch = nullptr);
   void writeMaterialDescriptors(uint32_t id, TextureUploadBatch* batch = nullptr);
+  void writeMaterialBlock(uint32_t id, const PlanPass* portalPass);
   void fillMaterial(uint32_t id, const double* stageFrames, const PlanPass* portalPass);
   VkPipeline pipelineFor(uint32_t progId, const ObjectState& s);
   void grab(Grabbed& list, bool packet, int liveBase = -1);
@@ -318,6 +319,9 @@ void World::Impl::prepareMaterial(uint32_t id, TextureUploadBatch* batch) {
   const size_t stageBytes = ((std::max<size_t>(P.stageVec4 * 16, 16) + 255) / 256) * 256;
   g.matOff = matBump; matBump += 512; g.stageOff = matBump; matBump += stageBytes; if (matBump > matBuf.size) fatal("material buffer full (%zu of %zu)", matBump, matBuf.size);
   VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; ai.descriptorPool = pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &P.set2; NC_CK(vkAllocateDescriptorSets(c.dev, &ai, &g.set));
+  // Only portals have a camera-dependent matrix. Other material values
+  // stay fixed for the lifetime of this allocation, including picmip changes.
+  if (g.surface < 0) writeMaterialBlock(id, nullptr);
   writeMaterialDescriptors(id, batch);
 }
 
@@ -355,7 +359,7 @@ void World::Impl::writeMaterialDescriptors(uint32_t id, TextureUploadBatch* batc
   vkUpdateDescriptorSets(c.dev, (uint32_t)ws.size(), ws.data(), 0, nullptr);
 }
 
-void World::Impl::fillMaterial(uint32_t id, const double* stageFrames, const PlanPass* portalPass) {
+void World::Impl::writeMaterialBlock(uint32_t id, const PlanPass* portalPass) {
   MatGpu& g = matGpu[id]; const Material& m = mats[id]; const Prog& P = progs[m.programId];
   uint8_t* mb = matBuf.ptr + g.matOff; memset(mb, 0, 512);
   for (auto& u : P.slots) {
@@ -374,6 +378,13 @@ void World::Impl::fillMaterial(uint32_t id, const double* stageFrames, const Pla
     }
     putSlot(mb, u, v, n);
   }
+}
+
+void World::Impl::fillMaterial(uint32_t id, const double* stageFrames, const PlanPass* portalPass) {
+  const MatGpu& g = matGpu[id];
+  // Rewrite even when the portal is absent to clear its previous matrix.
+  if (g.surface >= 0) writeMaterialBlock(id, portalPass);
+  const Material& m = mats[id]; const Prog& P = progs[m.programId];
   if (P.stageVec4 && stageOk && stageFrames && m.stageCount) {
     const uint32_t a = stageOffsets[m.firstStage], b = stageOffsets[m.firstStage + m.stageCount]; float* d = (float*)(matBuf.ptr + g.stageOff);
     memset(d, 0, P.stageVec4 * 16); for (uint32_t i = a; i < b && (i - a) < P.stageVec4 * 4; ++i) d[i - a] = (float)stageFrames[i];

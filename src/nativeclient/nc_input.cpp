@@ -1,6 +1,7 @@
 #include "nc_capture.h"
 #define _USE_MATH_DEFINES
 #include "nc_input.h"
+#include "nc_jump_trace.h"
 #include "nc_hud.h"
 #include <algorithm>
 #include <cmath>
@@ -33,6 +34,9 @@ void Input::motion(double dx, double dy, int64_t at, long messageTime) {
 }
 
 void Input::reset(double now) {
+#if defined(NC_WINDOWS)
+  if (jumpTrace) jumpTrace->invalidate();
+#endif
 #if defined(NC_WINDOWS)
   rawResetAt_ = int64_t(now * qpcFrequency());
 #endif
@@ -191,7 +195,15 @@ bool Input::keyScan(int scan, bool down, bool repeat, int64_t at) {
 
 void Input::sendKey(int scan, int kind, int64_t at) {
   if (const uint32_t id = codes_[scan].id) {
+#if defined(NC_WINDOWS)
+    const auto held = jumpTrace ? qc_ses_held_mask() : 0;
+    const auto start = jumpTrace ? qpcNow() : 0;
+#endif
     if (qc_ses_key(id, kind, inputSeconds(at ? at : qpcNow())) < 0) overflow_ = true;
+#if defined(NC_WINDOWS)
+    if (jumpTrace && at && ((held ^ qc_ses_held_mask()) & 16))
+      jumpTrace->edge(at, scan >= 1000, !(held & 16), start);
+#endif
   }
 }
 
@@ -356,6 +368,7 @@ int64_t Input::drainRaw() {
   {
     std::lock_guard<std::mutex> lock(rawMutex_);
     cutoff = qpcNow();
+    if (jumpTrace) jumpTrace->cutoff = cutoff;
     rawPending_.swap(rawDrain_);
     lostFocus = rawLostFocus_;
     full = rawOverflow_;

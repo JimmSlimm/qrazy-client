@@ -363,7 +363,7 @@ static void runUpdate(std::string cacheDir, bool staging, int iface, long long c
       logf("core update: invalid platform entry");
       return;
     }
-    if (!httpGet(directory + siteFile, staging, body, static_cast<size_t>(size), error)) {
+    if (!httpGet(directory + siteFile, staging, body, static_cast<size_t>(size), error, 20000, true)) {
       logf("core update: download failed (%s)", error.c_str());
       return;
     }

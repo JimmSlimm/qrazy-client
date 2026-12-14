@@ -1,6 +1,15 @@
 {
   "releases": [
     {
+      "version": "0.8.11",
+      "date": "2026-12-14",
+      "added": [],
+      "changed": [
+        "Windows and Linux: Game updates can download from fast cloud storage, falling back to the game server if that fails."
+      ],
+      "fixed": []
+    },
+    {
       "version": "0.8.10",
       "date": "2026-12-13",
       "added": [],
