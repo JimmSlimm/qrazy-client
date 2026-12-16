@@ -143,6 +143,7 @@ def install_update(profile, version):
 
 def run_logged(command, profile, **kwargs):
     """Bounded private diagnostics; subprocess crashes are never a clean exit."""
+    import select, time
     log=profile/'launch.log';previous=profile/'launch.previous.log'
     if log.exists():
         regular(log)
@@ -153,7 +154,16 @@ def run_logged(command, profile, **kwargs):
     fatal=False;tail=b'';size=0
     with os.fdopen(fd,'wb',buffering=0) as stream:
         with subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,**kwargs) as process:
+            # A descendant may inherit stderr. Drain final diagnostics without
+            # holding the installation locks indefinitely after the host exits.
+            drain_until=None
+            reader=select.poll()
+            reader.register(process.stdout,select.POLLIN)
             while True:
+                if drain_until is None and process.poll() is not None:
+                    drain_until=time.monotonic()+0.25
+                if drain_until is not None and time.monotonic()>=drain_until:break
+                if not reader.poll(100):continue
                 block=process.stdout.read1(65536)
                 if not block:break
                 scan=tail+block

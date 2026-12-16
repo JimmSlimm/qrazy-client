@@ -1,5 +1,6 @@
 // Embedding in the CEF host (src/sdlcef/windows/app_windows.cpp, dev builds): the host starts the native client on its own window, F2 flips between the page (menus, login) and the native view (a match).
 // These are the functions the host's QRAZY_TRUE_CLIENT hooks call. The command line is the dev file true-client.cmdline: the same options as the standalone executable.
+#include "nc_splitstats.h"
 #include "nc_app.h"
 #include "qrazy_core_api.h"
 #include "nc_coreload.h"
@@ -105,6 +106,7 @@ void tc_start(NativeWindow hwnd, const char* cmdline) {
 void tc_core_prepare(const char* cacheDir, bool fetch, bool staging) {
   { std::string log = cacheDir ? cacheDir : ""; for (auto& c : log) if (c == (char)92) c = (char)47; const size_t s = log.rfind((char)47); if (s != std::string::npos) { nc::setLogFile(log.substr(0, s) + "/native.log"); nc::setPipelineCacheFile(log.substr(0, s) + "/pipeline-cache.bin"); } }   // <profile>/native.log: what the native view does, for diagnosis
   g_coreCache = cacheDir ? cacheDir : ""; for (auto& c : g_coreCache) if (c == (char)92) c = '/';
+  { std::error_code ec; nc::statsOn = getenv("QRAZY_SPLIT_STATS") != nullptr || std::filesystem::exists(std::filesystem::path(g_coreCache).parent_path() / "split-stats.on", ec); }
   tc_prepare_core();
   g_coreSelectionDone = true;
   if (fetch) nc::startCoreUpdate(g_coreCache, staging, QC_INTERFACE_VERSION);

@@ -125,6 +125,7 @@ class Assets {
   explicit Assets(uint64_t total=AssetTotal,uint64_t reserve=AssetReserve):total_(total),reserve_(reserve){}
   /* The file a completed asset is stored in (QAS1: AssetHeader bytes, then the payload), for read-only use by the native client; empty for a bad kind or key. */
   std::filesystem::path PathOf(const std::string& kind,const std::string& key){return Key(kind,key)?Filename(kind,key):std::filesystem::path();}
+  const std::filesystem::path& Directory()const{return directory_;}
   bool Initialize(const std::filesystem::path& profile){directory_=profile/"desktop-assets";std::error_code error;if(!NoReparse(directory_))return false;std::filesystem::create_directories(directory_,error);return !error&&NoReparse(directory_);}
   void Reset(){transfers_.clear();}
   CefRefPtr<CefDictionaryValue> Call(const std::string& op,CefRefPtr<CefListValue> args, CefRefPtr<CefBinaryValue>* chunkOut=nullptr) {
@@ -219,6 +220,7 @@ class AssetWorker {
   std::atomic<unsigned> epoch{0};
   ~AssetWorker(){Stop();}
   std::filesystem::path PathOf(const std::string& kind,const std::string& key){return assets_.PathOf(kind,key);}
+  const std::filesystem::path& Directory()const{return assets_.Directory();}
   bool Start(const std::filesystem::path& profile){if(!assets_.Initialize(profile))return false;thread_=std::thread([this]{for(;;){AssetJob job;{std::unique_lock<std::mutex> lock(mutex_);wake_.wait(lock,[&]{return stopping_||!queue_.empty();});if(stopping_)break;job=std::move(queue_.front());queue_.pop_front();}if(job.op=="reset"||job.epoch==epoch.load()){
       auto result=job.op=="model-read"?ModelRead(job.args):job.op=="config-read"||job.op=="config-write"?Config(job.op,job.args):job.op=="readBinary"?assets_.Call("readChunk",job.args,&job.binary):assets_.Call(job.op,job.args);
       if(job.id){

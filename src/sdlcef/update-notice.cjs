@@ -27,16 +27,20 @@ async function check(root){
     for(let page=1;page<=5&&!candidate;++page) {
       const raw=await this.transport('https://api.github.com/repos/JimmSlimm/qrazy-client/releases?per_page=100&page='+page,3*1024**2,null,null,'api');
       const rows=JSON.parse(raw);if(!Array.isArray(rows))throw Error('Invalid release discovery response');
+      let foundPlatform=false;
       for(const row of rows) {
         if(row.draft||row.prerelease||!/^sdlcef-v(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})$/.test(row.tag_name)||!Array.isArray(row.assets))continue;
         if(!noticeSeen){noticeSeen=true;notice=parseNotice(row.body,current.manifest.version,compare);}
         const asset=row.assets.find(a=>a.name===assetName);if(!asset)continue;
+        foundPlatform=true;
+        // Older and equal versions cannot pass the install gate. Skip their network requests.
+        if(compare(row.tag_name.slice(8),current.manifest.version)<=0)continue;
         const url='https://github.com/JimmSlimm/qrazy-client/releases/download/'+row.tag_name+'/'+assetName;
         const envelope=await this.transport(url,3*1024**2),verified=release.verify(envelope,this.key,this.policy);
         if(row.tag_name!=='sdlcef-v'+verified.manifest.version)throw Error('Release tag and signed version disagree');
         if(!candidate||verified.manifest.sequence>candidate.verified.manifest.sequence)candidate={tag:row.tag_name,envelope,verified};
       }
-      if(rows.length<100)break;
+      if(foundPlatform||rows.length<100)break;
     }
     if(!candidate||candidate.verified.manifest.sequence<=current.manifest.sequence||compare(candidate.verified.manifest.version,current.manifest.version)<=0)return {...this.state(),phase:'current',message:'No newer signed stable SDL/CEF release is available.',...(notice?{notice}:{})};
 

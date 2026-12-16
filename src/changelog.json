@@ -1,6 +1,24 @@
 {
   "releases": [
     {
+      "version": "0.9.0",
+      "date": "2026-12-16",
+      "added": [],
+      "changed": [
+        "Windows and Linux: Physics, input and drawing now run on separate threads.",
+        "Linux: Keyboard and mouse are now read on their own thread, apart from the menu engine.",
+        "Windows and Linux: The grapple latch sound now matches the browser's short knock, for chain and web hooks.",
+        "Windows and Linux: Settings no longer shows \"Precise input timing\", as the client now always times input."
+      ],
+      "fixed": [
+        "Windows and Linux: Update checks skip downloads for older and already installed releases.",
+        "Linux: Background update checks are limited, and late status replies no longer overwrite manual checks.",
+        "Linux: Closing during an update check, or while a helper keeps the log open, no longer leaves the client locked.",
+        "Windows and Linux: Some walls no longer turn nearly white when a map lacks one of their glow textures (such as Red_Planet_Escape_2).",
+        "Windows and Linux: New funny chat sounds such as \"rekt\" now play, and new sound packs no longer need a client update."
+      ]
+    },
+    {
       "version": "0.8.12",
       "date": "2026-12-14",
       "added": [],

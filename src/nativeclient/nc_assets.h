@@ -22,6 +22,8 @@ struct FileSource {
   bool read(const std::string& rel, std::vector<uint8_t>& out, int* archive = nullptr, std::string* actualName = nullptr) const;
   bool exists(const std::string& rel) const;
   std::vector<std::string> listArchives() const;
+  // Every mounted "funny-sounds-<number>/<clip>" that exists as .wav / .ogg / .mp3, relative to sound/. New packs need no client change.
+  std::vector<std::string> funnyClips(const std::string& clip) const;
   struct ShaderSource { int tier; std::vector<uint8_t> bytes; };
   bool readShaderSources(int selectedArchive, std::vector<ShaderSource>& out) const;
   // One file placed at a virtual path (e.g. a model the asset store holds as a QAS1 file): `size` bytes at `offset` of `path`.

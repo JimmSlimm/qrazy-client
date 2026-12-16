@@ -118,6 +118,21 @@ std::vector<std::string> FileSource::listArchives() const {
   return out;
 }
 
+std::vector<std::string> FileSource::funnyClips(const std::string& clip) const {
+  const std::string prefix = "sound/funny-sounds-", wanted = normName(clip);
+  std::vector<std::string> out;
+  for (const auto& z : zips_) for (const auto& entry : z->index) {
+    const std::string& name = entry.first;
+    if (name.compare(0, prefix.size(), prefix) != 0) continue;
+    const size_t slash = name.find_first_not_of("0123456789", prefix.size()), dot = name.rfind('.');
+    if (slash == prefix.size() || slash == std::string::npos || name[slash] != '/' || dot == std::string::npos || dot <= slash) continue;
+    if (name.compare(slash + 1, dot - slash - 1, wanted) != 0) continue;
+    const std::string ext = name.substr(dot);
+    if (ext == ".wav" || ext == ".ogg" || ext == ".mp3") out.push_back(name.substr(6, dot - 6));
+  }
+  return out;
+}
+
 bool FileSource::readShaderSources(int selectedArchive, std::vector<ShaderSource>& out) const {
   for (int a = 0; a < archiveCount(); ++a) {
     const auto& z = zips_[a];

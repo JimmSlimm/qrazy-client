@@ -88,7 +88,7 @@ int qc_ses_advance(double now);  // due ticks run, with the browser's 100 ms cat
 int qc_ses_actions(QcAction* out, int cap);   // -1 leaves queue intact; action name "$cvar" resolves against the stored profile by code
 const char* qc_ses_action_name(int action);
 void qc_ses_view_input(double now, QcInputView* out);  // after late input pump, preview without consuming pending motion
-void qc_ses_zoom_projection(double viewFovY, double baseFovY);  // once view projection is chosen, before the next input pump
+void qc_ses_zoom_projection(double viewFovY, double baseFovY);  // once view projection is chosen, before the next input pump. Only baseFovY is used (the zoom sensitivity ratio); the zoomed view fov comes from the zoom state.
 
 // The player's settings. qc_ses_settings takes the page's settings object (UTF-8 JSON by setting key, as the account stores it;
 // "binds" / "cvarBinds" in the same object install the bind table; other keys are ignored). Absent or unreadable keys are the
@@ -534,6 +534,9 @@ void qc_peer_set_options(const QcPeerOptions* o);
 int qc_peer_frame(double now, const QcPeerCamera* camera, QcPeerNode* out, int capacity);
 // The pose of player `number` as of the last qc_peer_frame. 1, or 0 when the player has no drawn pose yet.
 int qc_peer_pose(int number, QcPeerPose* out);
+// Absolute playback time for a cue from peer table slot, on the same monotonic seconds clock as qc_ses_net_in and qc_peer_frame.
+// Returns now when the cue is already due or the slot has no samples. The host dispatches queued cues in arrival order.
+double qc_peer_follow_event_time(int slot, double now);
 // The roster entry of a slot (0 .. QC_PEER_MAX - 1). 1, or 0 for a free slot.
 int qc_peer_info(int slot, QcPeerInfo* out);
 // The model / material class of a part (see QcPartSpec). 1, or 0 for an unknown part / variant (guns 1..10, accessory 0..24).
@@ -845,6 +848,127 @@ enum { QC_MARK_BULLET=0, QC_MARK_RAIL_BURN=1, QC_MARK_RAIL_GLOW=2, QC_MARK_SCORC
 typedef struct QcFxIn { int32_t kind, weapon, mode, flags, surface, reserved; double fraction, from[3], pos[3], normal[3]; } QcFxIn;   // 104 bytes: fraction 24, from 32
 typedef struct QcFxCmd { int32_t kind, style; double pos[3], normal[3], radius; } QcFxCmd;   // 64 bytes: pos 8, radius 56
 int qc_ses_fx(const QcFxIn* in, QcFxCmd* out, int capacity);   // commands written; -1 missing buffer or capacity < QC_FXCMD_MAX, -2 no map
+
+// ---- The split core: OWNER / VIEW / INPUT on threads of their own (native library only; research/CORE-SPLIT-DESIGN.md) ----
+// QC_INTERFACE_VERSION stays 15; look up qc_split_begin to detect the split. All int64 times: monotonic ns, one clock.
+// Threads: INPUT = the one capture thread (qc_in_*), VIEW = the render thread (qc_cmd_*, qc_view_*, settings), OWNER = the physics thread (qc_own_*).
+// qc_split_begin / qc_split_end are exclusive: no other core call may be running. While split, functions that would write another context return QC_E_MODE, or do nothing when they are void
+// (a function returning a pointer or a mask returns null / 0). qc_ses_settings, qc_ses_config and qc_ses_bind run on VIEW; tickInput has no effect (input is always timed). A full command ring makes
+// qc_ses_settings return QC_E_FULL and change nothing (qc_ses_config then changes nothing too). qc_ses_match while split: QUERY, LOADING, CHAT_* and CLOCK only.
+// Readings a host relies on (qlrace2's; the client project confirms them):
+//  - QcOwnReport's counters are per call. Functions returning int answer QC_E_MODE when the split mode is wrong. A stopped match reads QC_VIEW_FROZEN with QC_VIEW_ACTIVE.
+//  - Settings still waiting in the command ring take effect at qc_split_end. qc_ses_config does nothing while split: qc_ses_settings carries every one of its values.
+//  - qc_view_pump delivers records up to the pinned snapshot. When the undrained event list could not hold the next record it stops before it (nothing is dropped): drain qc_view_events after every pump.
+//  - Projectile / hook position updates and LOOP_MOVE cues are made once per pump, from the pinned snapshot.
+//  - qc_view_post_savepos sends PRC_INPLAY | PRC_NATIVE, plus PRC_SPEC while spectating or following, never PRC_HELD: do not call it while a text field holds the keys.
+//    The position's aim is the one at the command's time. A host with other needs posts QC_CMD_PRACTICE + PR_SAVE.
+//  - QcViewInfo.generation counts qc_split_begin. ticks_behind = whole 8 ms ticks between the snapshot's tick and the clock now.
+//  - qc_view_camera / qc_view_net_state answer QC_E_STALE when this thread stalled for a whole lap of the input ring: acquire and call again.
+//  - qc_view_run_result / _release also work outside split mode: drain them after qc_split_end, before the next map load.
+// The reference host: native-core/example-split-host.cpp.
+typedef int64_t (*QcClockFn)(void);          // any thread, never blocks
+enum { QC_E_INVALID=-1, QC_E_FULL=-2, QC_E_NOPOSE=-3, QC_E_LOADING=-4, QC_E_STALE=-5, QC_E_MODE=-6 };
+
+// Lifecycle. qc_split_begin: a map is loaded; installs the settings defaults if none were set, turns session audio on and moves waiting load cues into the sound queue, publishes the first snapshot. 0, QC_E_MODE when already split, QC_E_INVALID without a map or clock.
+int qc_split_begin(int64_t origin_ns, QcClockFn clock);
+int qc_split_end(void);                      // the host has stopped the other threads; every command still waiting answers QC_E_MODE. 0, or QC_E_MODE when not split
+
+// INPUT thread (exactly one)
+enum { QC_KEY_UP=0, QC_KEY_DOWN=1, QC_KEY_HELD=2, QC_KEY_PULSE=3, QC_KEY_UI=4 };  // 0-3 as qc_ses_key; 4: physically down, but a text field or menu took it
+enum { QC_IN_ACTIONS=32 };
+int qc_in_motion(double dx, double dy, int64_t at_ns);    // raw counts; 0 or QC_E_FULL (keep the event, retry in order)
+int qc_in_key(uint32_t code, int kind, int64_t at_ns, QcAction* actions, int capacity);  // actions written (capacity >= QC_IN_ACTIONS), or an error with nothing accepted. Actions are returned whether or not gameplay is active; QC_KEY_UI returns none
+
+// VIEW thread -> OWNER commands
+enum {
+  QC_CMD_ACTIVE=1,            // in[0] on, in[1] 1 = press physically held keys again (kind-2 rule)
+  QC_CMD_ASPECT=2,            // in[0] width/height
+  QC_CMD_RESTART=3,           // MATCH_RESET rules: result 1 respawned, 0 frozen; in[0] 1 = stay in free fly
+  QC_CMD_STOP=4,
+  QC_CMD_PAUSE=5,             // in[0] QcMatchPause mask
+  QC_CMD_FREEZE=6,            // in[0] on
+  QC_CMD_NOCLIP=8,            // in[0] on
+  QC_CMD_RESTORE_POSITION=9,  // in[0..7] as qc_sim_restore_position
+  QC_CMD_RESET_SPAWN=10,
+  QC_CMD_SET_SPAWN=11,        // in[0..5] as qc_sim_set_spawn
+  QC_CMD_GIVE_ITEM=12,        // in[0] count, in[1] capSeconds, text = classname
+  QC_CMD_GIVE_WEAPON=13,      // in[0] weapon
+  QC_CMD_REMOVE_POWERUPS=14,
+  QC_CMD_SET_STAT=15,         // in[0] id, in[1] value
+  QC_CMD_SET_TAINTED=16,      // in[0] on
+  QC_CMD_DROP_RUN=17,
+  QC_CMD_START_WEAPONS=18,    // in[0..2]
+  QC_CMD_AUTOSWITCH=19,       // in[0] on
+  QC_CMD_SOUND_OPTIONS=20,    // in[0..2]
+  QC_CMD_VOICE=21,            // text
+  QC_CMD_RUN_APPEARANCE=22,   // in[0] style, in[1] colour
+  QC_CMD_AUTOHOP=23,          // in[0] on
+  QC_CMD_RUN_CAPTURE=24,      // /record: qc_run_capture rules; result 1 = a run handle is ready, 0 = under 2 rows
+  QC_CMD_FOLLOW=64, QC_CMD_SAVEPOS=65, QC_CMD_SETTINGS=66,   // only from the helpers below and the settings calls, seen in replies
+  QC_CMD_PRACTICE=256         // op = QC_CMD_PRACTICE + PR_*, in16 and text exactly as qc_sim_command; the reply repeats the op
+};
+typedef struct QcCmdReply {
+  int64_t id, applied_ns, sim_tick;
+  int32_t op, result, stateValid, textLen;   // PRACTICE: result = PRR_* bits
+  double state[31];                          // qc_sim_command_state
+  char text[768], source[32];
+} QcCmdReply;
+int64_t qc_cmd_post(int op, const double* in16, const char* text, int len);  // id > 0 or an error; text <= 383 bytes
+int qc_cmd_poll(QcCmdReply* out);                     // 1 or 0; in order, every command answers once. Also works outside split mode
+int64_t qc_view_post_follow(int number);              // -1 own, 0 free, > 0 player
+int64_t qc_view_post_savepos(const char* name, int len);
+
+// OWNER thread
+typedef struct QcOwnReport {
+  int64_t next_deadline_ns, last_deadline_ns, sim_tick;
+  uint64_t snapshot;
+  int32_t ticks, idle, commands, due_left, late_events, lost_taps, lost_records, unrecorded_runs;   // counts of this call; due_left = closable deadlines + commands still waiting: > 0, call again at once with a new clock reading
+} QcOwnReport;
+int qc_own_run(int64_t now_ns, int max_ticks, QcOwnReport* out);   // now_ns: a clock reading taken before the call; closes deadlines D < now_ns
+// Suspend recovery, on OWNER between two qc_own_run calls, active or not: deactivates gameplay (the ACTIVE 0 rules), discards input with availability <= origin_ns (physical key state and rebinds still
+// apply), and starts the deadline grid at origin_ns. Runs no tick and no command; waiting commands run in the next qc_own_run. Gameplay stays inactive until an ACTIVE 1 is applied.
+// 0, or QC_E_INVALID (origin_ns before the last closed deadline: nothing changed), QC_E_MODE outside split mode. The host queues QC_KEY_UP for keys no longer held BEFORE it reads the clock for origin_ns.
+int qc_own_rebase(int64_t origin_ns);
+
+// VIEW thread
+enum { QC_VIEW_ACTIVE=1, QC_VIEW_TICKING=2, QC_VIEW_FROZEN=4, QC_VIEW_NOCLIP=8, QC_VIEW_CROUCHED=16,
+  QC_VIEW_TAINTED=32, QC_VIEW_INTERPOLATE=64, QC_VIEW_RECORDING=128 };
+typedef struct QcViewInfo {
+  uint64_t snapshot;
+  int64_t deadline, sim_tick, tick_end_ns, last_cmd;
+  uint32_t generation, input_seq, life, flags;
+  int32_t teleport, run_state, follow, ticks_behind;
+} QcViewInfo;
+int qc_view_acquire(QcViewInfo* out);                 // 1 new, 0 same, or an error
+int qc_view_pump(void);                               // 0, or 1 = records were lost, resynchronise from the snapshot
+typedef struct QcTickEvent { int64_t tick, time_ns; QcEvent event; } QcTickEvent;
+int qc_view_events(QcTickEvent* out, int capacity);   // count; 0 = drained
+typedef struct QcViewCameraIn {
+  double aspect;
+  double overridePos[3], overrideYaw, overridePitch;  // mode 2 only
+  int32_t mode;                                       // 0 own or free view, 1 followed player, 2 host pose
+  int32_t weapon, drawGun, customFire;                // as QcCameraInput
+} QcViewCameraIn;
+int qc_view_camera(int64_t now_ns, const QcViewCameraIn* in, QcCamera* out);
+uint32_t qc_view_held_mask(void);
+int qc_view_net_state(int64_t now_ns);                // samples the own pose for qc_ses_net_out
+typedef struct QcViewRun { int32_t handle, capture; QcRunResult result; const uint8_t* log; const double* checkpoints; const float* ghost; } QcViewRun;
+int qc_view_run_result(QcViewRun* out);               // next finish or capture not yet returned: 1 or 0
+int qc_view_run_release(int handle);                  // its pointers stay valid until this call
+
+#ifdef __cplusplus
+#define QC_SIZE_ASSERT(T, n) static_assert(sizeof(T) == n, #T)
+#else
+#define QC_SIZE_ASSERT(T, n) typedef char qc_size_##T[sizeof(T) == n ? 1 : -1]
+#endif
+QC_SIZE_ASSERT(QcCmdReply, 1088);
+QC_SIZE_ASSERT(QcOwnReport, 64);
+QC_SIZE_ASSERT(QcViewInfo, 72);
+QC_SIZE_ASSERT(QcTickEvent, 136);
+QC_SIZE_ASSERT(QcViewCameraIn, 64);
+#if UINTPTR_MAX > 0xffffffffu   // (it holds pointers: the split is 64-bit only; the website's 32-bit wasm compiles this header too)
+QC_SIZE_ASSERT(QcViewRun, 232);
+#endif
 
 #ifdef __cplusplus
 }

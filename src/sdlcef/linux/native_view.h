@@ -261,7 +261,7 @@ class View {
     QrazyNativeMatch::NativeMatch request;
     if (!QrazyNativeMatch::ParseNativeMatch(payload,
         [&profile](const std::string& kind, const std::string& key) { return Asset(profile, kind, key); },
-        profile / "native-match", request)) {
+        profile / "native-match", profile / "desktop-assets", request)) {
       State(frame, "refused", request.code, request.error);
       return;
     }

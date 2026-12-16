@@ -11,6 +11,7 @@ typedef HWND NativeWindow;
 struct SDL_Window; union SDL_Event;
 typedef SDL_Window* NativeWindow;
 void appOnSdlEvent(const SDL_Event& e);   // the host forwards its keyboard / mouse / focus events (any thread)
+void appInputService();                   // Linux embedded: every host loop pass, on the thread that calls appOnSdlEvent
 bool appCaptureWanted();                  // the native view wants relative mouse mode: the host applies it on its main thread
 bool appTextInputWanted();                // a text box is open: the host runs SDL_StartTextInput (else SDL_StopTextInput) on its main thread
 #endif

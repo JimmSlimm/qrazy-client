@@ -1,9 +1,10 @@
+#include "nc_splitstats.h"
 #include "nc_capture.h"
 #define _USE_MATH_DEFINES
 #include "nc_input.h"
-#include "nc_jump_trace.h"
 #include "nc_hud.h"
 #include <algorithm>
+#include <thread>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -20,89 +21,158 @@ double inputSeconds(int64_t at) {
   return double(at) / qpcFrequency();
 }
 
+// ---- INPUT thread
+
 void Input::motion(double dx, double dy, int64_t at, long messageTime) {
-  if (dx == 0 && dy == 0) return;
-  if (recordMotion) {
-    if (!motionReceipt.oldQpc) {
-      motionReceipt.oldQpc = at;
-      motionReceipt.oldMessage = messageTime;
+  if (recordMotion.load(std::memory_order_relaxed)) {
+    int64_t none = 0;
+    if (motionOld_.compare_exchange_strong(none, at)) messageOld_ = messageTime;
+    motionNew_ = at;
+    messageNew_ = messageTime;
+  }
+  push({dx, dy, at, 0, 0, true});
+}
+
+MotionReceipt Input::takeMotionReceipt() {
+  MotionReceipt r;
+  r.oldQpc = motionOld_.exchange(0);
+  r.newQpc = motionNew_.load();
+  r.oldMessage = messageOld_.load();
+  r.newMessage = messageNew_.load();
+  return r;
+}
+
+// One event into the core, in order: while the ring is full it waits here and nothing overtakes it. Nothing is sent while there is no split.
+void Input::push(const InEvent& event) {
+  inside_.fetch_add(1);
+  if (accept_.load()) {
+    if (!backlog_.empty() || !send(event)) {
+      if (backlog_.size() < 4 * inputQueueCapacity) backlog_.push_back(event);
+      else overflow_ = true;
+      flush();
     }
-    motionReceipt.newQpc = at;
-    motionReceipt.newMessage = messageTime;
+  } else backlog_.clear(), full_ = false;
+  inside_.fetch_sub(1);
+}
+
+bool Input::send(const InEvent& event) {
+  const int64_t at = qpcToNs(event.at);
+  int result;
+  QcAction actions[QC_IN_ACTIONS];
+  if (event.motion) result = qc_in_motion(event.dx, event.dy, at);
+  else result = qc_in_key(event.code, event.kind, at, actions, QC_IN_ACTIONS);
+  if (result == QC_E_FULL) { full_ = true; return false; }
+  full_ = false;
+  if (result < 0) return true;   // refused for good: nothing was accepted
+  statInput(at, clockNs(), event.motion);
+  if (!event.motion) for (int i = 0; i < result; ++i) {
+    const std::string_view name = qc_ses_action_name(int(actions[i].action));
+    if (textKeys.load() && (name == "chat" || name == "teamChat")) textHint = true;
+    tell({0, 1, 1, 0, 0, actions[i].action, actions[i].code});
   }
-  const double time = inputSeconds(at);
-  // Leave room for unconsumed samples from the previous tick in the core's
-  // 4096-entry mouse queue. Only exceptionally large timed bursts need staging.
-  if (++motionCount_ > 2048 && qc_ses_settings_values()->tickInput) {
-    if (pendingMotion_.size() < inputQueueCapacity) pendingMotion_.push_back({dx, dy, time});
-    else overflow_ = true;
-    return;
-  }
-  qc_ses_mouse(dx, dy, time);
+  return true;
 }
 
-void Input::syncClock(double now) {
-  lastAdvance_ = now;
-  motionCount_ = 0;
-  pendingMotion_.clear();
+void Input::flush() {
+  while (!backlog_.empty() && send(backlog_.front())) backlog_.pop_front();
 }
 
-int Input::advance(double now, bool timed) {
-  double previous = lastAdvance_;
-  lastAdvance_ = now;
-  motionCount_ = 0;
-  // The core clamps each call to 100 ms. Keep the original frame cutoff,
-  // advancing in eight-tick chunks only when catching up after a stall.
-  constexpr double step = 0.064;
-  if (pendingMotion_.empty() && (!timed || now - previous <= step))
-    return qc_ses_advance(now);
-
-  auto next = pendingMotion_.begin();
-  int ticks = 0;
-  while (timed && now - previous > step) {
-    previous += step;
-    while (next != pendingMotion_.end() && next->at <= previous) {
-      qc_ses_mouse(next->dx, next->dy, next->at);
-      ++next;
-    }
-    ticks += qc_ses_advance(previous);
-  }
-  for (; next != pendingMotion_.end(); ++next) qc_ses_mouse(next->dx, next->dy, next->at);
-  pendingMotion_.clear();
-  return ticks + qc_ses_advance(now);
+void Input::tell(const ViewEvent& event) {
+  const uint32_t head = viewHead_.load(std::memory_order_relaxed);
+  if (head - viewTail_.load(std::memory_order_acquire) >= viewCapacity) { overflow_ = true; return; }
+  view_[head % viewCapacity] = event;
+  viewHead_.store(head + 1, std::memory_order_release);
 }
 
-void Input::reset(double now) {
-  syncClock(now);
-#if defined(NC_WINDOWS)
-  if (jumpTrace) jumpTrace->invalidate();
-#endif
-#if defined(NC_WINDOWS)
-  rawResetAt_ = int64_t(now * qpcFrequency());
-#endif
-  qc_ses_reset(now, yaw, pitch);
-  motionReceipt = {};
-}
-
-void Input::resetForPlacement(double now) {
-  reset(now);
-  restoreHeldKeys(now);
-}
-
-void Input::restoreHeldKeys(double now) {
-  // Repeat events restore the core's held state without firing press-only binds again.
+void Input::releaseDown(int64_t at) {
   for (size_t scan = 0; scan < down_.size(); ++scan) {
-    if (down_[scan] && qc_ses_key(codes_[scan].id, 2, now) < 0) overflow_ = true;
+    if (!down_[scan]) continue;
+    down_[scan] = false;
+    push({0, 0, at, codes_[scan].id, QC_KEY_UP, false});
+  }
+  wheelRemainder_ = 0;
+}
+
+bool Input::stillHeld(int scan) const {
+#if defined(NC_WINDOWS)
+  if (scan >= 1000) {
+    static constexpr int buttons[] = {VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2};
+    if (scan - 1000 >= 5) return false;
+    int vk = buttons[scan - 1000];
+    if (GetSystemMetrics(SM_SWAPBUTTON)) vk = vk == VK_LBUTTON ? VK_RBUTTON : vk == VK_RBUTTON ? VK_LBUTTON : vk;
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
+  }
+  const UINT vk = MapVirtualKeyW(UINT(scan & 0xFF) | (scan & 0x100 ? 0xE000u : 0u), MAPVK_VSC_TO_VK_EX);
+  return vk && (GetAsyncKeyState(int(vk)) & 0x8000) != 0;
+#else
+  (void)scan;
+  return false;   // Wayland cannot be asked which keys are down: all are released, the player presses again
+#endif
+}
+
+void Input::service() {
+  if (const uint32_t n = releaseAsked_.load(); n != seenRelease_) { seenRelease_ = n; releaseDown(qpcNow()); }
+  if (const uint32_t n = resendAsked_.load(); n != seenResend_) {
+    seenResend_ = n;
+    // HELD, not DOWN: no press action fires twice.
+    for (size_t scan = 0; scan < down_.size(); ++scan)
+      if (down_[scan]) push({0, 0, qpcNow(), codes_[scan].id, QC_KEY_HELD, false});
+  }
+  if (const uint32_t n = suspendAsked_.load(); n != seenSuspend_) {
+    seenSuspend_ = n;
+    for (size_t scan = 0; scan < down_.size(); ++scan) {
+      if (!down_[scan] || stillHeld(int(scan))) continue;
+      down_[scan] = false;
+      push({0, 0, qpcNow(), codes_[scan].id, QC_KEY_UP, false});
+    }
+  }
+  if (const uint32_t code = testHold_.exchange(0)) push({0, 0, qpcNow(), code, QC_KEY_DOWN, false});
+  inside_.fetch_add(1);
+  if (accept_.load()) flush();
+  inside_.fetch_sub(1);
+  if (backlog_.empty()) {
+    suspendDone_ = seenSuspend_;
+    resendDone_ = seenResend_;
   }
 }
 
+void Input::wake() {
+#if defined(NC_WINDOWS)
+  if (rawWake_) SetEvent(rawWake_);
+#else
+  if (wakeInput) wakeInput();
+#endif
+}
 void Input::releaseAllKeys() {
   modBits_ = 0;
-  down_.fill(false);
   typeDown_.clear();
   typeRepeatScan_ = -1;
-  wheelRemainder_ = 0;
-  reset(inputSeconds(qpcNow()));
+  releaseAsked_.fetch_add(1);
+  wake();
+}
+void Input::requestSuspendRelease() { suspendAsked_.fetch_add(1); wake(); }
+bool Input::suspendReleaseDone() { return suspendDone_.load() == suspendAsked_.load(); }
+void Input::splitBegan() {
+  accept_ = true;
+  resendAsked_.fetch_add(1);
+  wake();
+}
+bool Input::heldResent() { return resendDone_.load() == resendAsked_.load(); }
+void Input::splitEnding() {
+  accept_ = false;
+  while (inside_.load()) std::this_thread::yield();
+}
+
+// ---- VIEW thread
+
+void Input::consume(std::vector<QcAction>& actions) {
+  uint32_t tail = viewTail_.load(std::memory_order_relaxed);
+  while (tail != viewHead_.load(std::memory_order_acquire)) {
+    const ViewEvent event = view_[tail % viewCapacity];
+    viewTail_.store(++tail, std::memory_order_release);
+    if (event.kind == 1) actions.push_back({event.action, event.code});
+    else viewKey(event);
+  }
 }
 
 void Input::pollFocus() {
@@ -119,7 +189,7 @@ void Input::typingRepeat(int64_t nowUs) {
 #if defined(NC_WINDOWS)
   if (!typing.load() || typeRepeatScan_ < 0 || !textKey || nowUs < typeNextUs_) return;
   DWORD speed = 31; SystemParametersInfoW(SPI_GETKEYBOARDSPEED, 0, &speed, 0); const double cps = 2.5 + (double)speed * (30.0 - 2.5) / 31.0;
-  keyScan(typeRepeatScan_, true, true, 0); typeNextUs_ = nowUs + (int64_t)(1e6 / cps);
+  viewKey({uint16_t(typeRepeatScan_), 0, 1, 1, 1, 0, 0}); typeNextUs_ = nowUs + (int64_t)(1e6 / cps);
 #else
   (void)nowUs;
 #endif
@@ -176,27 +246,81 @@ void Input::replayTextKey(int scan, bool down, bool repeat) {
   tf::key(tfKeyOf(scan), mods(repeat), down, (uint32_t)scan + 1u);
 }
 
+// INPUT: the choice between the game and the text field is made here, at capture time.
 bool Input::keyScan(int scan, bool down, bool repeat, int64_t at) {
 #if defined(NC_WINDOWS)
-  const int ESC = 0x01;
+  const int ESC = 0x01, BACKQUOTE = 0x29;
 #else
-  const int ESC = SDL_SCANCODE_ESCAPE;
+  const int ESC = SDL_SCANCODE_ESCAPE, BACKQUOTE = SDL_SCANCODE_GRAVE;
 #endif
+  service();
+  if (scan <= 0 || scan >= int(codes_.size())) return false;
+  const bool ui = textState.load() != 0 || textHint.load() || (scan == BACKQUOTE && textKeys.load());
+#if !defined(NC_WINDOWS)
+  if (!viewKeysFromHost.load())
+#endif
+  tell({uint16_t(scan), 0, uint8_t(down), uint8_t(repeat), uint8_t(ui), 0, 0});
+  if (!codes_[scan].id) return ui || scan == ESC;
+  if (ui) {
+    if (down && !down_[scan] && !repeat) { down_[scan] = true; push({0, 0, at ? at : qpcNow(), codes_[scan].id, QC_KEY_UI, false}); }
+    else if (!down && down_[scan]) { down_[scan] = false; sendKey(scan, QC_KEY_UP, at); }
+    return true;
+  }
+  if (scan == ESC) return true;
+  const bool wasDown = down_[scan];
+  if (down && repeat && !wasDown) return true;   // auto-repeat of a key that was released for us (focus, suspend) is not a new press
+  down_[scan] = down;
+  sendKey(scan, down ? (repeat || wasDown ? QC_KEY_HELD : QC_KEY_DOWN) : QC_KEY_UP, at);
+  return true;
+}
+
+void Input::sendKey(int scan, int kind, int64_t at) {
+  if (const uint32_t id = codes_[scan].id) push({0, 0, at ? at : qpcNow(), id, kind, false});
+}
+
+void Input::mouseButton(int dom, bool down, int64_t at) {
+  down_[1000 + dom] = down;   // held across a restart and re-sent after a split begin, as a key is
+  sendKey(1000 + dom, down ? QC_KEY_DOWN : QC_KEY_UP, at);
+}
+
+void Input::wheel(double notches, int64_t at) {
+  wheelRemainder_ += notches;
+  while (std::abs(wheelRemainder_) >= 1) {
+    const bool up = wheelRemainder_ > 0;
+    sendKey(up ? 1100 : 1101, QC_KEY_PULSE, at);
+    wheelRemainder_ += up ? -1 : 1;
+  }
+}
+
+#if !defined(NC_WINDOWS)
+void Input::hostKey(const SDL_Event& e) {
+  const int scan = int(e.key.scancode);
+  if (scan <= 0 || scan >= int(codes_.size())) return;
+  // not textHint: it is set by the opener's own action, and the opener is not a text key
+  const bool ui = textState.load() != 0 || (scan == SDL_SCANCODE_GRAVE && textKeys.load());
+  viewKey({uint16_t(scan), 0, uint8_t(e.type == SDL_EVENT_KEY_DOWN), uint8_t(e.key.repeat), uint8_t(ui), 0, 0});
+}
+#endif
+
+// VIEW: what the key does outside the game (the text field, the scoreboard, Esc).
+void Input::viewKey(const ViewEvent& event) {
+#if defined(NC_WINDOWS)
+  const int ESC = 0x01, BACKQUOTE = 0x29;
+#else
+  const int ESC = SDL_SCANCODE_ESCAPE, BACKQUOTE = SDL_SCANCODE_GRAVE;
+#endif
+  const int scan = event.scan;
+  const bool down = event.down != 0, repeat = event.repeat != 0;
   { const uint32_t bit = modBitOf(scan); if (bit) modBits_ = down ? (modBits_ | bit) : (modBits_ & ~bit); }
   if (down && !repeat && !modBitOf(scan)) tf::noteKeyDown(scan, charOfKey(scan, modBits_));
-  const int BACKQUOTE =
-#if defined(NC_WINDOWS)
-      0x29;
-#else
-      SDL_SCANCODE_GRAVE;
-#endif
   if (down && scan == BACKQUOTE) tf::noteConsoleKey(charOfKey(scan, 0), charOfKey(scan, 0x11));
-  const bool boxOpen = textState.load() != 0;
   if (!down && tfKeyOf(scan) == TF_KEY_TAB) tabEdge = 2;   // a Tab held while chat / console opened must still close the scoreboard
-  if (textKey && (boxOpen || scan == BACKQUOTE)) {   // the core's text field: every key while it is open (the state also covers an Escape held down), and the console key always
+  const bool boxOpen = textState.load() != 0;
+  if (textKey && (event.ui || boxOpen)) {
     const bool isDown = std::find(typeDown_.begin(), typeDown_.end(), scan) != typeDown_.end();
-    if (boxOpen && down && isDown && !repeat) return true;   // the same press twice (two raw-input routes)
-    if (down && !isDown) typeDown_.push_back(scan); if (!down) typeDown_.erase(std::remove(typeDown_.begin(), typeDown_.end(), scan), typeDown_.end());
+    if (boxOpen && down && isDown && !repeat) return;   // the same press twice (two raw-input routes)
+    if (down && !isDown) typeDown_.push_back(scan);
+    if (!down) typeDown_.erase(std::remove(typeDown_.begin(), typeDown_.end(), scan), typeDown_.end());
     uint32_t textMods = mods(repeat);
 #if defined(NC_WINDOWS)
     if (scan == BACKQUOTE && down) {
@@ -207,58 +331,18 @@ bool Input::keyScan(int scan, bool down, bool repeat, int64_t at) {
       if ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) textMods |= TF_MOD_META;
     }
 #endif
-    const uint32_t r = textKey(tfKeyOf(scan), textMods, down, (uint32_t)scan + 1u);
-    if (boxOpen) {
+    textKey(tfKeyOf(scan), textMods, down, (uint32_t)scan + 1u);
 #if defined(NC_WINDOWS)
-      { const bool modifier = modBitOf(scan) != 0 || scan == 0x3A;
-        if (down && !isDown && !modifier) { DWORD delay = 1, speed = 31; SystemParametersInfoW(SPI_GETKEYBOARDDELAY, 0, &delay, 0); SystemParametersInfoW(SPI_GETKEYBOARDSPEED, 0, &speed, 0); typeRepeatScan_ = scan; typeNextUs_ = qpcNow() * 1000000 / qpcFrequency() + (int64_t)(250 + 250 * (int)delay) * 1000; }
-        else if (!down && scan == typeRepeatScan_) typeRepeatScan_ = -1; }
+    const bool modifier = modBitOf(scan) != 0 || scan == 0x3A;
+    if (boxOpen && down && !isDown && !modifier) { DWORD delay = 1, speed = 31; SystemParametersInfoW(SPI_GETKEYBOARDDELAY, 0, &delay, 0); SystemParametersInfoW(SPI_GETKEYBOARDSPEED, 0, &speed, 0); typeRepeatScan_ = scan; typeNextUs_ = qpcNow() * 1000000 / qpcFrequency() + (int64_t)(250 + 250 * (int)delay) * 1000; }
+    else if (!down && scan == typeRepeatScan_) typeRepeatScan_ = -1;
 #endif
-      return true;
-    }
-    if (typeRepeatScan_ == scan) typeRepeatScan_ = -1;
-    if (r & TF_R_CONSUMED) return true;   // the console key opened the box (or its release / repeat was swallowed)
+    return;
   }
-  if (!typeDown_.empty()) typeDown_.clear(); typeRepeatScan_ = -1;
-#if defined(NC_WINDOWS)
-  if (scan == 0x0F && !repeat) tabEdge = down ? 1 : (tabEdge == 1 ? 3 : 2);
-#else
-  if (scan == SDL_SCANCODE_TAB && !repeat) tabEdge = down ? 1 : (tabEdge == 1 ? 3 : 2);
-#endif
-  if (scan == ESC) { if (down) { quitRequested = true; menuRequested = true; } return true; }
-  if (scan <= 0 || scan >= int(codes_.size()) || !codes_[scan].id) return false;
-  const bool wasDown = down_[scan];
-  down_[scan] = down;
-  sendKey(scan, down ? (repeat || wasDown ? 2 : 1) : 0, at);
-  return true;
-}
-
-void Input::sendKey(int scan, int kind, int64_t at) {
-  if (const uint32_t id = codes_[scan].id) {
-#if defined(NC_WINDOWS)
-    const auto held = jumpTrace ? qc_ses_held_mask() : 0;
-    const auto start = jumpTrace ? qpcNow() : 0;
-#endif
-    if (qc_ses_key(id, kind, inputSeconds(at ? at : qpcNow())) < 0) overflow_ = true;
-#if defined(NC_WINDOWS)
-    if (jumpTrace && at && ((held ^ qc_ses_held_mask()) & 16))
-      jumpTrace->edge(at, scan >= 1000, !(held & 16), start);
-#endif
-  }
-}
-
-void Input::mouseButton(int dom, bool down, int64_t at) {
-  down_[1000 + dom] = down;   // held across a placement (resetForPlacement), as a key is
-  sendKey(1000 + dom, down ? 1 : 0, at);
-}
-
-void Input::wheel(double notches, int64_t at) {
-  wheelRemainder_ += notches;
-  while (std::abs(wheelRemainder_) >= 1) {
-    const bool up = wheelRemainder_ > 0;
-    sendKey(up ? 1100 : 1101, 3, at);
-    wheelRemainder_ += up ? -1 : 1;
-  }
+  if (!typeDown_.empty()) typeDown_.clear();
+  typeRepeatScan_ = -1;
+  if (tfKeyOf(scan) == TF_KEY_TAB && !repeat) tabEdge = down ? 1 : (tabEdge == 1 ? 3 : 2);
+  if (scan == ESC && down) { quitRequested = true; menuRequested = true; }
 }
 
 const char* Input::domCode(uint32_t id, int* scan) const {
@@ -320,10 +404,9 @@ void Input::attachRaw(HWND host, std::function<bool()> gate, bool embedded) {
   gate_ = std::move(gate);
   embedded_ = embedded;
   rawLastCheck_ = 0;
-  rawPending_.reserve(inputQueueCapacity);
-  rawDrain_.reserve(inputQueueCapacity);
   rawStop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-  if (!rawStop_) fatal("could not create the raw input stop event");
+  rawWake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  if (!rawStop_ || !rawWake_) fatal("could not create the raw input events");
   std::promise<HWND> ready;
   auto window = ready.get_future();
   rawThread_ = std::thread([this, ready = std::move(ready)]() mutable {
@@ -338,7 +421,12 @@ void Input::attachRaw(HWND host, std::function<bool()> gate, bool embedded) {
                                        HWND_MESSAGE, nullptr, instance, this);
     ready.set_value(target);
     if (!target) return;
-    while (MsgWaitForMultipleObjectsEx(1, &rawStop_, INFINITE, QS_RAWINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 + 1) {
+    const HANDLE events[2] = {rawStop_, rawWake_};
+    for (;;) {
+      // A full ring is retried every millisecond.
+      const DWORD got = MsgWaitForMultipleObjectsEx(2, events, full_.load() ? 1 : INFINITE, QS_RAWINPUT, MWMO_INPUTAVAILABLE);
+      if (got == WAIT_OBJECT_0 || got == WAIT_FAILED) break;
+      service();
       MSG message;
       while (PeekMessageW(&message, target, WM_INPUT, WM_INPUT, PM_REMOVE)) {
         DispatchMessageW(&message);
@@ -357,11 +445,10 @@ void Input::detachRaw() {
   SetEvent(rawStop_);
   if (rawThread_.joinable()) rawThread_.join();
   CloseHandle(rawStop_);
-  rawStop_ = nullptr;
+  CloseHandle(rawWake_);
+  rawStop_ = rawWake_ = nullptr;
   hwnd_ = nullptr;
-  rawPending_.clear();
-  rawDrain_.clear();
-  rawHadFocus_ = rawLostFocus_ = rawOverflow_ = false;
+  rawHadFocus_ = false;
   gate_ = {};
 }
 
@@ -369,52 +456,14 @@ void Input::captureRaw(HRAWINPUT input) {
   RAWINPUT packet{};
   UINT size = sizeof packet;
   if (GetRawInputData(input, RID_INPUT, &packet, &size, sizeof(RAWINPUTHEADER)) == UINT(-1)) return;
-  const bool inGame = gate_();
-  std::lock_guard<std::mutex> lock(rawMutex_);
-  if (!inGame) {
-    rawPending_.clear();
-    rawLostFocus_ |= rawHadFocus_;
+  if (!gate_()) {
+    if (rawHadFocus_) releaseDown(qpcNow());
     rawHadFocus_ = false;
     return;
   }
   rawHadFocus_ = true;
-  if (rawPending_.size() == inputQueueCapacity) {
-    rawOverflow_ = true;
-    return;
-  }
-  // Timestamp in capture order, under the same lock as the consumer's cutoff.
-  rawPending_.push_back({packet, qpcNow(), GetMessageTime()});
-}
-
-int64_t Input::drainRaw() {
-  int64_t cutoff;
-  bool lostFocus, full;
-  {
-    std::lock_guard<std::mutex> lock(rawMutex_);
-    cutoff = qpcNow();
-    if (jumpTrace) jumpTrace->cutoff = cutoff;
-    rawPending_.swap(rawDrain_);
-    lostFocus = rawLostFocus_;
-    full = rawOverflow_;
-    rawLostFocus_ = rawOverflow_ = false;
-  }
-  if (lostFocus || full) {
-    tabEdge = 2;
-    releaseAllKeys();
-    if (full) overflow_ = true;
-  }
-  if (!full && gate_()) {
-    // Following a focus interruption the queue contains only packets from the
-    // newly focused view. On other resets, discard packets from the old state.
-    const int64_t resetAt = lostFocus ? 0 : rawResetAt_;
-    for (const auto& packet : rawDrain_) {
-      if (packet.at < resetAt) continue;
-      if (packet.data.header.dwType == RIM_TYPEMOUSE && !embedded_ && !captured_ && !followingPov.load()) continue;
-      routeRaw(packet.data, packet.at, packet.messageTime);
-    }
-  }
-  rawDrain_.clear();
-  return cutoff;
+  if (packet.header.dwType == RIM_TYPEMOUSE && !embedded_ && !captured_ && !followingPov.load()) return;
+  routeRaw(packet, qpcNow(), GetMessageTime());
 }
 
 void Input::ensureRaw() {
@@ -448,7 +497,9 @@ void Input::setCapture(bool on) {
     void hide() { if (!raw) while (ShowCursor(FALSE) >= 0) {} }
     void show() { if (!raw) while (ShowCursor(TRUE) < 0) {} }
   } platform{capWnd_, embedded_};
-  reconcileCapture(on, (!gate_ || gate_()) && !mouseFree(), captured_, platform);
+  bool captured = captured_.load();
+  reconcileCapture(on, (!gate_ || gate_()) && !mouseFree(), captured, platform);
+  captured_ = captured;
 }
 
 void Input::routeRaw(const RAWINPUT& packet, int64_t at, long messageTime) {
@@ -502,15 +553,16 @@ void Input::setCapture(bool on) {
     SDL_SetWindowRelativeMouseMode(window_, on);
 }
 
-bool Input::onSdlEvent(const SDL_Event& e) {
-  if (gate_ && !gate_()) { if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && focused_) { tabEdge = 2; releaseAllKeys(); setCapture(false); } return false; }
+bool Input::onSdlEvent(const SDL_Event& e) {   // INPUT thread: VIEW sees the loss of focus itself (pollFocus) and releases the mouse there
+  service();
+  if (gate_ && !gate_()) { if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) releaseDown(qpcNow()); return false; }
   switch (e.type) {
     case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: return keyScan((int)e.key.scancode, e.type == SDL_EVENT_KEY_DOWN, e.key.repeat, (int64_t)e.key.timestamp);
     case SDL_EVENT_MOUSE_MOTION: if (!captured_ || mouseFree()) return false; motion(e.motion.xrel, e.motion.yrel, (int64_t)e.motion.timestamp); return true;   // relative mode: the raw device motion
     case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP: { const int dom = e.button.button == SDL_BUTTON_LEFT ? 0 : e.button.button == SDL_BUTTON_MIDDLE ? 1 : e.button.button == SDL_BUTTON_RIGHT ? 2 : e.button.button == SDL_BUTTON_X1 ? 3 : e.button.button == SDL_BUTTON_X2 ? 4 : -1;
       if (dom < 0) return false; const bool down = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN; const bool gameMouse = (captured_ || followingPov.load()) && !uiWantsMouse(); if (!down || gameMouse) mouseButton(dom, down, (int64_t)e.button.timestamp); return gameMouse; }
     case SDL_EVENT_MOUSE_WHEEL: if (!captured_ || mouseFree()) return false; wheel(e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y, (int64_t)e.wheel.timestamp); return true;
-    case SDL_EVENT_WINDOW_FOCUS_LOST: tabEdge = 2; releaseAllKeys(); setCapture(false); return false;
+    case SDL_EVENT_WINDOW_FOCUS_LOST: releaseDown(qpcNow()); return false;
   }
   return false;
 }

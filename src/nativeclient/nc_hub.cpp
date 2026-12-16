@@ -1,4 +1,5 @@
 #include "nc_hub.h"
+#include "qrazy_core_api.h"
 #include "nc_json.h"
 #include "nc_platform.h"
 #include "nc_vk.h"
@@ -151,8 +152,9 @@ void Hub::submitLoaded() {
   loaded_ = {};
 }
 
-void Hub::state(const QcWireState& state) {
-  if (connected() && loadedSent_ && !spectating_) coreNet().state(&state);
+int Hub::viewState(int64_t nowNs) {
+  if (connected() && loadedSent_ && !spectating_) return qc_view_net_state(nowNs);
+  return 0;
 }
 
 void Hub::fact(int kind, int a, int b, double value, std::string_view text) {

@@ -52,6 +52,9 @@
 #include "menu_presenter.h"
 #ifdef QRAZY_NATIVE_VULKAN
 #include "native_view.h"
+#ifdef QRAZY_NATIVE_VULKAN
+#include "nc_splitstats.h"
+#endif
 #endif
 
 namespace {
@@ -323,6 +326,7 @@ class App final : public CefApp, public CefRenderProcessHandler, public CefBrows
     }
     if (replay_track_browsers_.count(browser->GetIdentifier()))
       context->GetGlobal()->SetValue("qrazyNativeReplayTracks", CefV8Value::CreateBool(true), V8_PROPERTY_ATTRIBUTE_READONLY);
+    context->GetGlobal()->SetValue("qrazyNativeSplit", CefV8Value::CreateBool(true), V8_PROPERTY_ATTRIBUTE_READONLY);
     context->GetGlobal()->SetValue("qrazyNativeHubVersion", CefV8Value::CreateInt(1), V8_PROPERTY_ATTRIBUTE_READONLY);
 #endif
     auto native = CefV8Value::CreateFunction("qrazyNative", new Native);
@@ -1422,7 +1426,14 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
       ++passes;
       loop_at = SDL_GetTicks(); paints_this_pass = 0; copied_this_pass = dropped_this_pass = 0;
       const auto pump_begin=std::chrono::steady_clock::now();
+#ifdef QRAZY_NATIVE_VULKAN
+      nc::statCefStart.store(int64_t(SDL_GetTicksNS()), std::memory_order_relaxed);
+#endif
       CefDoMessageLoopWork();
+#ifdef QRAZY_NATIVE_VULKAN
+      nc::statCefEnd.store(int64_t(SDL_GetTicksNS()), std::memory_order_relaxed);
+      appInputService();
+#endif
       const auto cef_done=std::chrono::steady_clock::now();
       if(trace_input){SlowCall::Add("LOOP CefDoMessageLoopWork",std::chrono::duration<double,std::milli>(cef_done-pump_begin).count());if(cef_done>=report_at){if(report_at.time_since_epoch().count())SlowCall::Report((pump_ms-report_pump_ms)/60),report_pump_ms=pump_ms;if(client->browser)if(auto f=client->browser->GetMainFrame())f->ExecuteJavaScript(R"QJS((function(){var q=window.__qs;var nm=function(f){try{return typeof f==="function"?(f.name||String(f).replace(/\s+/g," ").slice(0,60)):"str"}catch(e){return"?"}};var hit=function(m,f){var k=nm(f);m[k]=(m[k]||0)+1};if(!q){q=window.__qs={raf:{},to:{},iv:{},fe:0,loaf:{},loafN:0,loafMs:0,last:performance.now()};var r=window.requestAnimationFrame;window.requestAnimationFrame=function(f){hit(q.raf,f);return r.call(window,f)};var t=window.setTimeout;window.setTimeout=function(f){hit(q.to,f);return t.apply(window,arguments)};var i=window.setInterval;window.setInterval=function(f){hit(q.iv,f);return i.apply(window,arguments)};var fe=window.fetch;if(fe)window.fetch=function(){q.fe++;return fe.apply(window,arguments)};try{new PerformanceObserver(function(l){l.getEntries().forEach(function(e){q.loafN++;q.loafMs+=e.duration;(e.scripts||[]).forEach(function(s){var k=Math.round(s.duration)>0?(s.sourceFunctionName||"?")+" "+String(s.sourceURL||"").split("?")[0].split("/").pop()+":"+s.sourceCharPosition+" "+String(s.invoker||"").split("/").pop():"";if(k)q.loaf[k]=(q.loaf[k]||0)+s.duration})})}).observe({type:"long-animation-frame"})}catch(e){}console.warn("page-stats installed");return}var n=(performance.now()-q.last)/1000;var top=function(m,d){return Object.keys(m).sort(function(a,b){return m[b]-m[a]}).slice(0,4).map(function(k){return k+"="+(d?(m[k]/n).toFixed(1)+"/s":Math.round(m[k])+"ms")}).join(" ; ")};console.warn("page-stats "+document.visibilityState+" qtcOn="+window.__qtcOn+" nodes="+document.getElementsByTagName("*").length+" heapMB="+(performance.memory?(performance.memory.usedJSHeapSize/1048576).toFixed(0):"?")+" fetch/s="+(q.fe/n).toFixed(1)+" loaf="+q.loafN+" ("+Math.round(q.loafMs)+"ms) | raf: "+top(q.raf,1)+" | timeout: "+top(q.to,1)+" | interval-set: "+top(q.iv,0).replace(/ms/g,"")+" | loaf-scripts: "+top(q.loaf,0));q.raf={};q.to={};q.iv={};q.fe=0;q.loaf={};q.loafN=0;q.loafMs=0;q.last=performance.now()})();)QJS",kFreezeLogUrl,0);report_at=cef_done+std::chrono::seconds(60);}}
       client->PumpDesktop();client->PumpRetry();
@@ -1628,7 +1639,7 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
       client->PresentationTick();
       client->RequestFrame();
       if(pacing.active)pacing_clock.Wait(std::chrono::microseconds(250));
-      else SDL_Delay(1);
+      else SDL_WaitEventTimeout(nullptr, 1);   // input wakes the loop: this thread is the game's INPUT thread
     }
     /* Leave the screen at once; saving and shutting Chromium down takes a while. */
     const Uint64 quit_at = SDL_GetTicks();

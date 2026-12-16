@@ -1,12 +1,14 @@
 #pragma once
 
 #include "include/cef_parser.h"
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 namespace QrazyNativeMatch {
 
@@ -14,14 +16,33 @@ inline constexpr std::size_t AssetHeader = 4096;
 
 struct NativeMatch{bool start=false;const char* code="unsupported";bool stop=false;bool resume=false;bool simop=false;bool soundfact=false;std::string forward;std::string cmdline;std::string error;};
 inline bool NativeText(const std::string& s,size_t max){if(s.empty()||s.size()>max)return false;for(unsigned char c:s)if(c<32||c==127||c=='"')return false;return true;}
-inline uint64_t NativePayloadSize(const std::filesystem::path& path){   /* QAS1 header: "QAS1", u32 json length, json with "size" */
-  std::ifstream in(path,std::ios::binary);unsigned char header[AssetHeader];if(!in.read(reinterpret_cast<char*>(header),sizeof(header))||memcmp(header,"QAS1",4))return 0;
-  uint32_t len=0;memcpy(&len,header+4,4);if(len==0||len>AssetHeader-8)return 0;
-  auto v=CefParseJSON(std::string(reinterpret_cast<char*>(header+8),len),JSON_PARSER_RFC);if(!v||v->GetType()!=VTYPE_DICTIONARY)return 0;auto d=v->GetDictionary();return d->GetType("size")==VTYPE_INT?static_cast<uint64_t>(d->GetInt("size")):0;
+inline CefRefPtr<CefDictionaryValue> NativeAssetHeader(const std::filesystem::path& path){   /* QAS1 header: "QAS1", u32 json length, json with kind, key, size */
+  std::ifstream in(path,std::ios::binary);unsigned char header[AssetHeader];if(!in.read(reinterpret_cast<char*>(header),sizeof(header))||memcmp(header,"QAS1",4))return nullptr;
+  uint32_t len=0;memcpy(&len,header+4,4);if(len==0||len>AssetHeader-8)return nullptr;
+  auto v=CefParseJSON(std::string(reinterpret_cast<char*>(header+8),len),JSON_PARSER_RFC);if(!v||v->GetType()!=VTYPE_DICTIONARY)return nullptr;return v->GetDictionary();
+}
+inline uint64_t NativePayloadSize(const std::filesystem::path& path){
+  auto d=NativeAssetHeader(path);return d&&d->GetType("size")==VTYPE_INT?static_cast<uint64_t>(d->GetInt("size")):0;
+}
+
+/* Every stored funny-sounds / funny-special pack, found by the key in each stored file's header: the page adds packs without a client release. Newest first, so a newer revision wins. */
+inline std::vector<std::string> NativeFunnyPacks(const std::filesystem::path& store){
+  std::vector<std::pair<std::filesystem::file_time_type,std::string>> found;
+  std::error_code ec;
+  for(std::filesystem::directory_iterator it(store,ec),end;!ec&&it!=end;it.increment(ec)){
+    std::error_code fec;if(it->path().extension()!=".asset"||!std::filesystem::is_regular_file(it->symlink_status(fec)))continue;
+    auto d=NativeAssetHeader(it->path());if(!d||d->GetString("kind")!="sound")continue;
+    const std::string key=d->GetString("key"),pack=key.substr(0,key.find('?'));
+    if(pack.rfind("https://qrazy-oa-cache.invalid/funny-",0)!=0||pack.size()<4||pack.compare(pack.size()-4,4,".pk3")!=0)continue;
+    const uint64_t size=NativePayloadSize(it->path());if(!size||it->file_size(fec)!=AssetHeader+size||fec)continue;
+    const auto time=it->last_write_time(fec);found.emplace_back(time,it->path().string());
+  }
+  std::sort(found.begin(),found.end(),[](const auto& a,const auto& b){return a.first>b.first;});
+  std::vector<std::string> out;for(auto& f:found)out.push_back(std::move(f.second));return out;
 }
 
 template <class AssetPath>
-bool ParseNativeMatch(const std::string& json,AssetPath assetPath,const std::filesystem::path& fixDir,NativeMatch& out){
+bool ParseNativeMatch(const std::string& json,AssetPath assetPath,const std::filesystem::path& fixDir,const std::filesystem::path& store,NativeMatch& out){
   auto value=CefParseJSON(json,JSON_PARSER_RFC);if(!value||value->GetType()!=VTYPE_DICTIONARY){out.error="not a JSON object";return false;}
   auto d=value->GetDictionary();const std::string op=d->GetString("op");
   if(op=="stop"){out.stop=true;return true;}
@@ -74,11 +95,8 @@ bool ParseNativeMatch(const std::string& json,AssetPath assetPath,const std::fil
     cmd+=std::string(openArena?" --oa-pk3 ":pooled?" --pooled-pk3 ":" --pk3 ")+"\""+p+"@"+std::to_string(AssetHeader)+"\"";++mounted;
   }
   if(cmd.find(" --audio-feed")!=std::string::npos){
-    for(const char* pack:{"funny-sounds.pk3","funny-special.pk3","funny-sounds-2.pk3","funny-sounds-3.pk3","funny-sounds-4.pk3"}){
-      auto path=assetPath("sound",std::string("https://qrazy-oa-cache.invalid/")+pack);
-      const std::string p=path.string();
+    for(const std::string& p:NativeFunnyPacks(store))
       if(NativeText(p,1024)&&cmd.find(p+"@")==std::string::npos)cmd+=" --funny-pk3 \""+p+"@"+std::to_string(AssetHeader)+"\"";
-    }
   }
   if(!mounted&&!runway){out.error="no assets";out.code="asset";return false;}
   if(d->GetInt("netFeed")==1){

@@ -170,6 +170,7 @@ class App final : public CefApp, public CefRenderProcessHandler {
           "qrazyNativeReplay", new PageSink("qrazy-native-replay-v1", QrazyNativeReplay::MessageLimit)), V8_PROPERTY_ATTRIBUTE_READONLY);
     if (replay_track_browsers[browser->GetIdentifier()])
       context->GetGlobal()->SetValue("qrazyNativeReplayTracks", CefV8Value::CreateBool(true), V8_PROPERTY_ATTRIBUTE_READONLY);
+    context->GetGlobal()->SetValue("qrazyNativeSplit", CefV8Value::CreateBool(true), V8_PROPERTY_ATTRIBUTE_READONLY);
     if (hub_browsers[browser->GetIdentifier()])
       context->GetGlobal()->SetValue("qrazyNativeHubVersion", CefV8Value::CreateInt(1), V8_PROPERTY_ATTRIBUTE_READONLY);
 #endif

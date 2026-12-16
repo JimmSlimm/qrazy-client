@@ -13,6 +13,7 @@ namespace nc {
 namespace {
 CoreDispatch live;
 thread_local const CoreDispatch* active = nullptr;
+void* splitLive[18] = {};
 }  // namespace
 
 const CoreDispatch& currentCoreDispatch() { return active ? *active : live; }
@@ -128,6 +129,7 @@ bool loadCoreDispatch(void* library, std::string& missing, CoreDispatch& out) {
     "qc_peer_set_options",
     "qc_peer_frame",
     "qc_peer_pose",
+    "qc_peer_follow_event_time",
     "qc_peer_info",
     "qc_peer_part_spec",
     "qc_peer_state_out",
@@ -500,8 +502,40 @@ bool loadCoreDispatch(void* library, std::string& missing, CoreDispatch& out) {
 }
 
 bool bindCoreTable(void* library, std::string& missing, bool bind) {
+  static const char* const splitNames[] = {
+    "qc_split_begin",
+    "qc_split_end",
+    "qc_in_motion",
+    "qc_in_key",
+    "qc_cmd_post",
+    "qc_cmd_poll",
+    "qc_view_post_follow",
+    "qc_view_post_savepos",
+    "qc_own_run",
+    "qc_own_rebase",
+    "qc_view_acquire",
+    "qc_view_pump",
+    "qc_view_events",
+    "qc_view_camera",
+    "qc_view_held_mask",
+    "qc_view_net_state",
+    "qc_view_run_result",
+    "qc_view_run_release",
+  };
+  void* found[sizeof splitNames / sizeof *splitNames];
+  int n = 0;
+  for (const char* name : splitNames) {
+#if defined(_WIN32)
+    found[n] = reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(library), name));
+#else
+    found[n] = dlsym(library, name);
+#endif
+    if (!found[n++]) { missing = name; return false; }
+  }
   CoreDispatch probe;
-  return loadCoreDispatch(library, missing, bind ? live : probe);
+  if (!loadCoreDispatch(library, missing, bind ? live : probe)) return false;
+  if (bind) for (int i = 0; i < n; ++i) splitLive[i] = found[i];
+  return true;
 }
 }  // namespace nc
 
@@ -613,358 +647,377 @@ int qc_peer_binary(const uint8_t* p, size_t n, double now) { return reinterpret_
 void qc_peer_set_options(const QcPeerOptions* o) { return reinterpret_cast<decltype(&qc_peer_set_options)>(nc::currentCoreDispatch().functions[104])(o); }
 int qc_peer_frame(double now, const QcPeerCamera* camera, QcPeerNode* out, int capacity) { return reinterpret_cast<decltype(&qc_peer_frame)>(nc::currentCoreDispatch().functions[105])(now, camera, out, capacity); }
 int qc_peer_pose(int number, QcPeerPose* out) { return reinterpret_cast<decltype(&qc_peer_pose)>(nc::currentCoreDispatch().functions[106])(number, out); }
-int qc_peer_info(int slot, QcPeerInfo* out) { return reinterpret_cast<decltype(&qc_peer_info)>(nc::currentCoreDispatch().functions[107])(slot, out); }
-int qc_peer_part_spec(int part, int variant, QcPartSpec* out) { return reinterpret_cast<decltype(&qc_peer_part_spec)>(nc::currentCoreDispatch().functions[108])(part, variant, out); }
-int qc_peer_state_out(const QcWireState* s, double now, int force, uint8_t out26[26]) { return reinterpret_cast<decltype(&qc_peer_state_out)>(nc::currentCoreDispatch().functions[109])(s, now, force, out26); }
-int qc_track_point(const double* samples, int count, int stride, int counterSlot, int rule, double t, int cursor, QcTrackPoint* out) { return reinterpret_cast<decltype(&qc_track_point)>(nc::currentCoreDispatch().functions[110])(samples, count, stride, counterSlot, rule, t, cursor, out); }
-int qc_peer_fx_json(const char* json, size_t n, double now) { return reinterpret_cast<decltype(&qc_peer_fx_json)>(nc::currentCoreDispatch().functions[111])(json, n, now); }
-int qc_peer_fx_frame(double now, QcPeerFx* out, int capacity) { return reinterpret_cast<decltype(&qc_peer_fx_frame)>(nc::currentCoreDispatch().functions[112])(now, out, capacity); }
-int qc_sim_fx_frame(QcPeerFx* out, int capacity) { return reinterpret_cast<decltype(&qc_sim_fx_frame)>(nc::currentCoreDispatch().functions[113])(out, capacity); }
-int qc_peer_fx_events(double now, QcPeerFxEvent* out, int capacity) { return reinterpret_cast<decltype(&qc_peer_fx_events)>(nc::currentCoreDispatch().functions[114])(now, out, capacity); }
-int qc_peer_cues(double now, QcCue* out, int capacity) { return reinterpret_cast<decltype(&qc_peer_cues)>(nc::currentCoreDispatch().functions[115])(now, out, capacity); }
-int qc_avatar_frame(const QcAvatarIn* in, int n, const QcPeerCamera* camera, QcPeerNode* nodes, int nodeCapacity) { return reinterpret_cast<decltype(&qc_avatar_frame)>(nc::currentCoreDispatch().functions[116])(in, n, camera, nodes, nodeCapacity); }
-int qc_avatar_tier(const char* name, int len) { return reinterpret_cast<decltype(&qc_avatar_tier)>(nc::currentCoreDispatch().functions[117])(name, len); }
-int qc_asm_count(int assembly, int variant) { return reinterpret_cast<decltype(&qc_asm_count)>(nc::currentCoreDispatch().functions[118])(assembly, variant); }
-int qc_asm_node(int assembly, int variant, int index, QcAsmNode* out) { return reinterpret_cast<decltype(&qc_asm_node)>(nc::currentCoreDispatch().functions[119])(assembly, variant, index, out); }
-int qc_asm_avatar_pose(const QcPeerNode* records, int avatars, QcAsmNode* out, int capacity) { return reinterpret_cast<decltype(&qc_asm_avatar_pose)>(nc::currentCoreDispatch().functions[120])(records, avatars, out, capacity); }
-int qc_asm_fx_pose(const QcAsmFxIn* in, QcAsmNode* out, int capacity) { return reinterpret_cast<decltype(&qc_asm_fx_pose)>(nc::currentCoreDispatch().functions[121])(in, out, capacity); }
-int qc_asm_fx_pose_peer(const QcPeerFx* record, const double* camQuat, QcAsmNode* out, int capacity) { return reinterpret_cast<decltype(&qc_asm_fx_pose_peer)>(nc::currentCoreDispatch().functions[122])(record, camQuat, out, capacity); }
-int qc_track_slot_set(int slot, int count, int stride, int counterSlot, int rule, const double* samples) { return reinterpret_cast<decltype(&qc_track_slot_set)>(nc::currentCoreDispatch().functions[123])(slot, count, stride, counterSlot, rule, samples); }
-void qc_track_slot_clear(int slot) { return reinterpret_cast<decltype(&qc_track_slot_clear)>(nc::currentCoreDispatch().functions[124])(slot); }
-int qc_track_slot_point(int slot, double t, int cursor, QcTrackPoint* out) { return reinterpret_cast<decltype(&qc_track_slot_point)>(nc::currentCoreDispatch().functions[125])(slot, t, cursor, out); }
-int qc_track_slot_teleport(int slot, int i) { return reinterpret_cast<decltype(&qc_track_slot_teleport)>(nc::currentCoreDispatch().functions[126])(slot, i); }
-int qc_track_frame(const QcTrackIn* in, int n, const QcPeerCamera* camera, QcPeerNode* nodes, int nodeCapacity, QcTrackState* states) { return reinterpret_cast<decltype(&qc_track_frame)>(nc::currentCoreDispatch().functions[127])(in, n, camera, nodes, nodeCapacity, states); }
-int qc_ses_compose(const QcComposeIn* in, QcComposeOut* out) { return reinterpret_cast<decltype(&qc_ses_compose)>(nc::currentCoreDispatch().functions[128])(in, out); }
-int qc_ses_view(const QcPeerCamera* camera, QcPeerNode* out, int capacity) { return reinterpret_cast<decltype(&qc_ses_view)>(nc::currentCoreDispatch().functions[129])(camera, out, capacity); }
-int qc_ses_minimap(const QcMinimapIn* in, QcMinimapOut* out, float* ghost, int capPoints) { return reinterpret_cast<decltype(&qc_ses_minimap)>(nc::currentCoreDispatch().functions[130])(in, out, ghost, capPoints); }
-int qc_ses_shadows(const QcShadowIn* in, QcShadow* out, int capacity) { return reinterpret_cast<decltype(&qc_ses_shadows)>(nc::currentCoreDispatch().functions[131])(in, out, capacity); }
-int qc_ses_items(double now, double dt, QcItemSpin* items, int n) { return reinterpret_cast<decltype(&qc_ses_items)>(nc::currentCoreDispatch().functions[132])(now, dt, items, n); }
-int qc_ses_fx(const QcFxIn* in, QcFxCmd* out, int capacity) { return reinterpret_cast<decltype(&qc_ses_fx)>(nc::currentCoreDispatch().functions[133])(in, out, capacity); }
-int rc_version(void) { return reinterpret_cast<decltype(&rc_version)>(nc::currentCoreDispatch().functions[134])(); }
-const double* rc_batch_origins(void) { return reinterpret_cast<decltype(&rc_batch_origins)>(nc::currentCoreDispatch().functions[135])(); }
-const double* rc_batch_positions_local(void) { return reinterpret_cast<decltype(&rc_batch_positions_local)>(nc::currentCoreDispatch().functions[136])(); }
-void rc_reset(void) { return reinterpret_cast<decltype(&rc_reset)>(nc::currentCoreDispatch().functions[137])(); }
-void* rc_alloc(int bytes) { return reinterpret_cast<decltype(&rc_alloc)>(nc::currentCoreDispatch().functions[138])(bytes); }
-void rc_mark(void) { return reinterpret_cast<decltype(&rc_mark)>(nc::currentCoreDispatch().functions[139])(); }
-void rc_frame_begin(void) { return reinterpret_cast<decltype(&rc_frame_begin)>(nc::currentCoreDispatch().functions[140])(); }
-int rc_arena_used(void) { return reinterpret_cast<decltype(&rc_arena_used)>(nc::currentCoreDispatch().functions[141])(); }
-int rc_build_packet(const uint8_t* scene_input, int len) { return reinterpret_cast<decltype(&rc_build_packet)>(nc::currentCoreDispatch().functions[142])(scene_input, len); }
-const uint8_t* rc_packet_ptr(void) { return reinterpret_cast<decltype(&rc_packet_ptr)>(nc::currentCoreDispatch().functions[143])(); }
-int rc_packet_len(void) { return reinterpret_cast<decltype(&rc_packet_len)>(nc::currentCoreDispatch().functions[144])(); }
-int rc_layout(int what) { return reinterpret_cast<decltype(&rc_layout)>(nc::currentCoreDispatch().functions[145])(what); }
-const uint32_t* rc_shader_infos(const char* files, int files_len, int map_fx) { return reinterpret_cast<decltype(&rc_shader_infos)>(nc::currentCoreDispatch().functions[146])(files, files_len, map_fx); }
-int rc_build_batches_auto(const char* files, int files_len, int map_fx, const char* ents, int ents_len) { return reinterpret_cast<decltype(&rc_build_batches_auto)>(nc::currentCoreDispatch().functions[147])(files, files_len, map_fx, ents, ents_len); }
-int rc_world_scene_prepare(const char* files, int files_len, int map_fx, const double* sweeps, int n_sweeps) { return reinterpret_cast<decltype(&rc_world_scene_prepare)>(nc::currentCoreDispatch().functions[148])(files, files_len, map_fx, sweeps, n_sweeps); }
-int rc_frame_objects(const uint8_t* camera, double time, const uint8_t* poses, int n_poses, int include_static, uint32_t layer_mask, int root) { return reinterpret_cast<decltype(&rc_frame_objects)>(nc::currentCoreDispatch().functions[149])(camera, time, poses, n_poses, include_static, layer_mask, root); }
-int rc_scene_frame(const uint8_t* camera, uint32_t layer_mask, int root) { return reinterpret_cast<decltype(&rc_scene_frame)>(nc::currentCoreDispatch().functions[150])(camera, layer_mask, root); }
-const uint8_t* rc_frame_entries(void) { return reinterpret_cast<decltype(&rc_frame_entries)>(nc::currentCoreDispatch().functions[151])(); }
-int rc_frame_entry_count(void) { return reinterpret_cast<decltype(&rc_frame_entry_count)>(nc::currentCoreDispatch().functions[152])(); }
-int rc_frame_phase_count(int phase) { return reinterpret_cast<decltype(&rc_frame_phase_count)>(nc::currentCoreDispatch().functions[153])(phase); }
-const uint8_t* rc_frame_draw_blocks(void) { return reinterpret_cast<decltype(&rc_frame_draw_blocks)>(nc::currentCoreDispatch().functions[154])(); }
-int rc_pass_block(const uint8_t* camera) { return reinterpret_cast<decltype(&rc_pass_block)>(nc::currentCoreDispatch().functions[155])(camera); }
-const uint8_t* rc_pass_block_ptr(void) { return reinterpret_cast<decltype(&rc_pass_block_ptr)>(nc::currentCoreDispatch().functions[156])(); }
-int rc_mirror_camera(const double* in, uint8_t* out) { return reinterpret_cast<decltype(&rc_mirror_camera)>(nc::currentCoreDispatch().functions[157])(in, out); }
-int rc_portal_camera(const double* in, uint8_t* out) { return reinterpret_cast<decltype(&rc_portal_camera)>(nc::currentCoreDispatch().functions[158])(in, out); }
-int rc_mirror_aperture(const double* in, const double* pos, int count, double* out) { return reinterpret_cast<decltype(&rc_mirror_aperture)>(nc::currentCoreDispatch().functions[159])(in, pos, count, out); }
-int rc_minimap_camera(const double* in, uint8_t* out) { return reinterpret_cast<decltype(&rc_minimap_camera)>(nc::currentCoreDispatch().functions[160])(in, out); }
-int rc_minimap_live_camera(const struct QcMinimapOut* view, double playerY, double minY, uint8_t* out) { return reinterpret_cast<decltype(&rc_minimap_live_camera)>(nc::currentCoreDispatch().functions[161])(view, playerY, minY, out); }
-const float* rc_lights_block(void) { return reinterpret_cast<decltype(&rc_lights_block)>(nc::currentCoreDispatch().functions[162])(); }
-int rc_vulkan_attribute_count(void) { return reinterpret_cast<decltype(&rc_vulkan_attribute_count)>(nc::currentCoreDispatch().functions[163])(); }
-int rc_vulkan_attribute(int i, int what) { return reinterpret_cast<decltype(&rc_vulkan_attribute)>(nc::currentCoreDispatch().functions[164])(i, what); }
-const char* rc_vulkan_attribute_name(int i) { return reinterpret_cast<decltype(&rc_vulkan_attribute_name)>(nc::currentCoreDispatch().functions[165])(i); }
-int rc_world_set_fog(const uint8_t* volumes, int len, int count) { return reinterpret_cast<decltype(&rc_world_set_fog)>(nc::currentCoreDispatch().functions[166])(volumes, len, count); }
-int rc_model_parse_glb(const uint8_t* bytes, int len) { return reinterpret_cast<decltype(&rc_model_parse_glb)>(nc::currentCoreDispatch().functions[167])(bytes, len); }
-int rc_model_box(double width, double height, double depth) { return reinterpret_cast<decltype(&rc_model_box)>(nc::currentCoreDispatch().functions[168])(width, height, depth); }
-int rc_trigger_overlay(const char* fixes, int fixes_len, const char* name, int name_len, int vql, int runway) { return reinterpret_cast<decltype(&rc_trigger_overlay)>(nc::currentCoreDispatch().functions[169])(fixes, fixes_len, name, name_len, vql, runway); }
-const char* rc_trigger_styles(void) { return reinterpret_cast<decltype(&rc_trigger_styles)>(nc::currentCoreDispatch().functions[170])(); }
-int rc_trigger_order(int line) { return reinterpret_cast<decltype(&rc_trigger_order)>(nc::currentCoreDispatch().functions[171])(line); }
-const double* rc_runway_fog(void) { return reinterpret_cast<decltype(&rc_runway_fog)>(nc::currentCoreDispatch().functions[172])(); }
-int rc_runway_board(int index, RcRunwayBoard* out) { return reinterpret_cast<decltype(&rc_runway_board)>(nc::currentCoreDispatch().functions[173])(index, out); }
-int rc_runway_surface_flags(double x, double y, double z, int flags) { return reinterpret_cast<decltype(&rc_runway_surface_flags)>(nc::currentCoreDispatch().functions[174])(x, y, z, flags); }
-double rc_hook_model_z(void) { return reinterpret_cast<decltype(&rc_hook_model_z)>(nc::currentCoreDispatch().functions[175])(); }
-double* rc_hook_origin_buffer(void) { return reinterpret_cast<decltype(&rc_hook_origin_buffer)>(nc::currentCoreDispatch().functions[176])(); }
-void rc_hook_origin(int gunShown) { return reinterpret_cast<decltype(&rc_hook_origin)>(nc::currentCoreDispatch().functions[177])(gunShown); }
-void rc_hook_origin_rig(const double* gun7) { return reinterpret_cast<decltype(&rc_hook_origin_rig)>(nc::currentCoreDispatch().functions[178])(gun7); }
-const double* rc_camera_clips(void) { return reinterpret_cast<decltype(&rc_camera_clips)>(nc::currentCoreDispatch().functions[179])(); }
-int rc_camera_view(const double* eye, const double* quat, double* out) { return reinterpret_cast<decltype(&rc_camera_view)>(nc::currentCoreDispatch().functions[180])(eye, quat, out); }
-int rc_model_build(int kind) { return reinterpret_cast<decltype(&rc_model_build)>(nc::currentCoreDispatch().functions[181])(kind); }
-int rc_pickup_visual(int index, RcPickupVisual* out) { return reinterpret_cast<decltype(&rc_pickup_visual)>(nc::currentCoreDispatch().functions[182])(index, out); }
-int rc_view_gun(int weapon, int fileUnavailable, RcViewGunChoice* out) { return reinterpret_cast<decltype(&rc_view_gun)>(nc::currentCoreDispatch().functions[183])(weapon, fileUnavailable, out); }
-int rc_view_gun_v2(int weapon, int fileUnavailable, RcViewGunChoiceV2* out) { return reinterpret_cast<decltype(&rc_view_gun_v2)>(nc::currentCoreDispatch().functions[184])(weapon, fileUnavailable, out); }
-int rc_view_weapon_visual(int index, RcViewWeaponVisual* out) { return reinterpret_cast<decltype(&rc_view_weapon_visual)>(nc::currentCoreDispatch().functions[185])(index, out); }
-int rc_hook_cable(double fx, double fy, double fz, double tx, double ty, double tz, double time, int attached) { return reinterpret_cast<decltype(&rc_hook_cable)>(nc::currentCoreDispatch().functions[186])(fx, fy, fz, tx, ty, tz, time, attached); }
-const float* rc_hook_cable_links(void) { return reinterpret_cast<decltype(&rc_hook_cable_links)>(nc::currentCoreDispatch().functions[187])(); }
-const double* rc_hook_cable_head(void) { return reinterpret_cast<decltype(&rc_hook_cable_head)>(nc::currentCoreDispatch().functions[188])(); }
-const double* rc_webhand_pose(double kick) { return reinterpret_cast<decltype(&rc_webhand_pose)>(nc::currentCoreDispatch().functions[189])(kick); }
-const double* rc_viewgun_place(double drawGun, double gunX, double gunY, double gunZ, double walkBob, double lower, double bob, double kick) { return reinterpret_cast<decltype(&rc_viewgun_place)>(nc::currentCoreDispatch().functions[190])(drawGun, gunX, gunY, gunZ, walkBob, lower, bob, kick); }
-double* rc_fit_bounds(void) { return reinterpret_cast<decltype(&rc_fit_bounds)>(nc::currentCoreDispatch().functions[191])(); }
-const double* rc_fit_weapon(int kind) { return reinterpret_cast<decltype(&rc_fit_weapon)>(nc::currentCoreDispatch().functions[192])(kind); }
-double rc_fit_turn(void) { return reinterpret_cast<decltype(&rc_fit_turn)>(nc::currentCoreDispatch().functions[193])(); }
-const double* rc_fit_standard(double scale) { return reinterpret_cast<decltype(&rc_fit_standard)>(nc::currentCoreDispatch().functions[194])(scale); }
-const double* rc_splash_pose(double ox, double oy, double oz, double nx, double ny, double nz, int hasNormal, double age, double qx, double qy, double qz, double qw) { return reinterpret_cast<decltype(&rc_splash_pose)>(nc::currentCoreDispatch().functions[195])(ox, oy, oz, nx, ny, nz, hasNormal, age, qx, qy, qz, qw); }
-const double* rc_orient_unit(double fx, double fy, double fz, double tx, double ty, double tz) { return reinterpret_cast<decltype(&rc_orient_unit)>(nc::currentCoreDispatch().functions[196])(fx, fy, fz, tx, ty, tz); }
-double rc_gauntlet_spin(double dt, int attacking) { return reinterpret_cast<decltype(&rc_gauntlet_spin)>(nc::currentCoreDispatch().functions[197])(dt, attacking); }
-void rc_gun_rotors(double dt, int weapon, int firing, int attackHeld) { return reinterpret_cast<decltype(&rc_gun_rotors)>(nc::currentCoreDispatch().functions[198])(dt, weapon, firing, attackHeld); }
-double rc_gun_rotor_angle(int which) { return reinterpret_cast<decltype(&rc_gun_rotor_angle)>(nc::currentCoreDispatch().functions[199])(which); }
-double rc_mg_spin(double dt, int firing) { return reinterpret_cast<decltype(&rc_mg_spin)>(nc::currentCoreDispatch().functions[200])(dt, firing); }
-int rc_beam_build(double fx, double fy, double fz, double tx, double ty, double tz) { return reinterpret_cast<decltype(&rc_beam_build)>(nc::currentCoreDispatch().functions[201])(fx, fy, fz, tx, ty, tz); }
-int rc_ghost_path(const double* samples, int n) { return reinterpret_cast<decltype(&rc_ghost_path)>(nc::currentCoreDispatch().functions[202])(samples, n); }
-const float* rc_ghost_path_fwd(void) { return reinterpret_cast<decltype(&rc_ghost_path_fwd)>(nc::currentCoreDispatch().functions[203])(); }
-const float* rc_ghost_path_rev(void) { return reinterpret_cast<decltype(&rc_ghost_path_rev)>(nc::currentCoreDispatch().functions[204])(); }
-const int* rc_ghost_path_before(void) { return reinterpret_cast<decltype(&rc_ghost_path_before)>(nc::currentCoreDispatch().functions[205])(); }
-int rc_clips_load(const double* data, int n) { return reinterpret_cast<decltype(&rc_clips_load)>(nc::currentCoreDispatch().functions[206])(data, n); }
-int rc_clips_reset(void) { return reinterpret_cast<decltype(&rc_clips_reset)>(nc::currentCoreDispatch().functions[207])(); }
-void rc_clips_fired(void) { return reinterpret_cast<decltype(&rc_clips_fired)>(nc::currentCoreDispatch().functions[208])(); }
-void rc_clips_emptied(void) { return reinterpret_cast<decltype(&rc_clips_emptied)>(nc::currentCoreDispatch().functions[209])(); }
-int rc_clips_update(double delta, int attacking) { return reinterpret_cast<decltype(&rc_clips_update)>(nc::currentCoreDispatch().functions[210])(delta, attacking); }
-const double* rc_clips_out(void) { return reinterpret_cast<decltype(&rc_clips_out)>(nc::currentCoreDispatch().functions[211])(); }
-const double* rc_model_bounds(double turn) { return reinterpret_cast<decltype(&rc_model_bounds)>(nc::currentCoreDispatch().functions[212])(turn); }
-int rc_model_avatar_surface(void) { return reinterpret_cast<decltype(&rc_model_avatar_surface)>(nc::currentCoreDispatch().functions[213])(); }
-const uint8_t* rc_model_ptr(void) { return reinterpret_cast<decltype(&rc_model_ptr)>(nc::currentCoreDispatch().functions[214])(); }
-const char* rc_model_error(void) { return reinterpret_cast<decltype(&rc_model_error)>(nc::currentCoreDispatch().functions[215])(); }
-int rc_world_set_vulkan(int on) { return reinterpret_cast<decltype(&rc_world_set_vulkan)>(nc::currentCoreDispatch().functions[216])(on); }
-void rc_world_scene_reset(void) { return reinterpret_cast<decltype(&rc_world_scene_reset)>(nc::currentCoreDispatch().functions[217])(); }
-int rc_world_frame(const uint8_t* camera, double time, const uint8_t* poses, int n_poses, int include_static) { return reinterpret_cast<decltype(&rc_world_frame)>(nc::currentCoreDispatch().functions[218])(camera, time, poses, n_poses, include_static); }
-int rc_stage_prepare(void) { return reinterpret_cast<decltype(&rc_stage_prepare)>(nc::currentCoreDispatch().functions[219])(); }
-int rc_stage_count(void) { return reinterpret_cast<decltype(&rc_stage_count)>(nc::currentCoreDispatch().functions[220])(); }
-const uint32_t* rc_stage_offsets(void) { return reinterpret_cast<decltype(&rc_stage_offsets)>(nc::currentCoreDispatch().functions[221])(); }
-const double* rc_stage_frames(double time) { return reinterpret_cast<decltype(&rc_stage_frames)>(nc::currentCoreDispatch().functions[222])(time); }
-int rc_world_load(const uint8_t* world_input, int len) { return reinterpret_cast<decltype(&rc_world_load)>(nc::currentCoreDispatch().functions[223])(world_input, len); }
-int rc_world_cull(int cluster, const double* view_proj, uint8_t* pvs_out, uint8_t* vis_out) { return reinterpret_cast<decltype(&rc_world_cull)>(nc::currentCoreDispatch().functions[224])(cluster, view_proj, pvs_out, vis_out); }
-int rc_view_cull(int cluster, const double* view_proj, uint32_t flags, int skip, const double* spheres, uint8_t* pvs_out, uint8_t* vis_out) { return reinterpret_cast<decltype(&rc_view_cull)>(nc::currentCoreDispatch().functions[225])(cluster, view_proj, flags, skip, spheres, pvs_out, vis_out); }
-int rc_view_passes(int n, const double* coverage, uint8_t* drawn) { return reinterpret_cast<decltype(&rc_view_passes)>(nc::currentCoreDispatch().functions[226])(n, coverage, drawn); }
-int rc_plan_begin(void) { return reinterpret_cast<decltype(&rc_plan_begin)>(nc::currentCoreDispatch().functions[227])(); }
-int rc_plan_surface(const uint8_t* in, const double* pos, int count) { return reinterpret_cast<decltype(&rc_plan_surface)>(nc::currentCoreDispatch().functions[228])(in, pos, count); }
-uint8_t* rc_plan_live(void) { return reinterpret_cast<decltype(&rc_plan_live)>(nc::currentCoreDispatch().functions[229])(); }
-uint8_t* rc_plan_drawn(void) { return reinterpret_cast<decltype(&rc_plan_drawn)>(nc::currentCoreDispatch().functions[230])(); }
-uint8_t* rc_plan_in(void) { return reinterpret_cast<decltype(&rc_plan_in)>(nc::currentCoreDispatch().functions[231])(); }
-int rc_plan_run(const uint8_t* main_vis, const double* spheres) { return reinterpret_cast<decltype(&rc_plan_run)>(nc::currentCoreDispatch().functions[232])(main_vis, spheres); }
-const uint8_t* rc_plan_passes(void) { return reinterpret_cast<decltype(&rc_plan_passes)>(nc::currentCoreDispatch().functions[233])(); }
-const uint8_t* rc_plan_vis(void) { return reinterpret_cast<decltype(&rc_plan_vis)>(nc::currentCoreDispatch().functions[234])(); }
-int rc_plan_sizeof(int what) { return reinterpret_cast<decltype(&rc_plan_sizeof)>(nc::currentCoreDispatch().functions[235])(what); }
-int rc_plan_pass_frame(int pass, double time, const uint8_t* poses, int n_poses, int include_static, int root) { return reinterpret_cast<decltype(&rc_plan_pass_frame)>(nc::currentCoreDispatch().functions[236])(pass, time, poses, n_poses, include_static, root); }
-int rc_plan_surface_count(void) { return reinterpret_cast<decltype(&rc_plan_surface_count)>(nc::currentCoreDispatch().functions[237])(); }
-int rc_plan_surface_batch(int id) { return reinterpret_cast<decltype(&rc_plan_surface_batch)>(nc::currentCoreDispatch().functions[238])(id); }
-const uint8_t* rc_plan_surface_in(int id) { return reinterpret_cast<decltype(&rc_plan_surface_in)>(nc::currentCoreDispatch().functions[239])(id); }
-void rc_plan_poses(const uint8_t* poses, int n) { return reinterpret_cast<decltype(&rc_plan_poses)>(nc::currentCoreDispatch().functions[240])(poses, n); }
-void rc_world_set_sorted(int on) { return reinterpret_cast<decltype(&rc_world_set_sorted)>(nc::currentCoreDispatch().functions[241])(on); }
-int rc_world_split_instance(int split) { return reinterpret_cast<decltype(&rc_world_split_instance)>(nc::currentCoreDispatch().functions[242])(split); }
-int rc_world_instance_count(void) { return reinterpret_cast<decltype(&rc_world_instance_count)>(nc::currentCoreDispatch().functions[243])(); }
-int rc_world_batch_instance(int batch) { return reinterpret_cast<decltype(&rc_world_batch_instance)>(nc::currentCoreDispatch().functions[244])(batch); }
-int rc_tessellate(void) { return reinterpret_cast<decltype(&rc_tessellate)>(nc::currentCoreDispatch().functions[245])(); }
-int rc_surf_count(void) { return reinterpret_cast<decltype(&rc_surf_count)>(nc::currentCoreDispatch().functions[246])(); }
-const int32_t* rc_surf_records(void) { return reinterpret_cast<decltype(&rc_surf_records)>(nc::currentCoreDispatch().functions[247])(); }
-int rc_surf_vertex_count(void) { return reinterpret_cast<decltype(&rc_surf_vertex_count)>(nc::currentCoreDispatch().functions[248])(); }
-const double* rc_surf_vertices(void) { return reinterpret_cast<decltype(&rc_surf_vertices)>(nc::currentCoreDispatch().functions[249])(); }
-int rc_surf_index_count(void) { return reinterpret_cast<decltype(&rc_surf_index_count)>(nc::currentCoreDispatch().functions[250])(); }
-const int32_t* rc_surf_indices(void) { return reinterpret_cast<decltype(&rc_surf_indices)>(nc::currentCoreDispatch().functions[251])(); }
-int rc_build_batches(const uint8_t* input, int len) { return reinterpret_cast<decltype(&rc_build_batches)>(nc::currentCoreDispatch().functions[252])(input, len); }
-int rc_batch_count(void) { return reinterpret_cast<decltype(&rc_batch_count)>(nc::currentCoreDispatch().functions[253])(); }
-const int32_t* rc_batch_records(void) { return reinterpret_cast<decltype(&rc_batch_records)>(nc::currentCoreDispatch().functions[254])(); }
-const char* rc_batch_keys(void) { return reinterpret_cast<decltype(&rc_batch_keys)>(nc::currentCoreDispatch().functions[255])(); }
-const double* rc_batch_vertices(void) { return reinterpret_cast<decltype(&rc_batch_vertices)>(nc::currentCoreDispatch().functions[256])(); }
-const int32_t* rc_batch_indices(void) { return reinterpret_cast<decltype(&rc_batch_indices)>(nc::currentCoreDispatch().functions[257])(); }
-const int32_t* rc_batch_clusters(void) { return reinterpret_cast<decltype(&rc_batch_clusters)>(nc::currentCoreDispatch().functions[258])(); }
-int rc_batch_split_count(void) { return reinterpret_cast<decltype(&rc_batch_split_count)>(nc::currentCoreDispatch().functions[259])(); }
-const int32_t* rc_batch_splits(void) { return reinterpret_cast<decltype(&rc_batch_splits)>(nc::currentCoreDispatch().functions[260])(); }
-int rc_batch_sizes(int what) { return reinterpret_cast<decltype(&rc_batch_sizes)>(nc::currentCoreDispatch().functions[261])(what); }
-int rc_merge_batches(void) { return reinterpret_cast<decltype(&rc_merge_batches)>(nc::currentCoreDispatch().functions[262])(); }
-int rc_page_count(void) { return reinterpret_cast<decltype(&rc_page_count)>(nc::currentCoreDispatch().functions[263])(); }
-int rc_page_width(int page) { return reinterpret_cast<decltype(&rc_page_width)>(nc::currentCoreDispatch().functions[264])(page); }
-int rc_page_height(int page) { return reinterpret_cast<decltype(&rc_page_height)>(nc::currentCoreDispatch().functions[265])(page); }
-const uint8_t* rc_page_data(int page) { return reinterpret_cast<decltype(&rc_page_data)>(nc::currentCoreDispatch().functions[266])(page); }
-int rc_face_cluster_count(int face) { return reinterpret_cast<decltype(&rc_face_cluster_count)>(nc::currentCoreDispatch().functions[267])(face); }
-const int32_t* rc_face_clusters(int face) { return reinterpret_cast<decltype(&rc_face_clusters)>(nc::currentCoreDispatch().functions[268])(face); }
-int rc_parse_scripts(const char* text, int len) { return reinterpret_cast<decltype(&rc_parse_scripts)>(nc::currentCoreDispatch().functions[269])(text, len); }
-int rc_map_shader_source(const char* text, int len, int tier) { return reinterpret_cast<decltype(&rc_map_shader_source)>(nc::currentCoreDispatch().functions[270])(text, len, tier); }
-int rc_map_shader_fixes(const char* json, int len, const char* name, int name_len) { return reinterpret_cast<decltype(&rc_map_shader_fixes)>(nc::currentCoreDispatch().functions[271])(json, len, name, name_len); }
-int rc_map_fog(int cap) { return reinterpret_cast<decltype(&rc_map_fog)>(nc::currentCoreDispatch().functions[272])(cap); }
-int rc_picmip_rgba(uint8_t* pixels, int len, int32_t* size, int levels) { return reinterpret_cast<decltype(&rc_picmip_rgba)>(nc::currentCoreDispatch().functions[273])(pixels, len, size, levels); }
-int rc_shader_count(void) { return reinterpret_cast<decltype(&rc_shader_count)>(nc::currentCoreDispatch().functions[274])(); }
-int rc_serialize_shaders(void) { return reinterpret_cast<decltype(&rc_serialize_shaders)>(nc::currentCoreDispatch().functions[275])(); }
-int rc_serialize_decisions(const char* files, int files_len) { return reinterpret_cast<decltype(&rc_serialize_decisions)>(nc::currentCoreDispatch().functions[276])(files, files_len); }
-int rc_split_blocks(const char* text, int len) { return reinterpret_cast<decltype(&rc_split_blocks)>(nc::currentCoreDispatch().functions[277])(text, len); }
-const uint8_t* rc_out_ptr(void) { return reinterpret_cast<decltype(&rc_out_ptr)>(nc::currentCoreDispatch().functions[278])(); }
-int rc_out_len(void) { return reinterpret_cast<decltype(&rc_out_len)>(nc::currentCoreDispatch().functions[279])(); }
-int rc_sort(const double* keys, int n, int transparent, int* order) { return reinterpret_cast<decltype(&rc_sort)>(nc::currentCoreDispatch().functions[280])(keys, n, transparent, order); }
-int rc_sort_cap(void) { return reinterpret_cast<decltype(&rc_sort_cap)>(nc::currentCoreDispatch().functions[281])(); }
-double* rc_sort_keys(void) { return reinterpret_cast<decltype(&rc_sort_keys)>(nc::currentCoreDispatch().functions[282])(); }
-int* rc_sort_order(void) { return reinterpret_cast<decltype(&rc_sort_order)>(nc::currentCoreDispatch().functions[283])(); }
-int rc_scene_cap(void) { return reinterpret_cast<decltype(&rc_scene_cap)>(nc::currentCoreDispatch().functions[284])(); }
-int rc_scene_material_cap(void) { return reinterpret_cast<decltype(&rc_scene_material_cap)>(nc::currentCoreDispatch().functions[285])(); }
-void rc_scene_reset(void) { return reinterpret_cast<decltype(&rc_scene_reset)>(nc::currentCoreDispatch().functions[286])(); }
-int rc_scene_create(void) { return reinterpret_cast<decltype(&rc_scene_create)>(nc::currentCoreDispatch().functions[287])(); }
-void rc_scene_destroy(int node) { return reinterpret_cast<decltype(&rc_scene_destroy)>(nc::currentCoreDispatch().functions[288])(node); }
-int rc_scene_high_water(void) { return reinterpret_cast<decltype(&rc_scene_high_water)>(nc::currentCoreDispatch().functions[289])(); }
-void* rc_scene_array(int what) { return reinterpret_cast<decltype(&rc_scene_array)>(nc::currentCoreDispatch().functions[290])(what); }
-void rc_scene_update(void) { return reinterpret_cast<decltype(&rc_scene_update)>(nc::currentCoreDispatch().functions[291])(); }
-int rc_scene_select(uint32_t layer_mask, int root) { return reinterpret_cast<decltype(&rc_scene_select)>(nc::currentCoreDispatch().functions[292])(layer_mask, root); }
-const int32_t* rc_scene_list(int which) { return reinterpret_cast<decltype(&rc_scene_list)>(nc::currentCoreDispatch().functions[293])(which); }
-int rc_scene_list_count(int which) { return reinterpret_cast<decltype(&rc_scene_list_count)>(nc::currentCoreDispatch().functions[294])(which); }
-const char* rc_vulkan_error(void) { return reinterpret_cast<decltype(&rc_vulkan_error)>(nc::currentCoreDispatch().functions[295])(); }
-int rc_variant_build(int family, uint32_t key) { return reinterpret_cast<decltype(&rc_variant_build)>(nc::currentCoreDispatch().functions[296])(family, key); }
-int rc_variant_key(int family, uint32_t facts, int num_dir, int num_hemi, int fog_mode) { return reinterpret_cast<decltype(&rc_variant_key)>(nc::currentCoreDispatch().functions[297])(family, facts, num_dir, num_hemi, fog_mode); }
-const uint8_t* rc_variant_ptr(void) { return reinterpret_cast<decltype(&rc_variant_ptr)>(nc::currentCoreDispatch().functions[298])(); }
-int rc_variant_const_count(void) { return reinterpret_cast<decltype(&rc_variant_const_count)>(nc::currentCoreDispatch().functions[299])(); }
-const char* rc_variant_const_name(int i) { return reinterpret_cast<decltype(&rc_variant_const_name)>(nc::currentCoreDispatch().functions[300])(i); }
-uint32_t rc_variant_const_value(int i) { return reinterpret_cast<decltype(&rc_variant_const_value)>(nc::currentCoreDispatch().functions[301])(i); }
-double* rc_lights_in(void) { return reinterpret_cast<decltype(&rc_lights_in)>(nc::currentCoreDispatch().functions[302])(); }
-double* rc_lights_view(void) { return reinterpret_cast<decltype(&rc_lights_view)>(nc::currentCoreDispatch().functions[303])(); }
-int rc_lights_pack(int n) { return reinterpret_cast<decltype(&rc_lights_pack)>(nc::currentCoreDispatch().functions[304])(n); }
-const float* rc_viewgun_lights(double eye_x, double eye_y, double eye_z, int use_grid) { return reinterpret_cast<decltype(&rc_viewgun_lights)>(nc::currentCoreDispatch().functions[305])(eye_x, eye_y, eye_z, use_grid); }
-const double* rc_lights_out(int which) { return reinterpret_cast<decltype(&rc_lights_out)>(nc::currentCoreDispatch().functions[306])(which); }
-int rc_lights_info(int what) { return reinterpret_cast<decltype(&rc_lights_info)>(nc::currentCoreDispatch().functions[307])(what); }
-const uint8_t* rc_frame_states(void) { return reinterpret_cast<decltype(&rc_frame_states)>(nc::currentCoreDispatch().functions[308])(); }
-int rc_object_state_size(void) { return reinterpret_cast<decltype(&rc_object_state_size)>(nc::currentCoreDispatch().functions[309])(); }
-int rc_object_state_fact_count(void) { return reinterpret_cast<decltype(&rc_object_state_fact_count)>(nc::currentCoreDispatch().functions[310])(); }
-const char* rc_object_state_fact_name(int i) { return reinterpret_cast<decltype(&rc_object_state_fact_name)>(nc::currentCoreDispatch().functions[311])(i); }
-double* rc_object_state_facts(void) { return reinterpret_cast<decltype(&rc_object_state_facts)>(nc::currentCoreDispatch().functions[312])(); }
-const uint8_t* rc_object_state_derive(void) { return reinterpret_cast<decltype(&rc_object_state_derive)>(nc::currentCoreDispatch().functions[313])(); }
-int rc_scene_material_set(int material_class) { return reinterpret_cast<decltype(&rc_scene_material_set)>(nc::currentCoreDispatch().functions[314])(material_class); }
-const uint8_t* rc_scene_material_state(int material_class) { return reinterpret_cast<decltype(&rc_scene_material_state)>(nc::currentCoreDispatch().functions[315])(material_class); }
-int rc_sort_run(int n, int transparent) { return reinterpret_cast<decltype(&rc_sort_run)>(nc::currentCoreDispatch().functions[316])(n, transparent); }
-void rc_predict_run(const double* steps, int n, double* out) { return reinterpret_cast<decltype(&rc_predict_run)>(nc::currentCoreDispatch().functions[317])(steps, n, out); }
-double rc_fog_ray(const double* planes, int n, const double* start, const double* end) { return reinterpret_cast<decltype(&rc_fog_ray)>(nc::currentCoreDispatch().functions[318])(planes, n, start, end); }
-int rc_bsp_load(const uint8_t* bytes, int len) { return reinterpret_cast<decltype(&rc_bsp_load)>(nc::currentCoreDispatch().functions[319])(bytes, len); }
-int rc_bsp_leafs(void) { return reinterpret_cast<decltype(&rc_bsp_leafs)>(nc::currentCoreDispatch().functions[320])(); }
-int rc_vis_clusters(void) { return reinterpret_cast<decltype(&rc_vis_clusters)>(nc::currentCoreDispatch().functions[321])(); }
-int rc_point_cluster(double x, double y, double z) { return reinterpret_cast<decltype(&rc_point_cluster)>(nc::currentCoreDispatch().functions[322])(x, y, z); }
-int rc_clusters_in_box(const double* mn, const double* mx, uint8_t* found) { return reinterpret_cast<decltype(&rc_clusters_in_box)>(nc::currentCoreDispatch().functions[323])(mn, mx, found); }
-int rc_cluster_visible(int from, int to) { return reinterpret_cast<decltype(&rc_cluster_visible)>(nc::currentCoreDispatch().functions[324])(from, to); }
-void text_init(void) { return reinterpret_cast<decltype(&text_init)>(nc::currentCoreDispatch().functions[325])(); }
-int text_add_font(const uint8_t* data, uint32_t len) { return reinterpret_cast<decltype(&text_add_font)>(nc::currentCoreDispatch().functions[326])(data, len); }
-int text_set_ui_scale(float scale) { return reinterpret_cast<decltype(&text_set_ui_scale)>(nc::currentCoreDispatch().functions[327])(scale); }
-int text_add_size(uint32_t px) { return reinterpret_cast<decltype(&text_add_size)>(nc::currentCoreDispatch().functions[328])(px); }
-void text_frame_begin(uint32_t raster_budget) { return reinterpret_cast<decltype(&text_frame_begin)>(nc::currentCoreDispatch().functions[329])(raster_budget); }
-int text_shape(const uint8_t* utf8, uint32_t len, uint32_t size_id, uint32_t flags) { return reinterpret_cast<decltype(&text_shape)>(nc::currentCoreDispatch().functions[330])(utf8, len, size_id, flags); }
-int32_t text_line_width26(int line) { return reinterpret_cast<decltype(&text_line_width26)>(nc::currentCoreDispatch().functions[331])(line); }
-uint32_t text_resolve(int line) { return reinterpret_cast<decltype(&text_resolve)>(nc::currentCoreDispatch().functions[332])(line); }
-const void* text_resolved(void) { return reinterpret_cast<decltype(&text_resolved)>(nc::currentCoreDispatch().functions[333])(); }
-uint32_t text_resolved_flags(void) { return reinterpret_cast<decltype(&text_resolved_flags)>(nc::currentCoreDispatch().functions[334])(); }
-const void* text_glyph_def(uint32_t slot) { return reinterpret_cast<decltype(&text_glyph_def)>(nc::currentCoreDispatch().functions[335])(slot); }
-const uint8_t* text_atlas_page(uint32_t size_id) { return reinterpret_cast<decltype(&text_atlas_page)>(nc::currentCoreDispatch().functions[336])(size_id); }
-uint32_t text_atlas_size(void) { return reinterpret_cast<decltype(&text_atlas_size)>(nc::currentCoreDispatch().functions[337])(); }
-const uint32_t* text_take_dirty(uint32_t size_id) { return reinterpret_cast<decltype(&text_take_dirty)>(nc::currentCoreDispatch().functions[338])(size_id); }
-uint32_t text_stat(int which) { return reinterpret_cast<decltype(&text_stat)>(nc::currentCoreDispatch().functions[339])(which); }
-void text_hud_init(void) { return reinterpret_cast<decltype(&text_hud_init)>(nc::currentCoreDispatch().functions[340])(); }
-void text_hud_reset(void) { return reinterpret_cast<decltype(&text_hud_reset)>(nc::currentCoreDispatch().functions[341])(); }
-void text_reset_hud(void) { return reinterpret_cast<decltype(&text_reset_hud)>(nc::currentCoreDispatch().functions[342])(); }
-void text_hud_begin(uint32_t fb_width, uint32_t fb_height) { return reinterpret_cast<decltype(&text_hud_begin)>(nc::currentCoreDispatch().functions[343])(fb_width, fb_height); }
-void text_hud_rect(uint32_t layer, float x, float y, float w, float h, uint32_t rgba) { return reinterpret_cast<decltype(&text_hud_rect)>(nc::currentCoreDispatch().functions[344])(layer, x, y, w, h, rgba); }
-uint32_t text_hud_text(uint32_t layer, float x, float y, uint32_t rgba, const uint8_t* utf8, uint32_t len, uint32_t size_id, uint32_t flags) { return reinterpret_cast<decltype(&text_hud_text)>(nc::currentCoreDispatch().functions[345])(layer, x, y, rgba, utf8, len, size_id, flags); }
-uint32_t text_hud_finish(void) { return reinterpret_cast<decltype(&text_hud_finish)>(nc::currentCoreDispatch().functions[346])(); }
-const uint8_t* text_hud_out(void) { return reinterpret_cast<decltype(&text_hud_out)>(nc::currentCoreDispatch().functions[347])(); }
-int32_t text_measure26(const uint8_t* utf8, uint32_t len, uint32_t size_id, uint32_t flags) { return reinterpret_cast<decltype(&text_measure26)>(nc::currentCoreDispatch().functions[348])(utf8, len, size_id, flags); }
-uint32_t text_size_for_px(uint32_t px) { return reinterpret_cast<decltype(&text_size_for_px)>(nc::currentCoreDispatch().functions[349])(px); }
-uint32_t text_hud_text_ql(uint32_t layer, float x, float y, uint32_t rgba, const uint8_t* utf8, uint32_t len, uint32_t size_id, uint32_t flags) { return reinterpret_cast<decltype(&text_hud_text_ql)>(nc::currentCoreDispatch().functions[350])(layer, x, y, rgba, utf8, len, size_id, flags); }
-uint32_t text_plate_bake(const uint8_t* name, uint32_t name_len, const uint8_t* sub, uint32_t sub_len) { return reinterpret_cast<decltype(&text_plate_bake)>(nc::currentCoreDispatch().functions[351])(name, name_len, sub, sub_len); }
-uint32_t text_plate_bake_color(const uint8_t* name, uint32_t name_len, const uint8_t* sub, uint32_t sub_len, uint32_t rgba) { return reinterpret_cast<decltype(&text_plate_bake_color)>(nc::currentCoreDispatch().functions[352])(name, name_len, sub, sub_len, rgba); }
-const uint8_t* text_plate_pixels(void) { return reinterpret_cast<decltype(&text_plate_pixels)>(nc::currentCoreDispatch().functions[353])(); }
-uint32_t text_board_bake(const uint8_t* text, uint32_t len, uint32_t rgba) { return reinterpret_cast<decltype(&text_board_bake)>(nc::currentCoreDispatch().functions[354])(text, len, rgba); }
-const uint8_t* text_board_pixels(void) { return reinterpret_cast<decltype(&text_board_pixels)>(nc::currentCoreDispatch().functions[355])(); }
-uint32_t text_hud_text_wrapped(uint32_t layer, float x, float y, uint32_t rgba, const uint8_t* utf8, uint32_t len, uint32_t size_id, uint32_t flags, uint32_t max_width_px, uint32_t max_lines) { return reinterpret_cast<decltype(&text_hud_text_wrapped)>(nc::currentCoreDispatch().functions[356])(layer, x, y, rgba, utf8, len, size_id, flags, max_width_px, max_lines); }
-void text_hud_timer_status(const uint8_t* utf8, uint32_t len) { return reinterpret_cast<decltype(&text_hud_timer_status)>(nc::currentCoreDispatch().functions[357])(utf8, len); }
-uint32_t text_hud_produce(const TextHudState* state) { return reinterpret_cast<decltype(&text_hud_produce)>(nc::currentCoreDispatch().functions[358])(state); }
-uint32_t text_hud_speedometer(const TextSpeedState* state) { return reinterpret_cast<decltype(&text_hud_speedometer)>(nc::currentCoreDispatch().functions[359])(state); }
-uint32_t text_hud_fps(uint32_t fb_width, uint32_t fb_height, int32_t fps, float x, float y, float scale, uint32_t hidden) { return reinterpret_cast<decltype(&text_hud_fps)>(nc::currentCoreDispatch().functions[360])(fb_width, fb_height, fps, x, y, scale, hidden); }
-void text_hud_layout_begin(void) { return reinterpret_cast<decltype(&text_hud_layout_begin)>(nc::currentCoreDispatch().functions[361])(); }
-uint32_t text_hud_layout_set(const uint8_t* name, uint32_t len, double value) { return reinterpret_cast<decltype(&text_hud_layout_set)>(nc::currentCoreDispatch().functions[362])(name, len, value); }
-void text_hud_chat_layout(TextChatLayout* out) { return reinterpret_cast<decltype(&text_hud_chat_layout)>(nc::currentCoreDispatch().functions[363])(out); }
-void text_hud_layout_view(uint32_t speedo_style, uint32_t player_hud_visible) { return reinterpret_cast<decltype(&text_hud_layout_view)>(nc::currentCoreDispatch().functions[364])(speedo_style, player_hud_visible); }
-void text_hud_set_weapon_table(const uint32_t* rgba, const int32_t* lowAmmo, uint32_t count) { return reinterpret_cast<decltype(&text_hud_set_weapon_table)>(nc::currentCoreDispatch().functions[365])(rgba, lowAmmo, count); }
-void text_hud_set_powerup_table(const uint32_t* rgba, const uint32_t* icon, uint32_t count, const uint8_t* labels, const uint32_t* labelLen) { return reinterpret_cast<decltype(&text_hud_set_powerup_table)>(nc::currentCoreDispatch().functions[366])(rgba, icon, count, labels, labelLen); }
-void* text_hud_layout_addr(void) { return reinterpret_cast<decltype(&text_hud_layout_addr)>(nc::currentCoreDispatch().functions[367])(); }
-void* text_hud_frame_addr(void) { return reinterpret_cast<decltype(&text_hud_frame_addr)>(nc::currentCoreDispatch().functions[368])(); }
-uint32_t text_hud_frame_go(void) { return reinterpret_cast<decltype(&text_hud_frame_go)>(nc::currentCoreDispatch().functions[369])(); }
-uint32_t text_hud_chat(float left, float bottom, uint32_t width_px, uint32_t height_px, uint32_t size_id, uint32_t rgba, const uint8_t* utf8, uint32_t len, uint32_t scroll_lines, uint32_t style) { return reinterpret_cast<decltype(&text_hud_chat)>(nc::currentCoreDispatch().functions[370])(left, bottom, width_px, height_px, size_id, rgba, utf8, len, scroll_lines, style); }
-int32_t text_hud_input(uint32_t layer, float left, float baseline, uint32_t width_px, uint32_t size_id, uint32_t rgba, const uint8_t* utf8, uint32_t len, uint32_t caret_byte, uint32_t blink_on, uint32_t style) { return reinterpret_cast<decltype(&text_hud_input)>(nc::currentCoreDispatch().functions[371])(layer, left, baseline, width_px, size_id, rgba, utf8, len, caret_byte, blink_on, style); }
-uint32_t text_wrap_lines(const uint8_t* utf8, uint32_t len, uint32_t size_id, uint32_t flags, uint32_t max_width_px, uint32_t max_lines) { return reinterpret_cast<decltype(&text_wrap_lines)>(nc::currentCoreDispatch().functions[372])(utf8, len, size_id, flags, max_width_px, max_lines); }
-uint32_t text_hud_lines(uint32_t layer, float ax, float ay, uint32_t h_align, uint32_t v_align, uint32_t size_id, uint32_t rgba, uint32_t shadow, int32_t line_gap, const uint8_t* utf8, uint32_t len, uint32_t style) { return reinterpret_cast<decltype(&text_hud_lines)>(nc::currentCoreDispatch().functions[373])(layer, ax, ay, h_align, v_align, size_id, rgba, shadow, line_gap, utf8, len, style); }
-uint32_t text_hud_weapon_bar(const TextWeaponBar* bar, const TextWeaponItem* items) { return reinterpret_cast<decltype(&text_hud_weapon_bar)>(nc::currentCoreDispatch().functions[374])(bar, items); }
-uint32_t text_hud_powerups(const TextPowerups* p, const TextPowerup* items, const uint8_t* labels) { return reinterpret_cast<decltype(&text_hud_powerups)>(nc::currentCoreDispatch().functions[375])(p, items, labels); }
-void text_hud_set_oled(uint32_t rows, uint32_t widgets) { return reinterpret_cast<decltype(&text_hud_set_oled)>(nc::currentCoreDispatch().functions[376])(rows, widgets); }
-void text_hud_alpha_begin(uint32_t alpha255) { return reinterpret_cast<decltype(&text_hud_alpha_begin)>(nc::currentCoreDispatch().functions[377])(alpha255); }
-void text_hud_alpha_end(void) { return reinterpret_cast<decltype(&text_hud_alpha_end)>(nc::currentCoreDispatch().functions[378])(); }
-int text_add_style_font(uint32_t style, const uint8_t* data, uint32_t len) { return reinterpret_cast<decltype(&text_add_style_font)>(nc::currentCoreDispatch().functions[379])(style, data, len); }
-uint32_t text_hud_rows(const TextRowsBlock* block, const TextRun* runs, const uint8_t* utf8) { return reinterpret_cast<decltype(&text_hud_rows)>(nc::currentCoreDispatch().functions[380])(block, runs, utf8); }
-void* text_hud_row_slot_addr(uint32_t slot) { return reinterpret_cast<decltype(&text_hud_row_slot_addr)>(nc::currentCoreDispatch().functions[381])(slot); }
-void* text_hud_chat_store_addr(void) { return reinterpret_cast<decltype(&text_hud_chat_store_addr)>(nc::currentCoreDispatch().functions[382])(); }
-void* text_hud_input_store_addr(void) { return reinterpret_cast<decltype(&text_hud_input_store_addr)>(nc::currentCoreDispatch().functions[383])(); }
-uint32_t text_hud_row_slot_info(uint32_t what) { return reinterpret_cast<decltype(&text_hud_row_slot_info)>(nc::currentCoreDispatch().functions[384])(what); }
-uint32_t text_hud_row_slot_draw(uint32_t slot) { return reinterpret_cast<decltype(&text_hud_row_slot_draw)>(nc::currentCoreDispatch().functions[385])(slot); }
-uint32_t text_hud_recipe(uint32_t kind, const TextRecipeIn* in, const uint8_t* utf8) { return reinterpret_cast<decltype(&text_hud_recipe)>(nc::currentCoreDispatch().functions[386])(kind, in, utf8); }
-int32_t text_hud_el_set(uint32_t element, uint32_t kind, const TextRecipeIn* in, const uint8_t* utf8, double until_ms) { return reinterpret_cast<decltype(&text_hud_el_set)>(nc::currentCoreDispatch().functions[387])(element, kind, in, utf8, until_ms); }
-void text_hud_el_clear(uint32_t element) { return reinterpret_cast<decltype(&text_hud_el_clear)>(nc::currentCoreDispatch().functions[388])(element); }
-void text_hud_el_clear_all(void) { return reinterpret_cast<decltype(&text_hud_el_clear_all)>(nc::currentCoreDispatch().functions[389])(); }
-uint32_t text_hud_el_frame(uint32_t fb_width, uint32_t fb_height, double now_ms) { return reinterpret_cast<decltype(&text_hud_el_frame)>(nc::currentCoreDispatch().functions[390])(fb_width, fb_height, now_ms); }
-uint32_t text_hud_el_frame_part(uint32_t fb_width, uint32_t fb_height, double now_ms, uint32_t part) { return reinterpret_cast<decltype(&text_hud_el_frame_part)>(nc::currentCoreDispatch().functions[391])(fb_width, fb_height, now_ms, part); }
-uint32_t text_hud_el_rects(uint32_t element, float* out, uint32_t max_runs) { return reinterpret_cast<decltype(&text_hud_el_rects)>(nc::currentCoreDispatch().functions[392])(element, out, max_runs); }
-uint32_t text_hud_box(uint32_t id, float* out) { return reinterpret_cast<decltype(&text_hud_box)>(nc::currentCoreDispatch().functions[393])(id, out); }
-void text_lv_clear(uint32_t view) { return reinterpret_cast<decltype(&text_lv_clear)>(nc::currentCoreDispatch().functions[394])(view); }
-void text_lv_config(uint32_t view, uint32_t width_px, uint32_t height_px, uint32_t size_id, uint32_t style, uint32_t gap_px, uint32_t max_entries) { return reinterpret_cast<decltype(&text_lv_config)>(nc::currentCoreDispatch().functions[395])(view, width_px, height_px, size_id, style, gap_px, max_entries); }
-int32_t text_lv_append(uint32_t view, const uint8_t* utf8, uint32_t len, uint32_t rgba, uint32_t flags, uint32_t group) { return reinterpret_cast<decltype(&text_lv_append)>(nc::currentCoreDispatch().functions[396])(view, utf8, len, rgba, flags, group); }
-void text_lv_set_repeat(uint32_t view, uint32_t repeats_more) { return reinterpret_cast<decltype(&text_lv_set_repeat)>(nc::currentCoreDispatch().functions[397])(view, repeats_more); }
-void text_lv_pop(uint32_t view) { return reinterpret_cast<decltype(&text_lv_pop)>(nc::currentCoreDispatch().functions[398])(view); }
-uint32_t text_lv_group_collapse(uint32_t view, uint32_t group, uint32_t collapsed) { return reinterpret_cast<decltype(&text_lv_group_collapse)>(nc::currentCoreDispatch().functions[399])(view, group, collapsed); }
-uint32_t text_lv_group_is_collapsed(uint32_t view, uint32_t group) { return reinterpret_cast<decltype(&text_lv_group_is_collapsed)>(nc::currentCoreDispatch().functions[400])(view, group); }
-void text_lv_scroll(uint32_t view, int32_t delta_px) { return reinterpret_cast<decltype(&text_lv_scroll)>(nc::currentCoreDispatch().functions[401])(view, delta_px); }
-void text_lv_scroll_page(uint32_t view, int32_t dir) { return reinterpret_cast<decltype(&text_lv_scroll_page)>(nc::currentCoreDispatch().functions[402])(view, dir); }
-void text_lv_scroll_end(uint32_t view, uint32_t to_bottom) { return reinterpret_cast<decltype(&text_lv_scroll_end)>(nc::currentCoreDispatch().functions[403])(view, to_bottom); }
-uint32_t text_lv_line_height(uint32_t view) { return reinterpret_cast<decltype(&text_lv_line_height)>(nc::currentCoreDispatch().functions[404])(view); }
-void text_lv_state(uint32_t view, float* out4) { return reinterpret_cast<decltype(&text_lv_state)>(nc::currentCoreDispatch().functions[405])(view, out4); }
-uint32_t text_lv_has_selection(uint32_t view) { return reinterpret_cast<decltype(&text_lv_has_selection)>(nc::currentCoreDispatch().functions[406])(view); }
-void text_lv_select_clear(uint32_t view) { return reinterpret_cast<decltype(&text_lv_select_clear)>(nc::currentCoreDispatch().functions[407])(view); }
-void text_lv_select_all(uint32_t view) { return reinterpret_cast<decltype(&text_lv_select_all)>(nc::currentCoreDispatch().functions[408])(view); }
-uint32_t text_lv_copy(uint32_t view) { return reinterpret_cast<decltype(&text_lv_copy)>(nc::currentCoreDispatch().functions[409])(view); }
-void* text_lv_copy_addr(void) { return reinterpret_cast<decltype(&text_lv_copy_addr)>(nc::currentCoreDispatch().functions[410])(); }
-uint32_t text_lv_pointer(uint32_t view, uint32_t event, float x, float y, uint32_t mods) { return reinterpret_cast<decltype(&text_lv_pointer)>(nc::currentCoreDispatch().functions[411])(view, event, x, y, mods); }
-uint32_t text_lv_tick(uint32_t view, double dt_ms) { return reinterpret_cast<decltype(&text_lv_tick)>(nc::currentCoreDispatch().functions[412])(view, dt_ms); }
-uint32_t text_lv_draw(uint32_t view, float left, float top, uint32_t width_px, uint32_t height_px, uint32_t size_id, uint32_t style, uint32_t gap_px, uint32_t sel_rgba, uint32_t layer) { return reinterpret_cast<decltype(&text_lv_draw)>(nc::currentCoreDispatch().functions[413])(view, left, top, width_px, height_px, size_id, style, gap_px, sel_rgba, layer); }
-uint32_t text_hud_ql_speedo(uint32_t fb_width, uint32_t fb_height, uint32_t mode, double speed, double max, double now_ms) { return reinterpret_cast<decltype(&text_hud_ql_speedo)>(nc::currentCoreDispatch().functions[414])(fb_width, fb_height, mode, speed, max, now_ms); }
-uint32_t text_hud_clippy(uint32_t fb_width, uint32_t fb_height, double shown_ms, const uint8_t* utf8, uint32_t len) { return reinterpret_cast<decltype(&text_hud_clippy)>(nc::currentCoreDispatch().functions[415])(fb_width, fb_height, shown_ms, utf8, len); }
-uint32_t text_tab_set_json(const uint8_t* utf8, uint32_t len) { return reinterpret_cast<decltype(&text_tab_set_json)>(nc::currentCoreDispatch().functions[416])(utf8, len); }
-uint8_t* text_tab_input(void) { return reinterpret_cast<decltype(&text_tab_input)>(nc::currentCoreDispatch().functions[417])(); }
-uint32_t text_tab_input_cap(void) { return reinterpret_cast<decltype(&text_tab_input_cap)>(nc::currentCoreDispatch().functions[418])(); }
-void text_tab_set_held(uint32_t held) { return reinterpret_cast<decltype(&text_tab_set_held)>(nc::currentCoreDispatch().functions[419])(held); }
-void text_tab_clear(void) { return reinterpret_cast<decltype(&text_tab_clear)>(nc::currentCoreDispatch().functions[420])(); }
-void text_tab_set_clock(const uint8_t* utf8, uint32_t len) { return reinterpret_cast<decltype(&text_tab_set_clock)>(nc::currentCoreDispatch().functions[421])(utf8, len); }
-uint32_t text_tab_state(void) { return reinterpret_cast<decltype(&text_tab_state)>(nc::currentCoreDispatch().functions[422])(); }
-uint32_t text_tab_draw(uint32_t fb_width, uint32_t fb_height) { return reinterpret_cast<decltype(&text_tab_draw)>(nc::currentCoreDispatch().functions[423])(fb_width, fb_height); }
-uint32_t text_caret_from_x(const uint8_t* utf8, uint32_t len, uint32_t size_id, uint32_t style, int32_t x_px) { return reinterpret_cast<decltype(&text_caret_from_x)>(nc::currentCoreDispatch().functions[424])(utf8, len, size_id, style, x_px); }
-void text_hud_cgaz(const TextCgazState* state) { return reinterpret_cast<decltype(&text_hud_cgaz)>(nc::currentCoreDispatch().functions[425])(state); }
-int32_t text_caret_x26(const uint8_t* utf8, uint32_t len, uint32_t size_id, uint32_t style, uint32_t caret_byte) { return reinterpret_cast<decltype(&text_caret_x26)>(nc::currentCoreDispatch().functions[426])(utf8, len, size_id, style, caret_byte); }
-void text_hud_selection(uint32_t layer, float left, float baseline, uint32_t width_px, uint32_t size_id, uint32_t style, const uint8_t* utf8, uint32_t len, uint32_t caret_byte, uint32_t from_byte, uint32_t to_byte, uint32_t rgba) { return reinterpret_cast<decltype(&text_hud_selection)>(nc::currentCoreDispatch().functions[427])(layer, left, baseline, width_px, size_id, style, utf8, len, caret_byte, from_byte, to_byte, rgba); }
-double text_hud_minimap(const TextMinimapState* state, const float* trail_xz, const float* ghost_xz) { return reinterpret_cast<decltype(&text_hud_minimap)>(nc::currentCoreDispatch().functions[428])(state, trail_xz, ghost_xz); }
-double text_hud_minimap_live(const TextMinimapState* state, const struct QcMinimapOut* view, const float* trail_xz, const float* ghost_xz) { return reinterpret_cast<decltype(&text_hud_minimap_live)>(nc::currentCoreDispatch().functions[429])(state, view, trail_xz, ghost_xz); }
-double text_minimap_width(uint32_t zoom, double S, double range, double speed, double prev, double dt, double scale) { return reinterpret_cast<decltype(&text_minimap_width)>(nc::currentCoreDispatch().functions[430])(zoom, S, range, speed, prev, dt, scale); }
-void text_tf_config(double x, double y, uint32_t w, uint32_t h, double font_px, double con_height, double con_opacity, double con_scale) { return reinterpret_cast<decltype(&text_tf_config)>(nc::currentCoreDispatch().functions[431])(x, y, w, h, font_px, con_height, con_opacity, con_scale); }
-uint32_t text_tf_vocab(uint32_t kind , const uint8_t* utf8_lines, uint32_t len) { return reinterpret_cast<decltype(&text_tf_vocab)>(nc::currentCoreDispatch().functions[432])(kind, utf8_lines, len); }
-void* text_tf_stage_addr(void) { return reinterpret_cast<decltype(&text_tf_stage_addr)>(nc::currentCoreDispatch().functions[433])(); }
-uint32_t text_tf_stage_cap(void) { return reinterpret_cast<decltype(&text_tf_stage_cap)>(nc::currentCoreDispatch().functions[434])(); }
-uint32_t text_tf_complete(const uint8_t* utf8, uint32_t len) { return reinterpret_cast<decltype(&text_tf_complete)>(nc::currentCoreDispatch().functions[435])(utf8, len); }
-void* text_tf_complete_addr(void) { return reinterpret_cast<decltype(&text_tf_complete_addr)>(nc::currentCoreDispatch().functions[436])(); }
-uint32_t text_cmd_call(uint32_t op, const uint8_t* in, uint32_t in_len) { return reinterpret_cast<decltype(&text_cmd_call)>(nc::currentCoreDispatch().functions[437])(op, in, in_len); }
-void* text_cmd_in_addr(void) { return reinterpret_cast<decltype(&text_cmd_in_addr)>(nc::currentCoreDispatch().functions[438])(); }
-uint32_t text_cmd_in_cap(void) { return reinterpret_cast<decltype(&text_cmd_in_cap)>(nc::currentCoreDispatch().functions[439])(); }
-void* text_cmd_out_addr(void) { return reinterpret_cast<decltype(&text_cmd_out_addr)>(nc::currentCoreDispatch().functions[440])(); }
-uint32_t text_tf_open(uint32_t mode, uint32_t suppress_key) { return reinterpret_cast<decltype(&text_tf_open)>(nc::currentCoreDispatch().functions[441])(mode, suppress_key); }
-uint32_t text_tf_close(uint32_t reason) { return reinterpret_cast<decltype(&text_tf_close)>(nc::currentCoreDispatch().functions[442])(reason); }
-uint32_t text_tf_state(void) { return reinterpret_cast<decltype(&text_tf_state)>(nc::currentCoreDispatch().functions[443])(); }
-uint32_t text_tf_key(uint32_t key, uint32_t mods, uint32_t down) { return reinterpret_cast<decltype(&text_tf_key)>(nc::currentCoreDispatch().functions[444])(key, mods, down); }
-uint32_t text_tf_char(uint32_t codepoint) { return reinterpret_cast<decltype(&text_tf_char)>(nc::currentCoreDispatch().functions[445])(codepoint); }
-uint32_t text_tf_commit(const uint8_t* utf8, uint32_t len) { return reinterpret_cast<decltype(&text_tf_commit)>(nc::currentCoreDispatch().functions[446])(utf8, len); }
-uint32_t text_tf_paste(const uint8_t* utf8, uint32_t len) { return reinterpret_cast<decltype(&text_tf_paste)>(nc::currentCoreDispatch().functions[447])(utf8, len); }
-uint32_t text_tf_preedit(const uint8_t* utf8, uint32_t len, uint32_t cursor_from, uint32_t cursor_to, uint32_t underline_from, uint32_t underline_to) { return reinterpret_cast<decltype(&text_tf_preedit)>(nc::currentCoreDispatch().functions[448])(utf8, len, cursor_from, cursor_to, underline_from, underline_to); }
-uint32_t text_tf_pointer(uint32_t event, float x, float y, uint32_t mods, uint32_t buttons) { return reinterpret_cast<decltype(&text_tf_pointer)>(nc::currentCoreDispatch().functions[449])(event, x, y, mods, buttons); }
-uint32_t text_tf_wheel(float x, float y, float delta_px) { return reinterpret_cast<decltype(&text_tf_wheel)>(nc::currentCoreDispatch().functions[450])(x, y, delta_px); }
-uint32_t text_tf_tick(double dt_ms) { return reinterpret_cast<decltype(&text_tf_tick)>(nc::currentCoreDispatch().functions[451])(dt_ms); }
-void text_tf_caret_rect(float* out4) { return reinterpret_cast<decltype(&text_tf_caret_rect)>(nc::currentCoreDispatch().functions[452])(out4); }
-uint32_t text_tf_poll(TextFieldEvent* out) { return reinterpret_cast<decltype(&text_tf_poll)>(nc::currentCoreDispatch().functions[453])(out); }
-const uint8_t* text_tf_event_bytes(void) { return reinterpret_cast<decltype(&text_tf_event_bytes)>(nc::currentCoreDispatch().functions[454])(); }
-uint32_t text_tf_draw(uint32_t fb_width, uint32_t fb_height, double now_ms) { return reinterpret_cast<decltype(&text_tf_draw)>(nc::currentCoreDispatch().functions[455])(fb_width, fb_height, now_ms); }
-uint32_t text_tf_preview(uint32_t mode , const uint8_t* utf8, uint32_t len) { return reinterpret_cast<decltype(&text_tf_preview)>(nc::currentCoreDispatch().functions[456])(mode, utf8, len); }
-uint32_t text_tf_info(uint32_t what) { return reinterpret_cast<decltype(&text_tf_info)>(nc::currentCoreDispatch().functions[457])(what); }
-const uint8_t* text_tf_bytes(uint32_t what) { return reinterpret_cast<decltype(&text_tf_bytes)>(nc::currentCoreDispatch().functions[458])(what); }
-uint8_t* text_font_store(void) { return reinterpret_cast<decltype(&text_font_store)>(nc::currentCoreDispatch().functions[459])(); }
-uint32_t text_font_store_size(void) { return reinterpret_cast<decltype(&text_font_store_size)>(nc::currentCoreDispatch().functions[460])(); }
+double qc_peer_follow_event_time(int slot, double now) { return reinterpret_cast<decltype(&qc_peer_follow_event_time)>(nc::currentCoreDispatch().functions[107])(slot, now); }
+int qc_peer_info(int slot, QcPeerInfo* out) { return reinterpret_cast<decltype(&qc_peer_info)>(nc::currentCoreDispatch().functions[108])(slot, out); }
+int qc_peer_part_spec(int part, int variant, QcPartSpec* out) { return reinterpret_cast<decltype(&qc_peer_part_spec)>(nc::currentCoreDispatch().functions[109])(part, variant, out); }
+int qc_peer_state_out(const QcWireState* s, double now, int force, uint8_t out26[26]) { return reinterpret_cast<decltype(&qc_peer_state_out)>(nc::currentCoreDispatch().functions[110])(s, now, force, out26); }
+int qc_track_point(const double* samples, int count, int stride, int counterSlot, int rule, double t, int cursor, QcTrackPoint* out) { return reinterpret_cast<decltype(&qc_track_point)>(nc::currentCoreDispatch().functions[111])(samples, count, stride, counterSlot, rule, t, cursor, out); }
+int qc_peer_fx_json(const char* json, size_t n, double now) { return reinterpret_cast<decltype(&qc_peer_fx_json)>(nc::currentCoreDispatch().functions[112])(json, n, now); }
+int qc_peer_fx_frame(double now, QcPeerFx* out, int capacity) { return reinterpret_cast<decltype(&qc_peer_fx_frame)>(nc::currentCoreDispatch().functions[113])(now, out, capacity); }
+int qc_sim_fx_frame(QcPeerFx* out, int capacity) { return reinterpret_cast<decltype(&qc_sim_fx_frame)>(nc::currentCoreDispatch().functions[114])(out, capacity); }
+int qc_peer_fx_events(double now, QcPeerFxEvent* out, int capacity) { return reinterpret_cast<decltype(&qc_peer_fx_events)>(nc::currentCoreDispatch().functions[115])(now, out, capacity); }
+int qc_peer_cues(double now, QcCue* out, int capacity) { return reinterpret_cast<decltype(&qc_peer_cues)>(nc::currentCoreDispatch().functions[116])(now, out, capacity); }
+int qc_avatar_frame(const QcAvatarIn* in, int n, const QcPeerCamera* camera, QcPeerNode* nodes, int nodeCapacity) { return reinterpret_cast<decltype(&qc_avatar_frame)>(nc::currentCoreDispatch().functions[117])(in, n, camera, nodes, nodeCapacity); }
+int qc_avatar_tier(const char* name, int len) { return reinterpret_cast<decltype(&qc_avatar_tier)>(nc::currentCoreDispatch().functions[118])(name, len); }
+int qc_asm_count(int assembly, int variant) { return reinterpret_cast<decltype(&qc_asm_count)>(nc::currentCoreDispatch().functions[119])(assembly, variant); }
+int qc_asm_node(int assembly, int variant, int index, QcAsmNode* out) { return reinterpret_cast<decltype(&qc_asm_node)>(nc::currentCoreDispatch().functions[120])(assembly, variant, index, out); }
+int qc_asm_avatar_pose(const QcPeerNode* records, int avatars, QcAsmNode* out, int capacity) { return reinterpret_cast<decltype(&qc_asm_avatar_pose)>(nc::currentCoreDispatch().functions[121])(records, avatars, out, capacity); }
+int qc_asm_fx_pose(const QcAsmFxIn* in, QcAsmNode* out, int capacity) { return reinterpret_cast<decltype(&qc_asm_fx_pose)>(nc::currentCoreDispatch().functions[122])(in, out, capacity); }
+int qc_asm_fx_pose_peer(const QcPeerFx* record, const double* camQuat, QcAsmNode* out, int capacity) { return reinterpret_cast<decltype(&qc_asm_fx_pose_peer)>(nc::currentCoreDispatch().functions[123])(record, camQuat, out, capacity); }
+int qc_track_slot_set(int slot, int count, int stride, int counterSlot, int rule, const double* samples) { return reinterpret_cast<decltype(&qc_track_slot_set)>(nc::currentCoreDispatch().functions[124])(slot, count, stride, counterSlot, rule, samples); }
+void qc_track_slot_clear(int slot) { return reinterpret_cast<decltype(&qc_track_slot_clear)>(nc::currentCoreDispatch().functions[125])(slot); }
+int qc_track_slot_point(int slot, double t, int cursor, QcTrackPoint* out) { return reinterpret_cast<decltype(&qc_track_slot_point)>(nc::currentCoreDispatch().functions[126])(slot, t, cursor, out); }
+int qc_track_slot_teleport(int slot, int i) { return reinterpret_cast<decltype(&qc_track_slot_teleport)>(nc::currentCoreDispatch().functions[127])(slot, i); }
+int qc_track_frame(const QcTrackIn* in, int n, const QcPeerCamera* camera, QcPeerNode* nodes, int nodeCapacity, QcTrackState* states) { return reinterpret_cast<decltype(&qc_track_frame)>(nc::currentCoreDispatch().functions[128])(in, n, camera, nodes, nodeCapacity, states); }
+int qc_ses_compose(const QcComposeIn* in, QcComposeOut* out) { return reinterpret_cast<decltype(&qc_ses_compose)>(nc::currentCoreDispatch().functions[129])(in, out); }
+int qc_ses_view(const QcPeerCamera* camera, QcPeerNode* out, int capacity) { return reinterpret_cast<decltype(&qc_ses_view)>(nc::currentCoreDispatch().functions[130])(camera, out, capacity); }
+int qc_ses_minimap(const QcMinimapIn* in, QcMinimapOut* out, float* ghost, int capPoints) { return reinterpret_cast<decltype(&qc_ses_minimap)>(nc::currentCoreDispatch().functions[131])(in, out, ghost, capPoints); }
+int qc_ses_shadows(const QcShadowIn* in, QcShadow* out, int capacity) { return reinterpret_cast<decltype(&qc_ses_shadows)>(nc::currentCoreDispatch().functions[132])(in, out, capacity); }
+int qc_ses_items(double now, double dt, QcItemSpin* items, int n) { return reinterpret_cast<decltype(&qc_ses_items)>(nc::currentCoreDispatch().functions[133])(now, dt, items, n); }
+int qc_ses_fx(const QcFxIn* in, QcFxCmd* out, int capacity) { return reinterpret_cast<decltype(&qc_ses_fx)>(nc::currentCoreDispatch().functions[134])(in, out, capacity); }
+int rc_version(void) { return reinterpret_cast<decltype(&rc_version)>(nc::currentCoreDispatch().functions[135])(); }
+const double* rc_batch_origins(void) { return reinterpret_cast<decltype(&rc_batch_origins)>(nc::currentCoreDispatch().functions[136])(); }
+const double* rc_batch_positions_local(void) { return reinterpret_cast<decltype(&rc_batch_positions_local)>(nc::currentCoreDispatch().functions[137])(); }
+void rc_reset(void) { return reinterpret_cast<decltype(&rc_reset)>(nc::currentCoreDispatch().functions[138])(); }
+void* rc_alloc(int bytes) { return reinterpret_cast<decltype(&rc_alloc)>(nc::currentCoreDispatch().functions[139])(bytes); }
+void rc_mark(void) { return reinterpret_cast<decltype(&rc_mark)>(nc::currentCoreDispatch().functions[140])(); }
+void rc_frame_begin(void) { return reinterpret_cast<decltype(&rc_frame_begin)>(nc::currentCoreDispatch().functions[141])(); }
+int rc_arena_used(void) { return reinterpret_cast<decltype(&rc_arena_used)>(nc::currentCoreDispatch().functions[142])(); }
+int rc_build_packet(const uint8_t* scene_input, int len) { return reinterpret_cast<decltype(&rc_build_packet)>(nc::currentCoreDispatch().functions[143])(scene_input, len); }
+const uint8_t* rc_packet_ptr(void) { return reinterpret_cast<decltype(&rc_packet_ptr)>(nc::currentCoreDispatch().functions[144])(); }
+int rc_packet_len(void) { return reinterpret_cast<decltype(&rc_packet_len)>(nc::currentCoreDispatch().functions[145])(); }
+int rc_layout(int what) { return reinterpret_cast<decltype(&rc_layout)>(nc::currentCoreDispatch().functions[146])(what); }
+const uint32_t* rc_shader_infos(const char* files, int files_len, int map_fx) { return reinterpret_cast<decltype(&rc_shader_infos)>(nc::currentCoreDispatch().functions[147])(files, files_len, map_fx); }
+int rc_build_batches_auto(const char* files, int files_len, int map_fx, const char* ents, int ents_len) { return reinterpret_cast<decltype(&rc_build_batches_auto)>(nc::currentCoreDispatch().functions[148])(files, files_len, map_fx, ents, ents_len); }
+int rc_world_scene_prepare(const char* files, int files_len, int map_fx, const double* sweeps, int n_sweeps) { return reinterpret_cast<decltype(&rc_world_scene_prepare)>(nc::currentCoreDispatch().functions[149])(files, files_len, map_fx, sweeps, n_sweeps); }
+int rc_frame_objects(const uint8_t* camera, double time, const uint8_t* poses, int n_poses, int include_static, uint32_t layer_mask, int root) { return reinterpret_cast<decltype(&rc_frame_objects)>(nc::currentCoreDispatch().functions[150])(camera, time, poses, n_poses, include_static, layer_mask, root); }
+int rc_scene_frame(const uint8_t* camera, uint32_t layer_mask, int root) { return reinterpret_cast<decltype(&rc_scene_frame)>(nc::currentCoreDispatch().functions[151])(camera, layer_mask, root); }
+const uint8_t* rc_frame_entries(void) { return reinterpret_cast<decltype(&rc_frame_entries)>(nc::currentCoreDispatch().functions[152])(); }
+int rc_frame_entry_count(void) { return reinterpret_cast<decltype(&rc_frame_entry_count)>(nc::currentCoreDispatch().functions[153])(); }
+int rc_frame_phase_count(int phase) { return reinterpret_cast<decltype(&rc_frame_phase_count)>(nc::currentCoreDispatch().functions[154])(phase); }
+const uint8_t* rc_frame_draw_blocks(void) { return reinterpret_cast<decltype(&rc_frame_draw_blocks)>(nc::currentCoreDispatch().functions[155])(); }
+int rc_pass_block(const uint8_t* camera) { return reinterpret_cast<decltype(&rc_pass_block)>(nc::currentCoreDispatch().functions[156])(camera); }
+const uint8_t* rc_pass_block_ptr(void) { return reinterpret_cast<decltype(&rc_pass_block_ptr)>(nc::currentCoreDispatch().functions[157])(); }
+int rc_mirror_camera(const double* in, uint8_t* out) { return reinterpret_cast<decltype(&rc_mirror_camera)>(nc::currentCoreDispatch().functions[158])(in, out); }
+int rc_portal_camera(const double* in, uint8_t* out) { return reinterpret_cast<decltype(&rc_portal_camera)>(nc::currentCoreDispatch().functions[159])(in, out); }
+int rc_mirror_aperture(const double* in, const double* pos, int count, double* out) { return reinterpret_cast<decltype(&rc_mirror_aperture)>(nc::currentCoreDispatch().functions[160])(in, pos, count, out); }
+int rc_minimap_camera(const double* in, uint8_t* out) { return reinterpret_cast<decltype(&rc_minimap_camera)>(nc::currentCoreDispatch().functions[161])(in, out); }
+int rc_minimap_live_camera(const struct QcMinimapOut* view, double playerY, double minY, uint8_t* out) { return reinterpret_cast<decltype(&rc_minimap_live_camera)>(nc::currentCoreDispatch().functions[162])(view, playerY, minY, out); }
+const float* rc_lights_block(void) { return reinterpret_cast<decltype(&rc_lights_block)>(nc::currentCoreDispatch().functions[163])(); }
+int rc_vulkan_attribute_count(void) { return reinterpret_cast<decltype(&rc_vulkan_attribute_count)>(nc::currentCoreDispatch().functions[164])(); }
+int rc_vulkan_attribute(int i, int what) { return reinterpret_cast<decltype(&rc_vulkan_attribute)>(nc::currentCoreDispatch().functions[165])(i, what); }
+const char* rc_vulkan_attribute_name(int i) { return reinterpret_cast<decltype(&rc_vulkan_attribute_name)>(nc::currentCoreDispatch().functions[166])(i); }
+int rc_world_set_fog(const uint8_t* volumes, int len, int count) { return reinterpret_cast<decltype(&rc_world_set_fog)>(nc::currentCoreDispatch().functions[167])(volumes, len, count); }
+int rc_model_parse_glb(const uint8_t* bytes, int len) { return reinterpret_cast<decltype(&rc_model_parse_glb)>(nc::currentCoreDispatch().functions[168])(bytes, len); }
+int rc_model_box(double width, double height, double depth) { return reinterpret_cast<decltype(&rc_model_box)>(nc::currentCoreDispatch().functions[169])(width, height, depth); }
+int rc_trigger_overlay(const char* fixes, int fixes_len, const char* name, int name_len, int vql, int runway) { return reinterpret_cast<decltype(&rc_trigger_overlay)>(nc::currentCoreDispatch().functions[170])(fixes, fixes_len, name, name_len, vql, runway); }
+const char* rc_trigger_styles(void) { return reinterpret_cast<decltype(&rc_trigger_styles)>(nc::currentCoreDispatch().functions[171])(); }
+int rc_trigger_order(int line) { return reinterpret_cast<decltype(&rc_trigger_order)>(nc::currentCoreDispatch().functions[172])(line); }
+const double* rc_runway_fog(void) { return reinterpret_cast<decltype(&rc_runway_fog)>(nc::currentCoreDispatch().functions[173])(); }
+int rc_runway_board(int index, RcRunwayBoard* out) { return reinterpret_cast<decltype(&rc_runway_board)>(nc::currentCoreDispatch().functions[174])(index, out); }
+int rc_runway_surface_flags(double x, double y, double z, int flags) { return reinterpret_cast<decltype(&rc_runway_surface_flags)>(nc::currentCoreDispatch().functions[175])(x, y, z, flags); }
+double rc_hook_model_z(void) { return reinterpret_cast<decltype(&rc_hook_model_z)>(nc::currentCoreDispatch().functions[176])(); }
+double* rc_hook_origin_buffer(void) { return reinterpret_cast<decltype(&rc_hook_origin_buffer)>(nc::currentCoreDispatch().functions[177])(); }
+void rc_hook_origin(int gunShown) { return reinterpret_cast<decltype(&rc_hook_origin)>(nc::currentCoreDispatch().functions[178])(gunShown); }
+void rc_hook_origin_rig(const double* gun7) { return reinterpret_cast<decltype(&rc_hook_origin_rig)>(nc::currentCoreDispatch().functions[179])(gun7); }
+const double* rc_camera_clips(void) { return reinterpret_cast<decltype(&rc_camera_clips)>(nc::currentCoreDispatch().functions[180])(); }
+int rc_camera_view(const double* eye, const double* quat, double* out) { return reinterpret_cast<decltype(&rc_camera_view)>(nc::currentCoreDispatch().functions[181])(eye, quat, out); }
+int rc_model_build(int kind) { return reinterpret_cast<decltype(&rc_model_build)>(nc::currentCoreDispatch().functions[182])(kind); }
+int rc_pickup_visual(int index, RcPickupVisual* out) { return reinterpret_cast<decltype(&rc_pickup_visual)>(nc::currentCoreDispatch().functions[183])(index, out); }
+int rc_view_gun(int weapon, int fileUnavailable, RcViewGunChoice* out) { return reinterpret_cast<decltype(&rc_view_gun)>(nc::currentCoreDispatch().functions[184])(weapon, fileUnavailable, out); }
+int rc_view_gun_v2(int weapon, int fileUnavailable, RcViewGunChoiceV2* out) { return reinterpret_cast<decltype(&rc_view_gun_v2)>(nc::currentCoreDispatch().functions[185])(weapon, fileUnavailable, out); }
+int rc_view_weapon_visual(int index, RcViewWeaponVisual* out) { return reinterpret_cast<decltype(&rc_view_weapon_visual)>(nc::currentCoreDispatch().functions[186])(index, out); }
+int rc_hook_cable(double fx, double fy, double fz, double tx, double ty, double tz, double time, int attached) { return reinterpret_cast<decltype(&rc_hook_cable)>(nc::currentCoreDispatch().functions[187])(fx, fy, fz, tx, ty, tz, time, attached); }
+const float* rc_hook_cable_links(void) { return reinterpret_cast<decltype(&rc_hook_cable_links)>(nc::currentCoreDispatch().functions[188])(); }
+const double* rc_hook_cable_head(void) { return reinterpret_cast<decltype(&rc_hook_cable_head)>(nc::currentCoreDispatch().functions[189])(); }
+const double* rc_webhand_pose(double kick) { return reinterpret_cast<decltype(&rc_webhand_pose)>(nc::currentCoreDispatch().functions[190])(kick); }
+const double* rc_viewgun_place(double drawGun, double gunX, double gunY, double gunZ, double walkBob, double lower, double bob, double kick) { return reinterpret_cast<decltype(&rc_viewgun_place)>(nc::currentCoreDispatch().functions[191])(drawGun, gunX, gunY, gunZ, walkBob, lower, bob, kick); }
+double* rc_fit_bounds(void) { return reinterpret_cast<decltype(&rc_fit_bounds)>(nc::currentCoreDispatch().functions[192])(); }
+const double* rc_fit_weapon(int kind) { return reinterpret_cast<decltype(&rc_fit_weapon)>(nc::currentCoreDispatch().functions[193])(kind); }
+double rc_fit_turn(void) { return reinterpret_cast<decltype(&rc_fit_turn)>(nc::currentCoreDispatch().functions[194])(); }
+const double* rc_fit_standard(double scale) { return reinterpret_cast<decltype(&rc_fit_standard)>(nc::currentCoreDispatch().functions[195])(scale); }
+const double* rc_splash_pose(double ox, double oy, double oz, double nx, double ny, double nz, int hasNormal, double age, double qx, double qy, double qz, double qw) { return reinterpret_cast<decltype(&rc_splash_pose)>(nc::currentCoreDispatch().functions[196])(ox, oy, oz, nx, ny, nz, hasNormal, age, qx, qy, qz, qw); }
+const double* rc_orient_unit(double fx, double fy, double fz, double tx, double ty, double tz) { return reinterpret_cast<decltype(&rc_orient_unit)>(nc::currentCoreDispatch().functions[197])(fx, fy, fz, tx, ty, tz); }
+double rc_gauntlet_spin(double dt, int attacking) { return reinterpret_cast<decltype(&rc_gauntlet_spin)>(nc::currentCoreDispatch().functions[198])(dt, attacking); }
+void rc_gun_rotors(double dt, int weapon, int firing, int attackHeld) { return reinterpret_cast<decltype(&rc_gun_rotors)>(nc::currentCoreDispatch().functions[199])(dt, weapon, firing, attackHeld); }
+double rc_gun_rotor_angle(int which) { return reinterpret_cast<decltype(&rc_gun_rotor_angle)>(nc::currentCoreDispatch().functions[200])(which); }
+double rc_mg_spin(double dt, int firing) { return reinterpret_cast<decltype(&rc_mg_spin)>(nc::currentCoreDispatch().functions[201])(dt, firing); }
+int rc_beam_build(double fx, double fy, double fz, double tx, double ty, double tz) { return reinterpret_cast<decltype(&rc_beam_build)>(nc::currentCoreDispatch().functions[202])(fx, fy, fz, tx, ty, tz); }
+int rc_ghost_path(const double* samples, int n) { return reinterpret_cast<decltype(&rc_ghost_path)>(nc::currentCoreDispatch().functions[203])(samples, n); }
+const float* rc_ghost_path_fwd(void) { return reinterpret_cast<decltype(&rc_ghost_path_fwd)>(nc::currentCoreDispatch().functions[204])(); }
+const float* rc_ghost_path_rev(void) { return reinterpret_cast<decltype(&rc_ghost_path_rev)>(nc::currentCoreDispatch().functions[205])(); }
+const int* rc_ghost_path_before(void) { return reinterpret_cast<decltype(&rc_ghost_path_before)>(nc::currentCoreDispatch().functions[206])(); }
+int rc_clips_load(const double* data, int n) { return reinterpret_cast<decltype(&rc_clips_load)>(nc::currentCoreDispatch().functions[207])(data, n); }
+int rc_clips_reset(void) { return reinterpret_cast<decltype(&rc_clips_reset)>(nc::currentCoreDispatch().functions[208])(); }
+void rc_clips_fired(void) { return reinterpret_cast<decltype(&rc_clips_fired)>(nc::currentCoreDispatch().functions[209])(); }
+void rc_clips_emptied(void) { return reinterpret_cast<decltype(&rc_clips_emptied)>(nc::currentCoreDispatch().functions[210])(); }
+int rc_clips_update(double delta, int attacking) { return reinterpret_cast<decltype(&rc_clips_update)>(nc::currentCoreDispatch().functions[211])(delta, attacking); }
+const double* rc_clips_out(void) { return reinterpret_cast<decltype(&rc_clips_out)>(nc::currentCoreDispatch().functions[212])(); }
+const double* rc_model_bounds(double turn) { return reinterpret_cast<decltype(&rc_model_bounds)>(nc::currentCoreDispatch().functions[213])(turn); }
+int rc_model_avatar_surface(void) { return reinterpret_cast<decltype(&rc_model_avatar_surface)>(nc::currentCoreDispatch().functions[214])(); }
+const uint8_t* rc_model_ptr(void) { return reinterpret_cast<decltype(&rc_model_ptr)>(nc::currentCoreDispatch().functions[215])(); }
+const char* rc_model_error(void) { return reinterpret_cast<decltype(&rc_model_error)>(nc::currentCoreDispatch().functions[216])(); }
+int rc_world_set_vulkan(int on) { return reinterpret_cast<decltype(&rc_world_set_vulkan)>(nc::currentCoreDispatch().functions[217])(on); }
+void rc_world_scene_reset(void) { return reinterpret_cast<decltype(&rc_world_scene_reset)>(nc::currentCoreDispatch().functions[218])(); }
+int rc_world_frame(const uint8_t* camera, double time, const uint8_t* poses, int n_poses, int include_static) { return reinterpret_cast<decltype(&rc_world_frame)>(nc::currentCoreDispatch().functions[219])(camera, time, poses, n_poses, include_static); }
+int rc_stage_prepare(void) { return reinterpret_cast<decltype(&rc_stage_prepare)>(nc::currentCoreDispatch().functions[220])(); }
+int rc_stage_count(void) { return reinterpret_cast<decltype(&rc_stage_count)>(nc::currentCoreDispatch().functions[221])(); }
+const uint32_t* rc_stage_offsets(void) { return reinterpret_cast<decltype(&rc_stage_offsets)>(nc::currentCoreDispatch().functions[222])(); }
+const double* rc_stage_frames(double time) { return reinterpret_cast<decltype(&rc_stage_frames)>(nc::currentCoreDispatch().functions[223])(time); }
+int rc_world_load(const uint8_t* world_input, int len) { return reinterpret_cast<decltype(&rc_world_load)>(nc::currentCoreDispatch().functions[224])(world_input, len); }
+int rc_world_cull(int cluster, const double* view_proj, uint8_t* pvs_out, uint8_t* vis_out) { return reinterpret_cast<decltype(&rc_world_cull)>(nc::currentCoreDispatch().functions[225])(cluster, view_proj, pvs_out, vis_out); }
+int rc_view_cull(int cluster, const double* view_proj, uint32_t flags, int skip, const double* spheres, uint8_t* pvs_out, uint8_t* vis_out) { return reinterpret_cast<decltype(&rc_view_cull)>(nc::currentCoreDispatch().functions[226])(cluster, view_proj, flags, skip, spheres, pvs_out, vis_out); }
+int rc_view_passes(int n, const double* coverage, uint8_t* drawn) { return reinterpret_cast<decltype(&rc_view_passes)>(nc::currentCoreDispatch().functions[227])(n, coverage, drawn); }
+int rc_plan_begin(void) { return reinterpret_cast<decltype(&rc_plan_begin)>(nc::currentCoreDispatch().functions[228])(); }
+int rc_plan_surface(const uint8_t* in, const double* pos, int count) { return reinterpret_cast<decltype(&rc_plan_surface)>(nc::currentCoreDispatch().functions[229])(in, pos, count); }
+uint8_t* rc_plan_live(void) { return reinterpret_cast<decltype(&rc_plan_live)>(nc::currentCoreDispatch().functions[230])(); }
+uint8_t* rc_plan_drawn(void) { return reinterpret_cast<decltype(&rc_plan_drawn)>(nc::currentCoreDispatch().functions[231])(); }
+uint8_t* rc_plan_in(void) { return reinterpret_cast<decltype(&rc_plan_in)>(nc::currentCoreDispatch().functions[232])(); }
+int rc_plan_run(const uint8_t* main_vis, const double* spheres) { return reinterpret_cast<decltype(&rc_plan_run)>(nc::currentCoreDispatch().functions[233])(main_vis, spheres); }
+const uint8_t* rc_plan_passes(void) { return reinterpret_cast<decltype(&rc_plan_passes)>(nc::currentCoreDispatch().functions[234])(); }
+const uint8_t* rc_plan_vis(void) { return reinterpret_cast<decltype(&rc_plan_vis)>(nc::currentCoreDispatch().functions[235])(); }
+int rc_plan_sizeof(int what) { return reinterpret_cast<decltype(&rc_plan_sizeof)>(nc::currentCoreDispatch().functions[236])(what); }
+int rc_plan_pass_frame(int pass, double time, const uint8_t* poses, int n_poses, int include_static, int root) { return reinterpret_cast<decltype(&rc_plan_pass_frame)>(nc::currentCoreDispatch().functions[237])(pass, time, poses, n_poses, include_static, root); }
+int rc_plan_surface_count(void) { return reinterpret_cast<decltype(&rc_plan_surface_count)>(nc::currentCoreDispatch().functions[238])(); }
+int rc_plan_surface_batch(int id) { return reinterpret_cast<decltype(&rc_plan_surface_batch)>(nc::currentCoreDispatch().functions[239])(id); }
+const uint8_t* rc_plan_surface_in(int id) { return reinterpret_cast<decltype(&rc_plan_surface_in)>(nc::currentCoreDispatch().functions[240])(id); }
+void rc_plan_poses(const uint8_t* poses, int n) { return reinterpret_cast<decltype(&rc_plan_poses)>(nc::currentCoreDispatch().functions[241])(poses, n); }
+void rc_world_set_sorted(int on) { return reinterpret_cast<decltype(&rc_world_set_sorted)>(nc::currentCoreDispatch().functions[242])(on); }
+int rc_world_split_instance(int split) { return reinterpret_cast<decltype(&rc_world_split_instance)>(nc::currentCoreDispatch().functions[243])(split); }
+int rc_world_instance_count(void) { return reinterpret_cast<decltype(&rc_world_instance_count)>(nc::currentCoreDispatch().functions[244])(); }
+int rc_world_batch_instance(int batch) { return reinterpret_cast<decltype(&rc_world_batch_instance)>(nc::currentCoreDispatch().functions[245])(batch); }
+int rc_tessellate(void) { return reinterpret_cast<decltype(&rc_tessellate)>(nc::currentCoreDispatch().functions[246])(); }
+int rc_surf_count(void) { return reinterpret_cast<decltype(&rc_surf_count)>(nc::currentCoreDispatch().functions[247])(); }
+const int32_t* rc_surf_records(void) { return reinterpret_cast<decltype(&rc_surf_records)>(nc::currentCoreDispatch().functions[248])(); }
+int rc_surf_vertex_count(void) { return reinterpret_cast<decltype(&rc_surf_vertex_count)>(nc::currentCoreDispatch().functions[249])(); }
+const double* rc_surf_vertices(void) { return reinterpret_cast<decltype(&rc_surf_vertices)>(nc::currentCoreDispatch().functions[250])(); }
+int rc_surf_index_count(void) { return reinterpret_cast<decltype(&rc_surf_index_count)>(nc::currentCoreDispatch().functions[251])(); }
+const int32_t* rc_surf_indices(void) { return reinterpret_cast<decltype(&rc_surf_indices)>(nc::currentCoreDispatch().functions[252])(); }
+int rc_build_batches(const uint8_t* input, int len) { return reinterpret_cast<decltype(&rc_build_batches)>(nc::currentCoreDispatch().functions[253])(input, len); }
+int rc_batch_count(void) { return reinterpret_cast<decltype(&rc_batch_count)>(nc::currentCoreDispatch().functions[254])(); }
+const int32_t* rc_batch_records(void) { return reinterpret_cast<decltype(&rc_batch_records)>(nc::currentCoreDispatch().functions[255])(); }
+const char* rc_batch_keys(void) { return reinterpret_cast<decltype(&rc_batch_keys)>(nc::currentCoreDispatch().functions[256])(); }
+const double* rc_batch_vertices(void) { return reinterpret_cast<decltype(&rc_batch_vertices)>(nc::currentCoreDispatch().functions[257])(); }
+const int32_t* rc_batch_indices(void) { return reinterpret_cast<decltype(&rc_batch_indices)>(nc::currentCoreDispatch().functions[258])(); }
+const int32_t* rc_batch_clusters(void) { return reinterpret_cast<decltype(&rc_batch_clusters)>(nc::currentCoreDispatch().functions[259])(); }
+int rc_batch_split_count(void) { return reinterpret_cast<decltype(&rc_batch_split_count)>(nc::currentCoreDispatch().functions[260])(); }
+const int32_t* rc_batch_splits(void) { return reinterpret_cast<decltype(&rc_batch_splits)>(nc::currentCoreDispatch().functions[261])(); }
+int rc_batch_sizes(int what) { return reinterpret_cast<decltype(&rc_batch_sizes)>(nc::currentCoreDispatch().functions[262])(what); }
+int rc_merge_batches(void) { return reinterpret_cast<decltype(&rc_merge_batches)>(nc::currentCoreDispatch().functions[263])(); }
+int rc_page_count(void) { return reinterpret_cast<decltype(&rc_page_count)>(nc::currentCoreDispatch().functions[264])(); }
+int rc_page_width(int page) { return reinterpret_cast<decltype(&rc_page_width)>(nc::currentCoreDispatch().functions[265])(page); }
+int rc_page_height(int page) { return reinterpret_cast<decltype(&rc_page_height)>(nc::currentCoreDispatch().functions[266])(page); }
+const uint8_t* rc_page_data(int page) { return reinterpret_cast<decltype(&rc_page_data)>(nc::currentCoreDispatch().functions[267])(page); }
+int rc_face_cluster_count(int face) { return reinterpret_cast<decltype(&rc_face_cluster_count)>(nc::currentCoreDispatch().functions[268])(face); }
+const int32_t* rc_face_clusters(int face) { return reinterpret_cast<decltype(&rc_face_clusters)>(nc::currentCoreDispatch().functions[269])(face); }
+int rc_parse_scripts(const char* text, int len) { return reinterpret_cast<decltype(&rc_parse_scripts)>(nc::currentCoreDispatch().functions[270])(text, len); }
+int rc_map_shader_source(const char* text, int len, int tier) { return reinterpret_cast<decltype(&rc_map_shader_source)>(nc::currentCoreDispatch().functions[271])(text, len, tier); }
+int rc_map_shader_fixes(const char* json, int len, const char* name, int name_len) { return reinterpret_cast<decltype(&rc_map_shader_fixes)>(nc::currentCoreDispatch().functions[272])(json, len, name, name_len); }
+int rc_map_fog(int cap) { return reinterpret_cast<decltype(&rc_map_fog)>(nc::currentCoreDispatch().functions[273])(cap); }
+int rc_picmip_rgba(uint8_t* pixels, int len, int32_t* size, int levels) { return reinterpret_cast<decltype(&rc_picmip_rgba)>(nc::currentCoreDispatch().functions[274])(pixels, len, size, levels); }
+int rc_shader_count(void) { return reinterpret_cast<decltype(&rc_shader_count)>(nc::currentCoreDispatch().functions[275])(); }
+int rc_serialize_shaders(void) { return reinterpret_cast<decltype(&rc_serialize_shaders)>(nc::currentCoreDispatch().functions[276])(); }
+int rc_serialize_decisions(const char* files, int files_len) { return reinterpret_cast<decltype(&rc_serialize_decisions)>(nc::currentCoreDispatch().functions[277])(files, files_len); }
+int rc_split_blocks(const char* text, int len) { return reinterpret_cast<decltype(&rc_split_blocks)>(nc::currentCoreDispatch().functions[278])(text, len); }
+const uint8_t* rc_out_ptr(void) { return reinterpret_cast<decltype(&rc_out_ptr)>(nc::currentCoreDispatch().functions[279])(); }
+int rc_out_len(void) { return reinterpret_cast<decltype(&rc_out_len)>(nc::currentCoreDispatch().functions[280])(); }
+int rc_sort(const double* keys, int n, int transparent, int* order) { return reinterpret_cast<decltype(&rc_sort)>(nc::currentCoreDispatch().functions[281])(keys, n, transparent, order); }
+int rc_sort_cap(void) { return reinterpret_cast<decltype(&rc_sort_cap)>(nc::currentCoreDispatch().functions[282])(); }
+double* rc_sort_keys(void) { return reinterpret_cast<decltype(&rc_sort_keys)>(nc::currentCoreDispatch().functions[283])(); }
+int* rc_sort_order(void) { return reinterpret_cast<decltype(&rc_sort_order)>(nc::currentCoreDispatch().functions[284])(); }
+int rc_scene_cap(void) { return reinterpret_cast<decltype(&rc_scene_cap)>(nc::currentCoreDispatch().functions[285])(); }
+int rc_scene_material_cap(void) { return reinterpret_cast<decltype(&rc_scene_material_cap)>(nc::currentCoreDispatch().functions[286])(); }
+void rc_scene_reset(void) { return reinterpret_cast<decltype(&rc_scene_reset)>(nc::currentCoreDispatch().functions[287])(); }
+int rc_scene_create(void) { return reinterpret_cast<decltype(&rc_scene_create)>(nc::currentCoreDispatch().functions[288])(); }
+void rc_scene_destroy(int node) { return reinterpret_cast<decltype(&rc_scene_destroy)>(nc::currentCoreDispatch().functions[289])(node); }
+int rc_scene_high_water(void) { return reinterpret_cast<decltype(&rc_scene_high_water)>(nc::currentCoreDispatch().functions[290])(); }
+void* rc_scene_array(int what) { return reinterpret_cast<decltype(&rc_scene_array)>(nc::currentCoreDispatch().functions[291])(what); }
+void rc_scene_update(void) { return reinterpret_cast<decltype(&rc_scene_update)>(nc::currentCoreDispatch().functions[292])(); }
+int rc_scene_select(uint32_t layer_mask, int root) { return reinterpret_cast<decltype(&rc_scene_select)>(nc::currentCoreDispatch().functions[293])(layer_mask, root); }
+const int32_t* rc_scene_list(int which) { return reinterpret_cast<decltype(&rc_scene_list)>(nc::currentCoreDispatch().functions[294])(which); }
+int rc_scene_list_count(int which) { return reinterpret_cast<decltype(&rc_scene_list_count)>(nc::currentCoreDispatch().functions[295])(which); }
+const char* rc_vulkan_error(void) { return reinterpret_cast<decltype(&rc_vulkan_error)>(nc::currentCoreDispatch().functions[296])(); }
+int rc_variant_build(int family, uint32_t key) { return reinterpret_cast<decltype(&rc_variant_build)>(nc::currentCoreDispatch().functions[297])(family, key); }
+int rc_variant_key(int family, uint32_t facts, int num_dir, int num_hemi, int fog_mode) { return reinterpret_cast<decltype(&rc_variant_key)>(nc::currentCoreDispatch().functions[298])(family, facts, num_dir, num_hemi, fog_mode); }
+const uint8_t* rc_variant_ptr(void) { return reinterpret_cast<decltype(&rc_variant_ptr)>(nc::currentCoreDispatch().functions[299])(); }
+int rc_variant_const_count(void) { return reinterpret_cast<decltype(&rc_variant_const_count)>(nc::currentCoreDispatch().functions[300])(); }
+const char* rc_variant_const_name(int i) { return reinterpret_cast<decltype(&rc_variant_const_name)>(nc::currentCoreDispatch().functions[301])(i); }
+uint32_t rc_variant_const_value(int i) { return reinterpret_cast<decltype(&rc_variant_const_value)>(nc::currentCoreDispatch().functions[302])(i); }
+double* rc_lights_in(void) { return reinterpret_cast<decltype(&rc_lights_in)>(nc::currentCoreDispatch().functions[303])(); }
+double* rc_lights_view(void) { return reinterpret_cast<decltype(&rc_lights_view)>(nc::currentCoreDispatch().functions[304])(); }
+int rc_lights_pack(int n) { return reinterpret_cast<decltype(&rc_lights_pack)>(nc::currentCoreDispatch().functions[305])(n); }
+const float* rc_viewgun_lights(double eye_x, double eye_y, double eye_z, int use_grid) { return reinterpret_cast<decltype(&rc_viewgun_lights)>(nc::currentCoreDispatch().functions[306])(eye_x, eye_y, eye_z, use_grid); }
+const double* rc_lights_out(int which) { return reinterpret_cast<decltype(&rc_lights_out)>(nc::currentCoreDispatch().functions[307])(which); }
+int rc_lights_info(int what) { return reinterpret_cast<decltype(&rc_lights_info)>(nc::currentCoreDispatch().functions[308])(what); }
+const uint8_t* rc_frame_states(void) { return reinterpret_cast<decltype(&rc_frame_states)>(nc::currentCoreDispatch().functions[309])(); }
+int rc_object_state_size(void) { return reinterpret_cast<decltype(&rc_object_state_size)>(nc::currentCoreDispatch().functions[310])(); }
+int rc_object_state_fact_count(void) { return reinterpret_cast<decltype(&rc_object_state_fact_count)>(nc::currentCoreDispatch().functions[311])(); }
+const char* rc_object_state_fact_name(int i) { return reinterpret_cast<decltype(&rc_object_state_fact_name)>(nc::currentCoreDispatch().functions[312])(i); }
+double* rc_object_state_facts(void) { return reinterpret_cast<decltype(&rc_object_state_facts)>(nc::currentCoreDispatch().functions[313])(); }
+const uint8_t* rc_object_state_derive(void) { return reinterpret_cast<decltype(&rc_object_state_derive)>(nc::currentCoreDispatch().functions[314])(); }
+int rc_scene_material_set(int material_class) { return reinterpret_cast<decltype(&rc_scene_material_set)>(nc::currentCoreDispatch().functions[315])(material_class); }
+const uint8_t* rc_scene_material_state(int material_class) { return reinterpret_cast<decltype(&rc_scene_material_state)>(nc::currentCoreDispatch().functions[316])(material_class); }
+int rc_sort_run(int n, int transparent) { return reinterpret_cast<decltype(&rc_sort_run)>(nc::currentCoreDispatch().functions[317])(n, transparent); }
+void rc_predict_run(const double* steps, int n, double* out) { return reinterpret_cast<decltype(&rc_predict_run)>(nc::currentCoreDispatch().functions[318])(steps, n, out); }
+double rc_fog_ray(const double* planes, int n, const double* start, const double* end) { return reinterpret_cast<decltype(&rc_fog_ray)>(nc::currentCoreDispatch().functions[319])(planes, n, start, end); }
+int rc_bsp_load(const uint8_t* bytes, int len) { return reinterpret_cast<decltype(&rc_bsp_load)>(nc::currentCoreDispatch().functions[320])(bytes, len); }
+int rc_bsp_leafs(void) { return reinterpret_cast<decltype(&rc_bsp_leafs)>(nc::currentCoreDispatch().functions[321])(); }
+int rc_vis_clusters(void) { return reinterpret_cast<decltype(&rc_vis_clusters)>(nc::currentCoreDispatch().functions[322])(); }
+int rc_point_cluster(double x, double y, double z) { return reinterpret_cast<decltype(&rc_point_cluster)>(nc::currentCoreDispatch().functions[323])(x, y, z); }
+int rc_clusters_in_box(const double* mn, const double* mx, uint8_t* found) { return reinterpret_cast<decltype(&rc_clusters_in_box)>(nc::currentCoreDispatch().functions[324])(mn, mx, found); }
+int rc_cluster_visible(int from, int to) { return reinterpret_cast<decltype(&rc_cluster_visible)>(nc::currentCoreDispatch().functions[325])(from, to); }
+void text_init(void) { return reinterpret_cast<decltype(&text_init)>(nc::currentCoreDispatch().functions[326])(); }
+int text_add_font(const uint8_t* data, uint32_t len) { return reinterpret_cast<decltype(&text_add_font)>(nc::currentCoreDispatch().functions[327])(data, len); }
+int text_set_ui_scale(float scale) { return reinterpret_cast<decltype(&text_set_ui_scale)>(nc::currentCoreDispatch().functions[328])(scale); }
+int text_add_size(uint32_t px) { return reinterpret_cast<decltype(&text_add_size)>(nc::currentCoreDispatch().functions[329])(px); }
+void text_frame_begin(uint32_t raster_budget) { return reinterpret_cast<decltype(&text_frame_begin)>(nc::currentCoreDispatch().functions[330])(raster_budget); }
+int text_shape(const uint8_t* utf8, uint32_t len, uint32_t size_id, uint32_t flags) { return reinterpret_cast<decltype(&text_shape)>(nc::currentCoreDispatch().functions[331])(utf8, len, size_id, flags); }
+int32_t text_line_width26(int line) { return reinterpret_cast<decltype(&text_line_width26)>(nc::currentCoreDispatch().functions[332])(line); }
+uint32_t text_resolve(int line) { return reinterpret_cast<decltype(&text_resolve)>(nc::currentCoreDispatch().functions[333])(line); }
+const void* text_resolved(void) { return reinterpret_cast<decltype(&text_resolved)>(nc::currentCoreDispatch().functions[334])(); }
+uint32_t text_resolved_flags(void) { return reinterpret_cast<decltype(&text_resolved_flags)>(nc::currentCoreDispatch().functions[335])(); }
+const void* text_glyph_def(uint32_t slot) { return reinterpret_cast<decltype(&text_glyph_def)>(nc::currentCoreDispatch().functions[336])(slot); }
+const uint8_t* text_atlas_page(uint32_t size_id) { return reinterpret_cast<decltype(&text_atlas_page)>(nc::currentCoreDispatch().functions[337])(size_id); }
+uint32_t text_atlas_size(void) { return reinterpret_cast<decltype(&text_atlas_size)>(nc::currentCoreDispatch().functions[338])(); }
+const uint32_t* text_take_dirty(uint32_t size_id) { return reinterpret_cast<decltype(&text_take_dirty)>(nc::currentCoreDispatch().functions[339])(size_id); }
+uint32_t text_stat(int which) { return reinterpret_cast<decltype(&text_stat)>(nc::currentCoreDispatch().functions[340])(which); }
+void text_hud_init(void) { return reinterpret_cast<decltype(&text_hud_init)>(nc::currentCoreDispatch().functions[341])(); }
+void text_hud_reset(void) { return reinterpret_cast<decltype(&text_hud_reset)>(nc::currentCoreDispatch().functions[342])(); }
+void text_reset_hud(void) { return reinterpret_cast<decltype(&text_reset_hud)>(nc::currentCoreDispatch().functions[343])(); }
+void text_hud_begin(uint32_t fb_width, uint32_t fb_height) { return reinterpret_cast<decltype(&text_hud_begin)>(nc::currentCoreDispatch().functions[344])(fb_width, fb_height); }
+void text_hud_rect(uint32_t layer, float x, float y, float w, float h, uint32_t rgba) { return reinterpret_cast<decltype(&text_hud_rect)>(nc::currentCoreDispatch().functions[345])(layer, x, y, w, h, rgba); }
+uint32_t text_hud_text(uint32_t layer, float x, float y, uint32_t rgba, const uint8_t* utf8, uint32_t len, uint32_t size_id, uint32_t flags) { return reinterpret_cast<decltype(&text_hud_text)>(nc::currentCoreDispatch().functions[346])(layer, x, y, rgba, utf8, len, size_id, flags); }
+uint32_t text_hud_finish(void) { return reinterpret_cast<decltype(&text_hud_finish)>(nc::currentCoreDispatch().functions[347])(); }
+const uint8_t* text_hud_out(void) { return reinterpret_cast<decltype(&text_hud_out)>(nc::currentCoreDispatch().functions[348])(); }
+int32_t text_measure26(const uint8_t* utf8, uint32_t len, uint32_t size_id, uint32_t flags) { return reinterpret_cast<decltype(&text_measure26)>(nc::currentCoreDispatch().functions[349])(utf8, len, size_id, flags); }
+uint32_t text_size_for_px(uint32_t px) { return reinterpret_cast<decltype(&text_size_for_px)>(nc::currentCoreDispatch().functions[350])(px); }
+uint32_t text_hud_text_ql(uint32_t layer, float x, float y, uint32_t rgba, const uint8_t* utf8, uint32_t len, uint32_t size_id, uint32_t flags) { return reinterpret_cast<decltype(&text_hud_text_ql)>(nc::currentCoreDispatch().functions[351])(layer, x, y, rgba, utf8, len, size_id, flags); }
+uint32_t text_plate_bake(const uint8_t* name, uint32_t name_len, const uint8_t* sub, uint32_t sub_len) { return reinterpret_cast<decltype(&text_plate_bake)>(nc::currentCoreDispatch().functions[352])(name, name_len, sub, sub_len); }
+uint32_t text_plate_bake_color(const uint8_t* name, uint32_t name_len, const uint8_t* sub, uint32_t sub_len, uint32_t rgba) { return reinterpret_cast<decltype(&text_plate_bake_color)>(nc::currentCoreDispatch().functions[353])(name, name_len, sub, sub_len, rgba); }
+const uint8_t* text_plate_pixels(void) { return reinterpret_cast<decltype(&text_plate_pixels)>(nc::currentCoreDispatch().functions[354])(); }
+uint32_t text_board_bake(const uint8_t* text, uint32_t len, uint32_t rgba) { return reinterpret_cast<decltype(&text_board_bake)>(nc::currentCoreDispatch().functions[355])(text, len, rgba); }
+const uint8_t* text_board_pixels(void) { return reinterpret_cast<decltype(&text_board_pixels)>(nc::currentCoreDispatch().functions[356])(); }
+uint32_t text_hud_text_wrapped(uint32_t layer, float x, float y, uint32_t rgba, const uint8_t* utf8, uint32_t len, uint32_t size_id, uint32_t flags, uint32_t max_width_px, uint32_t max_lines) { return reinterpret_cast<decltype(&text_hud_text_wrapped)>(nc::currentCoreDispatch().functions[357])(layer, x, y, rgba, utf8, len, size_id, flags, max_width_px, max_lines); }
+void text_hud_timer_status(const uint8_t* utf8, uint32_t len) { return reinterpret_cast<decltype(&text_hud_timer_status)>(nc::currentCoreDispatch().functions[358])(utf8, len); }
+uint32_t text_hud_produce(const TextHudState* state) { return reinterpret_cast<decltype(&text_hud_produce)>(nc::currentCoreDispatch().functions[359])(state); }
+uint32_t text_hud_speedometer(const TextSpeedState* state) { return reinterpret_cast<decltype(&text_hud_speedometer)>(nc::currentCoreDispatch().functions[360])(state); }
+uint32_t text_hud_fps(uint32_t fb_width, uint32_t fb_height, int32_t fps, float x, float y, float scale, uint32_t hidden) { return reinterpret_cast<decltype(&text_hud_fps)>(nc::currentCoreDispatch().functions[361])(fb_width, fb_height, fps, x, y, scale, hidden); }
+void text_hud_layout_begin(void) { return reinterpret_cast<decltype(&text_hud_layout_begin)>(nc::currentCoreDispatch().functions[362])(); }
+uint32_t text_hud_layout_set(const uint8_t* name, uint32_t len, double value) { return reinterpret_cast<decltype(&text_hud_layout_set)>(nc::currentCoreDispatch().functions[363])(name, len, value); }
+void text_hud_chat_layout(TextChatLayout* out) { return reinterpret_cast<decltype(&text_hud_chat_layout)>(nc::currentCoreDispatch().functions[364])(out); }
+void text_hud_layout_view(uint32_t speedo_style, uint32_t player_hud_visible) { return reinterpret_cast<decltype(&text_hud_layout_view)>(nc::currentCoreDispatch().functions[365])(speedo_style, player_hud_visible); }
+void text_hud_set_weapon_table(const uint32_t* rgba, const int32_t* lowAmmo, uint32_t count) { return reinterpret_cast<decltype(&text_hud_set_weapon_table)>(nc::currentCoreDispatch().functions[366])(rgba, lowAmmo, count); }
+void text_hud_set_powerup_table(const uint32_t* rgba, const uint32_t* icon, uint32_t count, const uint8_t* labels, const uint32_t* labelLen) { return reinterpret_cast<decltype(&text_hud_set_powerup_table)>(nc::currentCoreDispatch().functions[367])(rgba, icon, count, labels, labelLen); }
+void* text_hud_layout_addr(void) { return reinterpret_cast<decltype(&text_hud_layout_addr)>(nc::currentCoreDispatch().functions[368])(); }
+void* text_hud_frame_addr(void) { return reinterpret_cast<decltype(&text_hud_frame_addr)>(nc::currentCoreDispatch().functions[369])(); }
+uint32_t text_hud_frame_go(void) { return reinterpret_cast<decltype(&text_hud_frame_go)>(nc::currentCoreDispatch().functions[370])(); }
+uint32_t text_hud_chat(float left, float bottom, uint32_t width_px, uint32_t height_px, uint32_t size_id, uint32_t rgba, const uint8_t* utf8, uint32_t len, uint32_t scroll_lines, uint32_t style) { return reinterpret_cast<decltype(&text_hud_chat)>(nc::currentCoreDispatch().functions[371])(left, bottom, width_px, height_px, size_id, rgba, utf8, len, scroll_lines, style); }
+int32_t text_hud_input(uint32_t layer, float left, float baseline, uint32_t width_px, uint32_t size_id, uint32_t rgba, const uint8_t* utf8, uint32_t len, uint32_t caret_byte, uint32_t blink_on, uint32_t style) { return reinterpret_cast<decltype(&text_hud_input)>(nc::currentCoreDispatch().functions[372])(layer, left, baseline, width_px, size_id, rgba, utf8, len, caret_byte, blink_on, style); }
+uint32_t text_wrap_lines(const uint8_t* utf8, uint32_t len, uint32_t size_id, uint32_t flags, uint32_t max_width_px, uint32_t max_lines) { return reinterpret_cast<decltype(&text_wrap_lines)>(nc::currentCoreDispatch().functions[373])(utf8, len, size_id, flags, max_width_px, max_lines); }
+uint32_t text_hud_lines(uint32_t layer, float ax, float ay, uint32_t h_align, uint32_t v_align, uint32_t size_id, uint32_t rgba, uint32_t shadow, int32_t line_gap, const uint8_t* utf8, uint32_t len, uint32_t style) { return reinterpret_cast<decltype(&text_hud_lines)>(nc::currentCoreDispatch().functions[374])(layer, ax, ay, h_align, v_align, size_id, rgba, shadow, line_gap, utf8, len, style); }
+uint32_t text_hud_weapon_bar(const TextWeaponBar* bar, const TextWeaponItem* items) { return reinterpret_cast<decltype(&text_hud_weapon_bar)>(nc::currentCoreDispatch().functions[375])(bar, items); }
+uint32_t text_hud_powerups(const TextPowerups* p, const TextPowerup* items, const uint8_t* labels) { return reinterpret_cast<decltype(&text_hud_powerups)>(nc::currentCoreDispatch().functions[376])(p, items, labels); }
+void text_hud_set_oled(uint32_t rows, uint32_t widgets) { return reinterpret_cast<decltype(&text_hud_set_oled)>(nc::currentCoreDispatch().functions[377])(rows, widgets); }
+void text_hud_alpha_begin(uint32_t alpha255) { return reinterpret_cast<decltype(&text_hud_alpha_begin)>(nc::currentCoreDispatch().functions[378])(alpha255); }
+void text_hud_alpha_end(void) { return reinterpret_cast<decltype(&text_hud_alpha_end)>(nc::currentCoreDispatch().functions[379])(); }
+int text_add_style_font(uint32_t style, const uint8_t* data, uint32_t len) { return reinterpret_cast<decltype(&text_add_style_font)>(nc::currentCoreDispatch().functions[380])(style, data, len); }
+uint32_t text_hud_rows(const TextRowsBlock* block, const TextRun* runs, const uint8_t* utf8) { return reinterpret_cast<decltype(&text_hud_rows)>(nc::currentCoreDispatch().functions[381])(block, runs, utf8); }
+void* text_hud_row_slot_addr(uint32_t slot) { return reinterpret_cast<decltype(&text_hud_row_slot_addr)>(nc::currentCoreDispatch().functions[382])(slot); }
+void* text_hud_chat_store_addr(void) { return reinterpret_cast<decltype(&text_hud_chat_store_addr)>(nc::currentCoreDispatch().functions[383])(); }
+void* text_hud_input_store_addr(void) { return reinterpret_cast<decltype(&text_hud_input_store_addr)>(nc::currentCoreDispatch().functions[384])(); }
+uint32_t text_hud_row_slot_info(uint32_t what) { return reinterpret_cast<decltype(&text_hud_row_slot_info)>(nc::currentCoreDispatch().functions[385])(what); }
+uint32_t text_hud_row_slot_draw(uint32_t slot) { return reinterpret_cast<decltype(&text_hud_row_slot_draw)>(nc::currentCoreDispatch().functions[386])(slot); }
+uint32_t text_hud_recipe(uint32_t kind, const TextRecipeIn* in, const uint8_t* utf8) { return reinterpret_cast<decltype(&text_hud_recipe)>(nc::currentCoreDispatch().functions[387])(kind, in, utf8); }
+int32_t text_hud_el_set(uint32_t element, uint32_t kind, const TextRecipeIn* in, const uint8_t* utf8, double until_ms) { return reinterpret_cast<decltype(&text_hud_el_set)>(nc::currentCoreDispatch().functions[388])(element, kind, in, utf8, until_ms); }
+void text_hud_el_clear(uint32_t element) { return reinterpret_cast<decltype(&text_hud_el_clear)>(nc::currentCoreDispatch().functions[389])(element); }
+void text_hud_el_clear_all(void) { return reinterpret_cast<decltype(&text_hud_el_clear_all)>(nc::currentCoreDispatch().functions[390])(); }
+uint32_t text_hud_el_frame(uint32_t fb_width, uint32_t fb_height, double now_ms) { return reinterpret_cast<decltype(&text_hud_el_frame)>(nc::currentCoreDispatch().functions[391])(fb_width, fb_height, now_ms); }
+uint32_t text_hud_el_frame_part(uint32_t fb_width, uint32_t fb_height, double now_ms, uint32_t part) { return reinterpret_cast<decltype(&text_hud_el_frame_part)>(nc::currentCoreDispatch().functions[392])(fb_width, fb_height, now_ms, part); }
+uint32_t text_hud_el_rects(uint32_t element, float* out, uint32_t max_runs) { return reinterpret_cast<decltype(&text_hud_el_rects)>(nc::currentCoreDispatch().functions[393])(element, out, max_runs); }
+uint32_t text_hud_box(uint32_t id, float* out) { return reinterpret_cast<decltype(&text_hud_box)>(nc::currentCoreDispatch().functions[394])(id, out); }
+void text_lv_clear(uint32_t view) { return reinterpret_cast<decltype(&text_lv_clear)>(nc::currentCoreDispatch().functions[395])(view); }
+void text_lv_config(uint32_t view, uint32_t width_px, uint32_t height_px, uint32_t size_id, uint32_t style, uint32_t gap_px, uint32_t max_entries) { return reinterpret_cast<decltype(&text_lv_config)>(nc::currentCoreDispatch().functions[396])(view, width_px, height_px, size_id, style, gap_px, max_entries); }
+int32_t text_lv_append(uint32_t view, const uint8_t* utf8, uint32_t len, uint32_t rgba, uint32_t flags, uint32_t group) { return reinterpret_cast<decltype(&text_lv_append)>(nc::currentCoreDispatch().functions[397])(view, utf8, len, rgba, flags, group); }
+void text_lv_set_repeat(uint32_t view, uint32_t repeats_more) { return reinterpret_cast<decltype(&text_lv_set_repeat)>(nc::currentCoreDispatch().functions[398])(view, repeats_more); }
+void text_lv_pop(uint32_t view) { return reinterpret_cast<decltype(&text_lv_pop)>(nc::currentCoreDispatch().functions[399])(view); }
+uint32_t text_lv_group_collapse(uint32_t view, uint32_t group, uint32_t collapsed) { return reinterpret_cast<decltype(&text_lv_group_collapse)>(nc::currentCoreDispatch().functions[400])(view, group, collapsed); }
+uint32_t text_lv_group_is_collapsed(uint32_t view, uint32_t group) { return reinterpret_cast<decltype(&text_lv_group_is_collapsed)>(nc::currentCoreDispatch().functions[401])(view, group); }
+void text_lv_scroll(uint32_t view, int32_t delta_px) { return reinterpret_cast<decltype(&text_lv_scroll)>(nc::currentCoreDispatch().functions[402])(view, delta_px); }
+void text_lv_scroll_page(uint32_t view, int32_t dir) { return reinterpret_cast<decltype(&text_lv_scroll_page)>(nc::currentCoreDispatch().functions[403])(view, dir); }
+void text_lv_scroll_end(uint32_t view, uint32_t to_bottom) { return reinterpret_cast<decltype(&text_lv_scroll_end)>(nc::currentCoreDispatch().functions[404])(view, to_bottom); }
+uint32_t text_lv_line_height(uint32_t view) { return reinterpret_cast<decltype(&text_lv_line_height)>(nc::currentCoreDispatch().functions[405])(view); }
+void text_lv_state(uint32_t view, float* out4) { return reinterpret_cast<decltype(&text_lv_state)>(nc::currentCoreDispatch().functions[406])(view, out4); }
+uint32_t text_lv_has_selection(uint32_t view) { return reinterpret_cast<decltype(&text_lv_has_selection)>(nc::currentCoreDispatch().functions[407])(view); }
+void text_lv_select_clear(uint32_t view) { return reinterpret_cast<decltype(&text_lv_select_clear)>(nc::currentCoreDispatch().functions[408])(view); }
+void text_lv_select_all(uint32_t view) { return reinterpret_cast<decltype(&text_lv_select_all)>(nc::currentCoreDispatch().functions[409])(view); }
+uint32_t text_lv_copy(uint32_t view) { return reinterpret_cast<decltype(&text_lv_copy)>(nc::currentCoreDispatch().functions[410])(view); }
+void* text_lv_copy_addr(void) { return reinterpret_cast<decltype(&text_lv_copy_addr)>(nc::currentCoreDispatch().functions[411])(); }
+uint32_t text_lv_pointer(uint32_t view, uint32_t event, float x, float y, uint32_t mods) { return reinterpret_cast<decltype(&text_lv_pointer)>(nc::currentCoreDispatch().functions[412])(view, event, x, y, mods); }
+uint32_t text_lv_tick(uint32_t view, double dt_ms) { return reinterpret_cast<decltype(&text_lv_tick)>(nc::currentCoreDispatch().functions[413])(view, dt_ms); }
+uint32_t text_lv_draw(uint32_t view, float left, float top, uint32_t width_px, uint32_t height_px, uint32_t size_id, uint32_t style, uint32_t gap_px, uint32_t sel_rgba, uint32_t layer) { return reinterpret_cast<decltype(&text_lv_draw)>(nc::currentCoreDispatch().functions[414])(view, left, top, width_px, height_px, size_id, style, gap_px, sel_rgba, layer); }
+uint32_t text_hud_ql_speedo(uint32_t fb_width, uint32_t fb_height, uint32_t mode, double speed, double max, double now_ms) { return reinterpret_cast<decltype(&text_hud_ql_speedo)>(nc::currentCoreDispatch().functions[415])(fb_width, fb_height, mode, speed, max, now_ms); }
+uint32_t text_hud_clippy(uint32_t fb_width, uint32_t fb_height, double shown_ms, const uint8_t* utf8, uint32_t len) { return reinterpret_cast<decltype(&text_hud_clippy)>(nc::currentCoreDispatch().functions[416])(fb_width, fb_height, shown_ms, utf8, len); }
+uint32_t text_tab_set_json(const uint8_t* utf8, uint32_t len) { return reinterpret_cast<decltype(&text_tab_set_json)>(nc::currentCoreDispatch().functions[417])(utf8, len); }
+uint8_t* text_tab_input(void) { return reinterpret_cast<decltype(&text_tab_input)>(nc::currentCoreDispatch().functions[418])(); }
+uint32_t text_tab_input_cap(void) { return reinterpret_cast<decltype(&text_tab_input_cap)>(nc::currentCoreDispatch().functions[419])(); }
+void text_tab_set_held(uint32_t held) { return reinterpret_cast<decltype(&text_tab_set_held)>(nc::currentCoreDispatch().functions[420])(held); }
+void text_tab_clear(void) { return reinterpret_cast<decltype(&text_tab_clear)>(nc::currentCoreDispatch().functions[421])(); }
+void text_tab_set_clock(const uint8_t* utf8, uint32_t len) { return reinterpret_cast<decltype(&text_tab_set_clock)>(nc::currentCoreDispatch().functions[422])(utf8, len); }
+uint32_t text_tab_state(void) { return reinterpret_cast<decltype(&text_tab_state)>(nc::currentCoreDispatch().functions[423])(); }
+uint32_t text_tab_draw(uint32_t fb_width, uint32_t fb_height) { return reinterpret_cast<decltype(&text_tab_draw)>(nc::currentCoreDispatch().functions[424])(fb_width, fb_height); }
+uint32_t text_caret_from_x(const uint8_t* utf8, uint32_t len, uint32_t size_id, uint32_t style, int32_t x_px) { return reinterpret_cast<decltype(&text_caret_from_x)>(nc::currentCoreDispatch().functions[425])(utf8, len, size_id, style, x_px); }
+void text_hud_cgaz(const TextCgazState* state) { return reinterpret_cast<decltype(&text_hud_cgaz)>(nc::currentCoreDispatch().functions[426])(state); }
+int32_t text_caret_x26(const uint8_t* utf8, uint32_t len, uint32_t size_id, uint32_t style, uint32_t caret_byte) { return reinterpret_cast<decltype(&text_caret_x26)>(nc::currentCoreDispatch().functions[427])(utf8, len, size_id, style, caret_byte); }
+void text_hud_selection(uint32_t layer, float left, float baseline, uint32_t width_px, uint32_t size_id, uint32_t style, const uint8_t* utf8, uint32_t len, uint32_t caret_byte, uint32_t from_byte, uint32_t to_byte, uint32_t rgba) { return reinterpret_cast<decltype(&text_hud_selection)>(nc::currentCoreDispatch().functions[428])(layer, left, baseline, width_px, size_id, style, utf8, len, caret_byte, from_byte, to_byte, rgba); }
+double text_hud_minimap(const TextMinimapState* state, const float* trail_xz, const float* ghost_xz) { return reinterpret_cast<decltype(&text_hud_minimap)>(nc::currentCoreDispatch().functions[429])(state, trail_xz, ghost_xz); }
+double text_hud_minimap_live(const TextMinimapState* state, const struct QcMinimapOut* view, const float* trail_xz, const float* ghost_xz) { return reinterpret_cast<decltype(&text_hud_minimap_live)>(nc::currentCoreDispatch().functions[430])(state, view, trail_xz, ghost_xz); }
+double text_minimap_width(uint32_t zoom, double S, double range, double speed, double prev, double dt, double scale) { return reinterpret_cast<decltype(&text_minimap_width)>(nc::currentCoreDispatch().functions[431])(zoom, S, range, speed, prev, dt, scale); }
+void text_tf_config(double x, double y, uint32_t w, uint32_t h, double font_px, double con_height, double con_opacity, double con_scale) { return reinterpret_cast<decltype(&text_tf_config)>(nc::currentCoreDispatch().functions[432])(x, y, w, h, font_px, con_height, con_opacity, con_scale); }
+uint32_t text_tf_vocab(uint32_t kind , const uint8_t* utf8_lines, uint32_t len) { return reinterpret_cast<decltype(&text_tf_vocab)>(nc::currentCoreDispatch().functions[433])(kind, utf8_lines, len); }
+void* text_tf_stage_addr(void) { return reinterpret_cast<decltype(&text_tf_stage_addr)>(nc::currentCoreDispatch().functions[434])(); }
+uint32_t text_tf_stage_cap(void) { return reinterpret_cast<decltype(&text_tf_stage_cap)>(nc::currentCoreDispatch().functions[435])(); }
+uint32_t text_tf_complete(const uint8_t* utf8, uint32_t len) { return reinterpret_cast<decltype(&text_tf_complete)>(nc::currentCoreDispatch().functions[436])(utf8, len); }
+void* text_tf_complete_addr(void) { return reinterpret_cast<decltype(&text_tf_complete_addr)>(nc::currentCoreDispatch().functions[437])(); }
+uint32_t text_cmd_call(uint32_t op, const uint8_t* in, uint32_t in_len) { return reinterpret_cast<decltype(&text_cmd_call)>(nc::currentCoreDispatch().functions[438])(op, in, in_len); }
+void* text_cmd_in_addr(void) { return reinterpret_cast<decltype(&text_cmd_in_addr)>(nc::currentCoreDispatch().functions[439])(); }
+uint32_t text_cmd_in_cap(void) { return reinterpret_cast<decltype(&text_cmd_in_cap)>(nc::currentCoreDispatch().functions[440])(); }
+void* text_cmd_out_addr(void) { return reinterpret_cast<decltype(&text_cmd_out_addr)>(nc::currentCoreDispatch().functions[441])(); }
+uint32_t text_tf_open(uint32_t mode, uint32_t suppress_key) { return reinterpret_cast<decltype(&text_tf_open)>(nc::currentCoreDispatch().functions[442])(mode, suppress_key); }
+uint32_t text_tf_close(uint32_t reason) { return reinterpret_cast<decltype(&text_tf_close)>(nc::currentCoreDispatch().functions[443])(reason); }
+uint32_t text_tf_state(void) { return reinterpret_cast<decltype(&text_tf_state)>(nc::currentCoreDispatch().functions[444])(); }
+uint32_t text_tf_key(uint32_t key, uint32_t mods, uint32_t down) { return reinterpret_cast<decltype(&text_tf_key)>(nc::currentCoreDispatch().functions[445])(key, mods, down); }
+uint32_t text_tf_char(uint32_t codepoint) { return reinterpret_cast<decltype(&text_tf_char)>(nc::currentCoreDispatch().functions[446])(codepoint); }
+uint32_t text_tf_commit(const uint8_t* utf8, uint32_t len) { return reinterpret_cast<decltype(&text_tf_commit)>(nc::currentCoreDispatch().functions[447])(utf8, len); }
+uint32_t text_tf_paste(const uint8_t* utf8, uint32_t len) { return reinterpret_cast<decltype(&text_tf_paste)>(nc::currentCoreDispatch().functions[448])(utf8, len); }
+uint32_t text_tf_preedit(const uint8_t* utf8, uint32_t len, uint32_t cursor_from, uint32_t cursor_to, uint32_t underline_from, uint32_t underline_to) { return reinterpret_cast<decltype(&text_tf_preedit)>(nc::currentCoreDispatch().functions[449])(utf8, len, cursor_from, cursor_to, underline_from, underline_to); }
+uint32_t text_tf_pointer(uint32_t event, float x, float y, uint32_t mods, uint32_t buttons) { return reinterpret_cast<decltype(&text_tf_pointer)>(nc::currentCoreDispatch().functions[450])(event, x, y, mods, buttons); }
+uint32_t text_tf_wheel(float x, float y, float delta_px) { return reinterpret_cast<decltype(&text_tf_wheel)>(nc::currentCoreDispatch().functions[451])(x, y, delta_px); }
+uint32_t text_tf_tick(double dt_ms) { return reinterpret_cast<decltype(&text_tf_tick)>(nc::currentCoreDispatch().functions[452])(dt_ms); }
+void text_tf_caret_rect(float* out4) { return reinterpret_cast<decltype(&text_tf_caret_rect)>(nc::currentCoreDispatch().functions[453])(out4); }
+uint32_t text_tf_poll(TextFieldEvent* out) { return reinterpret_cast<decltype(&text_tf_poll)>(nc::currentCoreDispatch().functions[454])(out); }
+const uint8_t* text_tf_event_bytes(void) { return reinterpret_cast<decltype(&text_tf_event_bytes)>(nc::currentCoreDispatch().functions[455])(); }
+uint32_t text_tf_draw(uint32_t fb_width, uint32_t fb_height, double now_ms) { return reinterpret_cast<decltype(&text_tf_draw)>(nc::currentCoreDispatch().functions[456])(fb_width, fb_height, now_ms); }
+uint32_t text_tf_preview(uint32_t mode , const uint8_t* utf8, uint32_t len) { return reinterpret_cast<decltype(&text_tf_preview)>(nc::currentCoreDispatch().functions[457])(mode, utf8, len); }
+uint32_t text_tf_info(uint32_t what) { return reinterpret_cast<decltype(&text_tf_info)>(nc::currentCoreDispatch().functions[458])(what); }
+const uint8_t* text_tf_bytes(uint32_t what) { return reinterpret_cast<decltype(&text_tf_bytes)>(nc::currentCoreDispatch().functions[459])(what); }
+uint8_t* text_font_store(void) { return reinterpret_cast<decltype(&text_font_store)>(nc::currentCoreDispatch().functions[460])(); }
+uint32_t text_font_store_size(void) { return reinterpret_cast<decltype(&text_font_store_size)>(nc::currentCoreDispatch().functions[461])(); }
+int qc_split_begin(int64_t origin_ns, QcClockFn clock) { return reinterpret_cast<decltype(&qc_split_begin)>(nc::splitLive[0])(origin_ns, clock); }
+int qc_split_end(void) { return reinterpret_cast<decltype(&qc_split_end)>(nc::splitLive[1])(); }
+int qc_in_motion(double dx, double dy, int64_t at_ns) { return reinterpret_cast<decltype(&qc_in_motion)>(nc::splitLive[2])(dx, dy, at_ns); }
+int qc_in_key(uint32_t code, int kind, int64_t at_ns, QcAction* actions, int capacity) { return reinterpret_cast<decltype(&qc_in_key)>(nc::splitLive[3])(code, kind, at_ns, actions, capacity); }
+int64_t qc_cmd_post(int op, const double* in16, const char* text, int len) { return reinterpret_cast<decltype(&qc_cmd_post)>(nc::splitLive[4])(op, in16, text, len); }
+int qc_cmd_poll(QcCmdReply* out) { return reinterpret_cast<decltype(&qc_cmd_poll)>(nc::splitLive[5])(out); }
+int64_t qc_view_post_follow(int number) { return reinterpret_cast<decltype(&qc_view_post_follow)>(nc::splitLive[6])(number); }
+int64_t qc_view_post_savepos(const char* name, int len) { return reinterpret_cast<decltype(&qc_view_post_savepos)>(nc::splitLive[7])(name, len); }
+int qc_own_run(int64_t now_ns, int max_ticks, QcOwnReport* out) { return reinterpret_cast<decltype(&qc_own_run)>(nc::splitLive[8])(now_ns, max_ticks, out); }
+int qc_own_rebase(int64_t origin_ns) { return reinterpret_cast<decltype(&qc_own_rebase)>(nc::splitLive[9])(origin_ns); }
+int qc_view_acquire(QcViewInfo* out) { return reinterpret_cast<decltype(&qc_view_acquire)>(nc::splitLive[10])(out); }
+int qc_view_pump(void) { return reinterpret_cast<decltype(&qc_view_pump)>(nc::splitLive[11])(); }
+int qc_view_events(QcTickEvent* out, int capacity) { return reinterpret_cast<decltype(&qc_view_events)>(nc::splitLive[12])(out, capacity); }
+int qc_view_camera(int64_t now_ns, const QcViewCameraIn* in, QcCamera* out) { return reinterpret_cast<decltype(&qc_view_camera)>(nc::splitLive[13])(now_ns, in, out); }
+uint32_t qc_view_held_mask(void) { return reinterpret_cast<decltype(&qc_view_held_mask)>(nc::splitLive[14])(); }
+int qc_view_net_state(int64_t now_ns) { return reinterpret_cast<decltype(&qc_view_net_state)>(nc::splitLive[15])(now_ns); }
+int qc_view_run_result(QcViewRun* out) { return reinterpret_cast<decltype(&qc_view_run_result)>(nc::splitLive[16])(out); }
+int qc_view_run_release(int handle) { return reinterpret_cast<decltype(&qc_view_run_release)>(nc::splitLive[17])(handle); }
 }  // extern "C"

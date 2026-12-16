@@ -1,6 +1,7 @@
 #include "image_strength.h"
 #define _USE_MATH_DEFINES
 #include "nc_world.h"
+#include "nc_shader_stages.h"
 #include "nc_shader.h"
 #include "nc_json.h"
 #include "nc_coreload.h"
@@ -716,6 +717,20 @@ bool World::load(const Context& ctx, const FileSource& fsrc, const std::string& 
     for (auto& k : chk) if (rc_plan_sizeof(k.what) != (int)k.size) { logf("core and client disagree on the size of %s (%d vs %zu)", k.name, rc_plan_sizeof(k.what), k.size); return false; } }
   const unsigned lumpOff = rd32(&bsp[8]), lumpLen = rd32(&bsp[12]); w.entities.assign((const char*)&bsp[lumpOff], lumpLen);
   const std::vector<uint8_t> entBytes(w.entities.begin(), w.entities.end());
+  {
+    // Like the browser, settle which stage images exist before the core reads the scripts.
+    std::set<std::string> used;
+    const size_t at = rd32(&bsp[16]), len = rd32(&bsp[20]);
+    for (size_t i = at; i + 72 <= at + len && i + 72 <= bsp.size(); i += 72) {
+      const char* shaderName = (const char*)&bsp[i];
+      used.insert(lower(std::string(shaderName, strnlen(shaderName, 64))));
+    }
+    for (auto& source : shaderSources) dropMissingStages(source.bytes, used, [&](const std::string& name) {
+      const size_t dot = name.find_last_of('.'), slash = name.find_last_of('/');
+      const bool ext = dot != std::string::npos && (slash == std::string::npos || dot > slash);
+      return fsrc.exists(name) || w.texFileExists(ext ? name.substr(0, dot) : name);
+    });
+  }
 
   // ---- the core: map -> batches -> world scene in the Vulkan dialect. The core refuses a world with 10 or more fog volumes: retry with fewer.
   const std::vector<int> caps = getenv("QRAZY_NC_NOFOG") ? std::vector<int>{0} : std::vector<int>{8, 4, 2, 1, 0};   // QRAZY_NC_NOFOG: no map fog volumes (a diagnostic)

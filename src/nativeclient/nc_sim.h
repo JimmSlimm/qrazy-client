@@ -55,6 +55,8 @@ class Sim {
   // The weapon and world events of the ticks since the last drain (qrazy_core_api.h QcEvent): shots, impacts, projectiles, explosions, the rail beam, the hook ...
   struct Event { int type = 0, weapon = 0; double pos[3] = {}, dir[3] = {}, to[3] = {}, vel[3] = {}; int id = 0, surface = 0; double radius = 0; };
   void drainEvents(std::vector<Event>& out);
+  static Event convert(const QcEvent& q);
+  void noteCommand(const double* state);   // a command reply of the split core: the countdown freeze
   // The CGaz strafe HUD numbers the last tick took (a 136-byte QcCgaz = TextCgazState); false when it took no snapshot (draw nothing).
   bool cgaz(void* out136) const;
   // The player is on a slick surface (the last tick).

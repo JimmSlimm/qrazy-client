@@ -156,6 +156,22 @@ std::shared_ptr<Sound> makeSound(std::vector<float>& src, int ch, int rate, int 
     for (int c = 0; c < outCh; ++c) s->data[f * (size_t)outCh + (size_t)c] = flat[i0 * (size_t)outCh + (size_t)c] * (1 - t) + flat[i1 * (size_t)outCh + (size_t)c] * t; }
   return s;
 }
+// Port of hook-audio.js hookHitSamples: a damped knock with a brief higher contact sound, 150 ms mono.
+static std::shared_ptr<Sound> hookHitSound(int rate) {
+  auto sound = std::make_shared<Sound>();
+  const size_t n = size_t(std::lround(rate * 0.15));
+  sound->data.resize(n);
+  const double tau = 6.283185307179586;
+  for (size_t i = 0; i < n; ++i) {
+    const double t = double(i) / rate;
+    const double fade = std::min({1.0, t / 0.002, double(n - 1 - i) / (0.012 * rate)});
+    sound->data[i] = float(fade * (0.46 * std::exp(-26 * t) * std::sin(tau * 320 * t)
+                                 + 0.22 * std::exp(-38 * t) * std::sin(tau * 870 * t)
+                                 + 0.11 * std::exp(-65 * t) * std::sin(tau * 1730 * t)));
+  }
+  return sound;
+}
+
 // ---- the game's synthesized cues (audio.js SYNTH_NOTES / SYNTH_STYLE): each note is a set of oscillators with a linear attack and an exponential fade to 0.001, summed into one mono buffer
 static std::shared_ptr<Sound> synthSound(const std::string& kind, int rate) {
   const int count = qc_sound_synth(kind.data(), int(kind.size()), nullptr, 0);
@@ -209,7 +225,7 @@ static std::shared_ptr<Sound> decodeSound(const FileSource* files, int mapArchiv
   bool found = (mapSound && decode(name, true)) || decode(name);
   if (!found && name.compare(0, 6, "funny/") == 0) {
     const auto clip = name.substr(special ? 14 : 6);
-    found = decode("funny-sounds-2/" + clip) || decode("funny-sounds-3/" + clip) || decode("funny-sounds-4/" + clip);
+    if (files) for (const std::string& path : files->funnyClips(clip)) if ((found = decode(path))) break;
   }
   if (found) sound = makeSound(pcm, ch, sr, rate);
   return sound;
@@ -237,6 +253,7 @@ struct Audio::Impl {
       std::vector<float> pcm(asset.begin, asset.end);
       cache[asset.cue] = makeSound(pcm, 1, asset.rate, rate);
     }
+    cache["weapons/grapple/graphit"] = hookHitSound(rate);   // chain and web hooks, spectators included
   }
 
   std::shared_ptr<Sound> load(const std::string& name) {

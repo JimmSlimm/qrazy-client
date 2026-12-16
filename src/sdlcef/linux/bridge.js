@@ -406,7 +406,7 @@
 
 
   let clientNoticeState=null, clientNoticeDismissed='', clientCheckBusy=false, clientCheckTime=0, clientMessage=null;
-  let clientUpdateBusy=false, clientUpdateMessage='', clientUpdateGeneration=0;
+  let clientUpdateBusy=false, clientUpdateDone, clientUpdateMessage='', clientUpdateGeneration=0;
   const clientMessageKey='qrazy-client-message-seen', clientMessageDismissedNow=new Set();
   function clientMessageSeen(id){
     if(clientMessageDismissedNow.has(id))return true;
@@ -431,6 +431,8 @@
     const activity=updateActivity(install?'Preparing to install the Qrazy update…':
       knownAvailable?'Downloading and verifying the Qrazy update…':'Checking for and downloading a Qrazy update…');
     clientUpdateBusy=true;
+    let finish;
+    clientUpdateDone=new Promise(resolve=>{finish=resolve;});
     ++clientUpdateGeneration;
     clientUpdateMessage='';
     try {
@@ -451,12 +453,14 @@
     } finally {
       activity.remove();
       clientUpdateBusy=false;
+      finish();
     }
   }
   async function checkClientNotice() {
     const menu=document.getElementById('overlay');
     if(!menu||!menu.getClientRects().length||document.visibilityState==='hidden'||!document.hasFocus()||clientCheckBusy||clientUpdateBusy||Date.now()-clientCheckTime<5*60*1000)return;
     clientCheckBusy=true;
+    clientCheckTime=Date.now();
     const generation=clientUpdateGeneration;
     try { const reply=await rpc('update-notice');if(generation===clientUpdateGeneration&&reply.ok&&reply.data){clientCheckTime=Date.now();clientNoticeState=reply.data;clientMessage=reply.data.notice||null;renderClientNotice();} }
     catch { /* Offline checks stay quiet; the manual check remains available. */ }
@@ -642,7 +646,24 @@
       },diagnosticActions);
       action('Copy report',async()=>{if(!report.textContent)return;await rpc('clipboard-write',{text:report.textContent+(symptoms.value.trim()?'\n\nPlayer observations:\n'+symptoms.value.trim():'')});},diagnosticActions);
       panel.append(diagnostics);menu.append(panel);
-      try{showUpdate(clientNoticeState&&['available','ready'].includes(clientNoticeState.phase)?clientNoticeState:(await rpc('update-state')).data);}catch(error){versions.textContent='Installed version unavailable · Next version: not checked';report.textContent=error.message;}
+      const generation=clientUpdateGeneration;
+      if(clientUpdateBusy){
+        report.textContent='Update in progress…';
+        await clientUpdateDone;
+        if(generation!==clientUpdateGeneration)return;
+        if(clientNoticeState)showUpdate(clientNoticeState);
+        report.textContent=clientUpdateMessage;
+      }
+      else if(clientNoticeState&&['available','ready'].includes(clientNoticeState.phase))showUpdate(clientNoticeState);
+      else try {
+        const reply=await rpc('update-state');
+        if(generation===clientUpdateGeneration)showUpdate(reply.data);
+      } catch(error) {
+        if(generation===clientUpdateGeneration){
+          versions.textContent='Installed version unavailable · Next version: not checked';
+          report.textContent=error.message;
+        }
+      }
     };
     menu.append(button);
     const observer=new MutationObserver(checkClientNotice);observer.observe(menu,{attributes:true,attributeFilter:['style','class','hidden']});

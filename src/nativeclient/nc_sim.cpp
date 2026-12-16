@@ -65,11 +65,18 @@ int Sim::trail(float* xz, int maxPoints) const { return qc_sim_trail(xz, maxPoin
 
 bool Sim::cgaz(void* out136) const { static_assert(sizeof(QcCgaz) == 136, "QcCgaz"); QcCgaz c; memset(&c, 0, sizeof c); const int ok = qc_sim_cgaz(&c); memcpy(out136, &c, sizeof c); return ok != 0; }
 
+Sim::Event Sim::convert(const QcEvent& q) {
+  Event e; e.type = q.type; e.weapon = q.weapon;
+  for (int k = 0; k < 3; ++k) { e.pos[k] = q.pos[k]; e.dir[k] = q.dir[k]; e.to[k] = q.to[k]; e.vel[k] = q.vel[k]; }
+  e.id = q.id; e.surface = q.surface; e.radius = q.radius;
+  return e;
+}
 void Sim::drainEvents(std::vector<Event>& out) {
   const int n = qc_sim_event_count();
-  for (int i = 0; i < n; ++i) { QcEvent q; if (!qc_sim_event(i, &q)) continue; Event e; e.type = q.type; e.weapon = q.weapon; for (int k = 0; k < 3; ++k) { e.pos[k] = q.pos[k]; e.dir[k] = q.dir[k]; e.to[k] = q.to[k]; e.vel[k] = q.vel[k]; } e.id = q.id; e.surface = q.surface; e.radius = q.radius; out.push_back(e); }
+  for (int i = 0; i < n; ++i) { QcEvent q; if (qc_sim_event(i, &q)) out.push_back(convert(q)); }
   qc_sim_events_clear();
 }
+void Sim::noteCommand(const double* state) { if (state) m->frozen = ((int)state[0] & 256) != 0; }
 
 void Sim::hudFrame(HudNumbers& o) const {
   QcHud f; qc_sim_hud(&f);

@@ -201,7 +201,7 @@ def refresh_packaged_launcher(profile):
         return
     runpy.run_path(str(template))['refresh_launcher'](root)
 
-def run_update(profile,lock,op,args):
+def run_update(profile,lock,op,args,channel):
     if args or op not in ('update-notice','update-state','update-check','update-install'): raise ValueError('Invalid production update action')
     import subprocess
     root=pathlib.Path(profile).parent
@@ -211,9 +211,29 @@ def run_update(profile,lock,op,args):
     # is interrupted during a download. A new launch/install must
     # wait for that operation rather than racing its staged files.
     script=root/'runtime/update-notice.cjs' if op=='update-notice' else root/'runtime/update-download.cjs' if op=='update-check' else root/'updater/production-runtime.cjs'
-    result=subprocess.run([str(root/'updater/node'),'--no-addons',str(script),operation,str(root)],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=880,env=env,pass_fds=(lock.fileno(),),check=False)
-    if result.returncode or len(result.stdout)>1500000: raise ValueError('Signed update failed; preserve the folder and reopen manually')
-    reply=json.loads(result.stdout)
+    # The host closes this socket on exit. Cancel discovery/staging promptly
+    # so an orphaned download cannot keep desktop-worker.lock until timeout.
+    import select
+    watcher=select.poll()
+    watcher.register(channel,select.POLLRDHUP)
+    deadline=time.monotonic()+(20 if op=='update-notice' else 880)
+    with subprocess.Popen([str(root/'updater/node'),'--no-addons',str(script),operation,str(root)],
+                          stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                          env=env,pass_fds=(lock.fileno(),)) as child:
+        try:
+            while True:
+                try:
+                    output,_=child.communicate(timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    if op!='update-install' and watcher.poll(0):
+                        raise ConnectionError('Client closed')
+                    if time.monotonic()>=deadline:
+                        raise ValueError('Update timed out. Please try again.')
+        finally:
+            if child.poll() is None: child.kill()
+    if child.returncode or len(output)>1500000: raise ValueError('Signed update failed; preserve the folder and reopen manually')
+    reply=json.loads(output)
     if not reply.get('ok'): raise ValueError('Signed update verification failed')
     value=reply['data']
     if op=='update-install':value=dict(phase='close-required',message='Closing to install. Open Qrazy manually afterward.')
@@ -229,7 +249,9 @@ def serve_updates(fd,profile,lock):
                 if len(line)>1500000: raise ValueError('Request too large')
                 request=json.loads(line)
                 op,args=request['op'],request['args']
-                value=None if op=='reset' else run_update(profile,lock,op,args)
+                value=None if op=='reset' else run_update(profile,lock,op,args,channel)
+            except ConnectionError:
+                return
                 result=dict(ok=True,data=value)
             except Exception as e:
                 result=dict(ok=False,error=str(e)[:160] if isinstance(e,ValueError) else 'Update unavailable')
@@ -279,7 +301,7 @@ def serve(profile,update_fd=None):
                     subprocess.Popen(['/usr/bin/xdg-open',str(pathlib.Path(profile).parent)],env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
                     value=None
                 elif op.startswith('update-') and update_fd is None:
-                    value=run_update(profile,lock,op,args)
+                    value=run_update(profile,lock,op,args,sys.stdin.buffer)
                 elif op=='model-read':
                     path=pathlib.Path(args[0])
                     if len(args)!=1 or not path.is_absolute() or path.suffix.lower()!='.glb' or path.is_symlink(): raise ValueError('Expected a regular GLB file')

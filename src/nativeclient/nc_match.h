@@ -35,24 +35,33 @@ inline float srgbToLinear(double s) { return (float)(s <= 0.04045 ? s / 12.92 : 
 class RunSender {
  public:
   typedef void (*Emit)(const char* js);
-  // A record the core holds now (event 21): copied at once.
-  void takeResult() {
-    QcRunResult r; if (!qc_run_result(&r)) return;
-    const uint8_t* log = nullptr; const int logBytes = qc_run_result_log(&log); const float* ghost = nullptr; const int ghostCount = qc_run_result_ghost(&ghost);
-    std::vector<double> cps((size_t)std::max(0, std::min(4096, r.checkpointCount))); const int nc_ = cps.empty() ? 0 : qc_run_result_checkpoints(cps.data(), (int)cps.size()); cps.resize((size_t)std::max(0, nc_));
-    build(r.serial, r, log, logBytes, (const uint8_t*)ghost, (size_t)std::max(0, ghostCount) * 14 * 4, ghostCount, cps, false);
-    qc_run_result_release(r.serial);
+  // A record of the split core: a finish, or the capture /record asked for (answered under the page's serial, in the order asked).
+  void take(const QcViewRun& run) {
+    const QcRunResult& r = run.result;
+    int serial = r.serial;
+    if (run.capture) {
+      if (captures_.empty()) return;
+      serial = captures_.front();
+      captures_.erase(captures_.begin());
+    }
+    const int ghostCount = run.capture ? 0 : std::max(0, r.ghostCount);
+    std::vector<double> cps;
+    if (!run.capture && run.checkpoints) cps.assign(run.checkpoints, run.checkpoints + std::clamp(r.checkpointCount, 0, 4096));
+    build(serial, r, run.log, r.logBytes, run.capture ? nullptr : (const uint8_t*)run.ghost, size_t(ghostCount) * 14 * 4, ghostCount, cps, run.capture != 0);
   }
-  // /record: the current capture, answered under the page's serial; nothing when it holds fewer than 2 rows.
-  void takeCapture(int serial) {
-    QcRunResult r; if (!qc_run_capture(&r)) { logf("capture %d: fewer than 2 rows, nothing sent", serial); return; }
-    int logBytes = 0; const uint8_t* log = qc_run_log(&logBytes); build(serial, r, log, logBytes, nullptr, 0, 0, {}, true);
+  void expectCapture(int serial) { captures_.push_back(serial); }
+  void captureFailed(int serial) {
+    logf("capture %d: fewer than 2 rows, nothing sent", serial);
+    const auto at = std::find(captures_.begin(), captures_.end(), serial);
+    if (at != captures_.end()) captures_.erase(at);
   }
+  void dropCaptures() { captures_.clear(); }
   void ack(int serial) { for (size_t i = pending_.size(); i-- > 0;) if (pending_[i].serial == serial) { logf("run %d acknowledged", serial); pending_.erase(pending_.begin() + (long)i); } }
   void service(double now, Emit emit) { if (!emit) return; for (Rec& r : pending_) if (now - r.sentAt >= 2.0) { r.sentAt = now; for (const std::string& s : r.parts) emit(s.c_str()); } }
  private:
   struct Rec { int serial; double sentAt; std::vector<std::string> parts; };
   std::vector<Rec> pending_;
+  std::vector<int> captures_;
   static std::string num(double v) { if (!std::isfinite(v)) return "0"; char b[40]; snprintf(b, sizeof b, "%.17g", v); return b; }
   void build(int serial, const QcRunResult& r, const uint8_t* log, int logBytes, const uint8_t* ghost, size_t ghostBytes, int ghostCount, const std::vector<double>& cps, bool capture) {
     const size_t lb = log && logBytes > 0 ? (size_t)logBytes : 0, gb = ghost ? ghostBytes : 0, longest = std::max(lb, gb);

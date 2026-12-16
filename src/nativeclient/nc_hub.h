@@ -38,7 +38,7 @@ class Hub {
   bool connected() const { return live_ && socket_.connected(); }
   unsigned generation() const { return generation_; }
   unsigned mapRevision() const { return mapRevision_; }
-  void state(const QcWireState& state);
+  int viewState(int64_t nowNs);   // the own pose, sampled by the split core
   void fact(int kind, int a = 0, int b = 0, double value = 0, std::string_view text = {});
   void effect(int kind, int flags, int id, int mode, const double* pos, double yaw = 0, double pitch = 0);
  private:

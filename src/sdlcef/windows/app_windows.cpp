@@ -1452,7 +1452,7 @@ int Run(HINSTANCE instance,void* sandbox) {
          for(const std::string& request:requests)if(!request.empty()){
            if(QrazyNativeMatch::HandleHub(request))continue;
            NativeMatch match;
-           const bool parsed = QrazyNativeMatch::ParseNativeMatch(request,[](const std::string& kind,const std::string& key){return asset_worker.PathOf(kind,key);},nativeFixDir,match);
+           const bool parsed = QrazyNativeMatch::ParseNativeMatch(request,[](const std::string& kind,const std::string& key){return asset_worker.PathOf(kind,key);},nativeFixDir,asset_worker.Directory(),match);
            if (match.start || match.resume || match.stop) end_replay();
            if(!parsed){std::fprintf(stderr,"native match request refused: %s\n",match.error.c_str());tc_log(("request refused: "+match.error).c_str());
              if(match.start){if(tc_started){tc_set_visible(false);tc_stop();tc_started=false;}tc_on=false;tc_view_on=false;held_sim_ops.clear();native_match_state=0;native_state("refused",match.code,match.error);client->Host([](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(NativeMenuScript(),"qrazy-tc-view",0);});}}   /* no half-started match */

@@ -149,7 +149,7 @@ bool Mount(const Request& request, AssetPath assetPath, nc::FileSource& files, s
   value->SetDictionary(message);
   QrazyNativeMatch::NativeMatch match;
   if (!QrazyNativeMatch::ParseNativeMatch(CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString(),
-                                         assetPath, {}, match)) {
+                                         assetPath, {}, {}, match)) {
     reason = match.error;
     return false;
   }
