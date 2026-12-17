@@ -9,6 +9,8 @@
 #include <vector>
 
 struct QcMinimapOut;
+struct QcShadow;
+struct QcPeerNode;
 
 namespace nc {
 
@@ -22,9 +24,20 @@ struct WorldStats {
 
 // r_renderScale / r_gamma / r_contrast (nc_post.inl): resize() only when the wanted size differs (the GPU is idle then), record() after the scene is in `fb`.
 struct PostPass {
+  // Matches the fragment shader's std430 push constants. Fits Vulkan's 128-byte minimum.
+  struct Parameters {
+    float exponent, contrast, strength, ao;
+    int32_t offsets[12][2], margin[2], size[2];
+  } params{};
+  static_assert(sizeof(Parameters) == 128);
   Image color, depth; VkFramebuffer fb = VK_NULL_HANDLE; int w = 0, h = 0; VkPipeline pipe = VK_NULL_HANDLE; VkPipelineLayout layout = VK_NULL_HANDLE; VkDescriptorSet set = VK_NULL_HANDLE; VkSampler sampler = VK_NULL_HANDLE;
   uint32_t generation = 0;   // counts resizes: `color.view` is a new image after each
+  Image halfAo;
+  VkRenderPass aoPass = VK_NULL_HANDLE;
+  VkFramebuffer aoFb = VK_NULL_HANDLE;
+  VkPipeline aoPipe = VK_NULL_HANDLE;
   bool msDepth = false;   // ambient occlusion with MSAA: reads the scene's multisampled depth. Set before the first resize().
+  bool resolvedDepth = false;   // msDepth only: the scene pass hands over a one-sample depth already in the read layout
   VkImage msImage = VK_NULL_HANDLE; uint32_t msBound = 0;
   void bindDepth(const Context& c, const Image& sceneDepth, uint32_t sceneGeneration);   // msDepth only, after SceneTargets::update
   void resize(const Context& c, VkRenderPass screenPass, int w, int h);
@@ -47,8 +60,7 @@ class World {
   // The players' ground shadows: SHADOWS fixed quads with the core's EFFECT_SHADOW program, made with the objects at load. The host writes each shown one every frame from the core's QcShadow
   // (u = fade, ext, R, y0, y1, rw) and hides the rest.
   static constexpr int SHADOWS = 18;
-  void setShadow(int slot, const double pos[3], const double quat[4], double size, const double u[6]);
-  void hideShadow(int slot);
+  void updateShadows(const QcShadow* shadows, int count);
   // Avatars (other players, the ghost): the host makes one node per part and writes the core's pose records into them.
   int addAvatarBody(const float rgb[3], int uniqueId);   // the core's ghost body (model 13) in this linear colour
   int addAvatarGun(int weapon, int uniqueId);   // a held-gun node (model 14, the mesh named by the weapon number); -1 when there is no mesh
@@ -57,7 +69,7 @@ class World {
   void setNodePose(int handle, const double pos[3], const double quat[4], const double scale[3], bool visible);
   int addRaceFlag();
   void setRaceFlag(int handle, const double pos[3], int kind, bool taken, bool expected, double markerScale = 1.0);
-  void setOpacity(int handle, double opacity);   // of the handle's model
+  void updateAvatarPoses(const QcPeerNode* parts, const int* handles, int count);
   int addViewWeaponGlb(const std::vector<uint8_t>& glb, double scale);   // /custommodel: fitted by rc_fit_standard(scale)
   int addObjectGlb(const std::vector<uint8_t>& glb, double size, uint32_t glow);   // /custompickup
   void setLoadOptions(int picmip, bool mapFx);   // r_picmip, r_mapFx: read by load()

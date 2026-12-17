@@ -5,7 +5,9 @@
 #include "nc_vk.h"
 #include "nc_platform.h"
 #include "nc_coretable.h"
+#include "nc_coreupdate.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -311,63 +313,45 @@ bool loadCore(const std::vector<std::string>& dirs, const std::string& devPath, 
 }
 
 static std::thread g_updater;
+static std::atomic<long long> g_listed{0};
+static std::atomic<size_t> g_listedSize{0};
+static std::atomic<bool> g_downloading{false}, g_updateDone{false};
 
-static void runUpdate(std::string cacheDir, bool staging, int iface, long long currentBuild) {
+static void runUpdate(std::string cacheDir, std::vector<std::string> installed, bool staging, int iface) {
+  struct Done { ~Done() { g_updateDone = true; } } done;
   try {
     const std::string directory = staging ? "/native/staging/" : "/native/";
     const std::string manifest = directory + "core-manifest-" + std::to_string(iface) + ".json";
     std::vector<uint8_t> body;
     std::string error;
-    if (!httpGet(manifest, staging, body, 1 << 20, error)) {
+    if (!httpGet(manifest, staging, body, 1 << 20, error, 4000)) {
       logf("core update: manifest not read (%s)", error.c_str());
       return;
     }
-    J root;
-    const std::string json(body.begin(), body.end());
-    JP parser{json.data(), json.data() + json.size()};
-    root = parser.value();
-    parser.ws();
-    if (!parser.ok || parser.p != parser.e || root.t != J::Obj || root.num("interfaceVersion", -1) != iface) {
-      logf("core update: invalid manifest or interface");
-      return;
-    }
-
-    const double number = root.num("build", -1);
-    if (!(number >= 1 && number <= 999999999999999.0) || std::floor(number) != number) {
-      logf("core update: invalid build");
-      return;
-    }
-    const auto build = static_cast<long long>(number);
-    if (build <= currentBuild) return;
-
 #if defined(NC_WINDOWS)
     constexpr const char* platform = "win32-x64";
 #else
     constexpr const char* platform = "linux-x64";
 #endif
-    const J* files = root.get("files");
-    const J* entry = files && files->t == J::Obj ? files->get(platform) : nullptr;
-    if (!entry || entry->t != J::Obj) {
-      logf("core update: no core for %s", platform);
+    CoreRelease release;
+    const char* why = "";
+    if (!parseCoreManifest(std::string(body.begin(), body.end()), iface, platform, kCoreExtension, kMaxCoreBytes, release, why)) {
+      logf("core update: %s", why);
       return;
     }
-    const std::string siteFile = entry->str("file");
-    const std::string sha = entry->str("sha256");
-    const double size = entry->num("size", -1);
-    const std::string file = "qrazy_core-" + std::to_string(build) + "-" + sha + kCoreExtension;
-    CoreCandidate candidate;
-    if (siteFile.empty() || siteFile.size() > 128 || siteFile.front() == '.' ||
-        siteFile.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") != std::string::npos ||
-        fs::path(siteFile).extension() != kCoreExtension ||
-        !(size >= 1 && size <= kMaxCoreBytes) || std::floor(size) != size || !parseName(file, candidate)) {
-      logf("core update: invalid platform entry");
-      return;
+    g_listedSize = release.size;
+    g_listed = release.build;
+    for (const CoreCandidate& c : listCores(installed)) {
+      std::error_code ec;
+      if (coreCovers(c.build, c.sha, release) && fs::file_size(c.path, ec) <= kMaxCoreBytes && !ec && sha256File(c.path) == c.sha) return;
     }
-    if (!httpGet(directory + siteFile, staging, body, static_cast<size_t>(size), error, 20000, true)) {
+    const std::string file = "qrazy_core-" + std::to_string(release.build) + "-" + release.sha + kCoreExtension;
+    g_downloading = true;
+    if (!httpGet(directory + release.siteFile, staging, body, release.size, error, 20000, true)) {
       logf("core update: download failed (%s)", error.c_str());
       return;
     }
-    if (body.size() != static_cast<size_t>(size) || sha256Hex(body.data(), body.size()) != sha) {
+    if (body.size() != release.size || sha256Hex(body.data(), body.size()) != release.sha) {
       logf("core update: download rejected (size or hash)");
       return;
     }
@@ -393,7 +377,7 @@ static void runUpdate(std::string cacheDir, bool staging, int iface, long long c
     const bool written = fwrite(body.data(), 1, body.size(), output) == body.size();
     if (fclose(output) != 0 || !written) return;
 
-    // Validate without changing the Linux dispatch table used by the running core.
+    // Validate without touching the Linux dispatch table: the cached core may be loading if the launch stopped waiting.
     void* module = openCore(part.string(), iface, error, false);
     if (!module) {
       logf("core update: download rejected (%s)", error.c_str());
@@ -404,27 +388,29 @@ static void runUpdate(std::string cacheDir, bool staging, int iface, long long c
 #else
     dlclose(module);
 #endif
-    const auto destination = cache / file;
     std::error_code ec;
-    fs::rename(part, destination, ec);
+    fs::rename(part, cache / file, ec);
     if (ec) {
       logf("core update: could not store %s (%s)", file.c_str(), ec.message().c_str());
       return;
     }
-    logf("core update: %s stored for the next start", file.c_str());
+    logf("core update: %s stored", file.c_str());
   } catch (const std::exception& error) {
     logf("core update: failed (%s)", error.what());
   }
 }
 
-void startCoreUpdate(const std::string& cacheDir, bool staging, int interfaceVersion) {
+void startCoreUpdate(const std::string& cacheDir, const std::vector<std::string>& installed, bool staging, int interfaceVersion) {
   if (g_updater.joinable() || cacheDir.empty() || interfaceVersion != QC_INTERFACE_VERSION) return;
   try {
-    g_updater = std::thread(runUpdate, cacheDir, staging, interfaceVersion, g_build);
+    g_updater = std::thread(runUpdate, cacheDir, installed, staging, interfaceVersion);
   } catch (const std::exception& error) {
+    g_updateDone = true;
     logf("core update: could not start (%s)", error.what());
   }
 }
+CoreUpdateStatus coreUpdateStatus() { return {g_listed, g_listedSize, g_downloading, g_updateDone || !g_updater.joinable()}; }
+long long loadedCoreBuild() { return g_module ? g_build : 0; }
 void waitCoreUpdate() { if (g_updater.joinable()) g_updater.join(); }
 
 }  // namespace nc

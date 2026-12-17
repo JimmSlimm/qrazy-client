@@ -28,7 +28,7 @@
   X(vkCreateDevice) X(vkGetDeviceQueue) X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) X(vkGetSwapchainImagesKHR) X(vkAcquireNextImageKHR) X(vkQueuePresentKHR) \
   X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkAllocateMemory) X(vkFreeMemory) X(vkBindImageMemory) X(vkCreateImageView) X(vkDestroyImageView) \
   X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) X(vkMapMemory) X(vkCreateSampler) X(vkCreateShaderModule) \
-  X(vkCreateDescriptorSetLayout) X(vkCreatePipelineLayout) X(vkCreateDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCreateRenderPass) \
+  X(vkCreateDescriptorSetLayout) X(vkCreatePipelineLayout) X(vkCreateDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCreateRenderPass) X(vkCreateRenderPass2) \
   X(vkCreateFramebuffer) X(vkDestroyFramebuffer) X(vkCreateGraphicsPipelines) X(vkCreatePipelineCache) X(vkGetPipelineCacheData) X(vkDestroyPipelineCache) X(vkCreateCommandPool) X(vkAllocateCommandBuffers) X(vkFreeCommandBuffers) X(vkBeginCommandBuffer) \
   X(vkEndCommandBuffer) X(vkResetCommandBuffer) X(vkCmdPipelineBarrier) X(vkCmdCopyBufferToImage) X(vkCmdBlitImage) X(vkCmdCopyImageToBuffer) X(vkCmdBeginRenderPass) \
   X(vkCmdEndRenderPass) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) X(vkCmdDraw) \
@@ -54,6 +54,7 @@ struct Context {
   VkInstance inst = VK_NULL_HANDLE; VkPhysicalDevice pd = VK_NULL_HANDLE; VkDevice dev = VK_NULL_HANDLE; VkQueue queue = VK_NULL_HANDLE; uint32_t qfam = 0;
   VkSurfaceKHR surf = VK_NULL_HANDLE; VkPhysicalDeviceProperties props = {}; VkPhysicalDeviceMemoryProperties mem = {}; VkCommandPool pool = VK_NULL_HANDLE;
   float timestampPeriod = 1.0f;   // ns per tick, for GPU timing
+  bool depthResolve = false;   // Vulkan 1.2: a multisampled scene pass can write a one-sample copy of its depth
 #if defined(NC_WINDOWS)
   PFN_vkGetPhysicalDeviceSurfacePresentModes2EXT windowedPresentModes = nullptr;
 #endif
@@ -95,8 +96,9 @@ void destroyContext(Context& c);
 void releaseSurface(Context& c, Swapchain& s);
 void acquireSurface(Context& c, void* nativeWindow);
 #endif
-// clearColour false: the pass keeps what the scene pass left in the image (PRESENT_SRC) and draws over it. Both variants are compatible.
-VkRenderPass makeScreenRenderPass(const Context& c, VkFormat colour, bool clearColour);
+// Compatible passes with different attachment load/store requirements.
+enum class ScreenPass { Scene, Overlay, Post };
+VkRenderPass makeScreenRenderPass(const Context& c, VkFormat colour, ScreenPass pass);
 
 // ---- anti-aliasing (the shared "antialias" setting)
 // 4 samples where the device renders both the scene's colour and depth formats with them, else 2, else 1 (no multisampling).
@@ -107,12 +109,12 @@ VkRenderPass makeSceneRenderPass(const Context& c, VkFormat colour, VkSampleCoun
 // The multisampled images and one framebuffer per resolve target. update() does nothing while the key, the size and the sample count stay the same; otherwise it waits for the GPU and rebuilds.
 // samples 1 frees everything.
 struct SceneTargets {
-  Image colour, depth; std::vector<VkFramebuffer> fbs; VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT; int w = 0, h = 0; uint64_t key = 0;
+  Image colour, depth, depthResolve; std::vector<VkFramebuffer> fbs; VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT; int w = 0, h = 0; uint64_t key = 0;
   uint32_t generation = 0;   // counts rebuilds: `depth` is a new image after each
   void update(const Context& c, VkRenderPass scenePass, VkSampleCountFlagBits samples, int w, int h, const VkImageView* resolve, size_t count, uint64_t key, bool sampledDepth = false);
   void destroy(const Context& c);
 };
-// Draws `overlay` over the resolved image in `target` (a framebuffer of the screen pass); pass = makeScreenRenderPass(..., false).
+// Draws `overlay` over the resolved image in `target` (a framebuffer of the screen pass); pass = makeScreenRenderPass(..., ScreenPass::Overlay).
 void recordOverlayPass(VkCommandBuffer cb, VkRenderPass pass, VkFramebuffer target, int w, int h, const std::function<void(VkCommandBuffer)>& overlay);
 
 }  // namespace nc
@@ -129,6 +131,7 @@ VkResult trackedCreateDescriptorSetLayout(VkDevice, const VkDescriptorSetLayoutC
 VkResult trackedCreatePipelineLayout(VkDevice, const VkPipelineLayoutCreateInfo*, const VkAllocationCallbacks*, VkPipelineLayout*);
 VkResult trackedCreateDescriptorPool(VkDevice, const VkDescriptorPoolCreateInfo*, const VkAllocationCallbacks*, VkDescriptorPool*);
 VkResult trackedCreateRenderPass(VkDevice, const VkRenderPassCreateInfo*, const VkAllocationCallbacks*, VkRenderPass*);
+VkResult trackedCreateRenderPass2(VkDevice, const VkRenderPassCreateInfo2*, const VkAllocationCallbacks*, VkRenderPass*);
 VkResult trackedCreateCommandPool(VkDevice, const VkCommandPoolCreateInfo*, const VkAllocationCallbacks*, VkCommandPool*);
 VkResult trackedCreateFence(VkDevice, const VkFenceCreateInfo*, const VkAllocationCallbacks*, VkFence*);
 VkResult trackedCreateSemaphore(VkDevice, const VkSemaphoreCreateInfo*, const VkAllocationCallbacks*, VkSemaphore*);
@@ -181,6 +184,7 @@ class ResourceScope {
 #define vkAllocateDescriptorSets(...) nc::routeAllocateDescriptorSets(__func__, __VA_ARGS__)
 #define vkCreateDescriptorPool(...) nc::trackedCreateDescriptorPool(__VA_ARGS__)
 #define vkCreateRenderPass(...) nc::trackedCreateRenderPass(__VA_ARGS__)
+#define vkCreateRenderPass2(...) nc::trackedCreateRenderPass2(__VA_ARGS__)
 #define vkCreateCommandPool(...) nc::trackedCreateCommandPool(__VA_ARGS__)
 #define vkCreateFence(...) nc::trackedCreateFence(__VA_ARGS__)
 #define vkCreateSemaphore(...) nc::trackedCreateSemaphore(__VA_ARGS__)

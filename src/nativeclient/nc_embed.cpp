@@ -4,6 +4,10 @@
 #include "nc_app.h"
 #include "qrazy_core_api.h"
 #include "nc_coreload.h"
+#include "nc_coreupdate.h"
+#include "nc_http.h"
+#include <SDL3/SDL.h>
+#include <chrono>
 #include "nc_hub.h"
 #include "nc_platform.h"
 #include <atomic>
@@ -37,19 +41,8 @@ static std::string moduleDir() {
 
 static std::string g_coreCache;   // the folder the host keeps downloaded cores in
 static bool g_coreSelectionDone;
-bool tc_prepare_core() {
-  if (g_coreSelectionDone) return nc::coreModule() != nullptr;
-  const std::string dir = moduleDir();
-  if (dir.empty()) {
-    setError("The client runtime directory could not be located.", "core");
-    return false;
-  }
-  std::string used, why;
-#if defined(NC_WINDOWS)
-  const char* library = "/qrazy_core.dll";
-#else
-  const char* library = "/libqrazy_core.so";
-#endif
+static bool g_devCore, g_coreUpdateFailed;
+static std::string devCoreOverride() {
   /* Dev override: a dev profile (folder name ends in "-dev") whose folder holds dev-core-path.txt loads that core file directly, ahead of the download cache, so a locally built core can be tested without publishing anything. Players' profiles never end in "-dev". */
   std::string devCore;
   {
@@ -66,7 +59,24 @@ bool tc_prepare_core() {
       }
     }
   }
+  return devCore;
+}
+bool tc_prepare_core() {
+  if (g_coreSelectionDone) return nc::coreModule() != nullptr;
+  const std::string dir = moduleDir();
+  if (dir.empty()) {
+    setError("The client runtime directory could not be located.", "core");
+    return false;
+  }
+  std::string used, why;
+#if defined(NC_WINDOWS)
+  const char* library = "/qrazy_core.dll";
+#else
+  const char* library = "/libqrazy_core.so";
+#endif
+  const std::string devCore = devCoreOverride();
   const bool devOverride = !devCore.empty();
+  g_devCore = devOverride;
   if (devOverride) nc::logf("dev core override: %s", devCore.c_str());
   if (!nc::loadCore(devOverride ? std::vector<std::string>{} : std::vector<std::string>{g_coreCache, dir + "/core"}, devOverride ? devCore : dir + library,
                     QC_INTERFACE_VERSION, used, why)) {
@@ -102,14 +112,70 @@ void tc_start(NativeWindow hwnd, const char* cmdline) {
     nc::logf("match stop: run-returned at=%lld", (long long)(nc::qpcNow() * 1000 / nc::qpcFrequency()));
   });
 }
-// Once at launch: where downloaded cores are kept, and the site's manifest. The check and download run in the background; a newer core is used from the next start.
+static void drawUpdate(SDL_Window* window, double fraction) {
+  SDL_Surface* surface = SDL_GetWindowSurface(window);
+  SDL_Renderer* r = surface ? SDL_CreateSoftwareRenderer(surface) : nullptr;
+  if (!r) return;
+  SDL_SetRenderDrawColor(r, 6, 11, 22, 255); SDL_RenderClear(r);
+  SDL_SetRenderDrawColor(r, 251, 191, 36, 255);
+  SDL_RenderDebugText(r, 20, 22, "Updating game...");
+  const SDL_FRect frame{20, 50, 320, 16}, fill{22, 52, float(316 * fraction), 12};
+  SDL_RenderRect(r, &frame); SDL_RenderFillRect(r, &fill);
+  SDL_RenderPresent(r); SDL_DestroyRenderer(r);
+  SDL_UpdateWindowSurface(window);
+}
+
+// Holds the launch until the listed core is in the cache. Bounded: on a slow or dead connection the cached core loads and the download carries on for the next start.
+static void waitForListedCore() {
+  using Clock = std::chrono::steady_clock;
+  const auto start = Clock::now();
+  Clock::time_point downloadStart{};
+  SDL_Window* window = nullptr;
+  bool video = false;
+  for (;;) {
+    const nc::CoreUpdateStatus status = nc::coreUpdateStatus();
+    if (status.done) break;
+    const auto now = Clock::now();
+    if (!status.downloading) {
+      if (now - start > std::chrono::seconds(5)) break;
+    } else {
+      if (downloadStart == Clock::time_point{}) {
+        downloadStart = now;
+#if !defined(NC_WINDOWS)
+        SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland"); SDL_SetHint(SDL_HINT_APP_ID, "qrazy-sdl-cef");
+#endif
+        video = SDL_InitSubSystem(SDL_INIT_VIDEO);
+        if (video) window = SDL_CreateWindow("Qrazy", 360, 88, 0);
+      }
+      if (now - downloadStart > std::chrono::seconds(20)) break;
+      if (window) {
+        for (SDL_Event event; SDL_PollEvent(&event);) {}
+        const size_t got = nc::httpReceived();
+        drawUpdate(window, status.size && got < status.size ? double(got) / double(status.size) : 1.0);
+      }
+    }
+    SDL_Delay(16);
+  }
+  if (window) SDL_DestroyWindow(window);
+  if (video) SDL_QuitSubSystem(SDL_INIT_VIDEO);
+}
+
+// Once at launch: where downloaded cores are kept, and the site's manifest. A newer listed core is downloaded and verified before one is loaded.
 void tc_core_prepare(const char* cacheDir, bool fetch, bool staging) {
   { std::string log = cacheDir ? cacheDir : ""; for (auto& c : log) if (c == (char)92) c = (char)47; const size_t s = log.rfind((char)47); if (s != std::string::npos) { nc::setLogFile(log.substr(0, s) + "/native.log"); nc::setPipelineCacheFile(log.substr(0, s) + "/pipeline-cache.bin"); } }   // <profile>/native.log: what the native view does, for diagnosis
   g_coreCache = cacheDir ? cacheDir : ""; for (auto& c : g_coreCache) if (c == (char)92) c = '/';
   { std::error_code ec; nc::statsOn = getenv("QRAZY_SPLIT_STATS") != nullptr || std::filesystem::exists(std::filesystem::path(g_coreCache).parent_path() / "split-stats.on", ec); }
+  if (fetch && devCoreOverride().empty()) {
+    nc::startCoreUpdate(g_coreCache, {g_coreCache, moduleDir() + "/core"}, staging, QC_INTERFACE_VERSION);
+    waitForListedCore();
+  }
   tc_prepare_core();
   g_coreSelectionDone = true;
-  if (fetch) nc::startCoreUpdate(g_coreCache, staging, QC_INTERFACE_VERSION);
+  g_coreUpdateFailed = nc::coreUpdateFailed(nc::coreUpdateStatus().listed, nc::loadedCoreBuild(), g_devCore);
+}
+// The core this launch runs on; fixed once loaded, so a page reload gets the same answer.
+void tc_core_state(long long* build, int* interfaceVersion, bool* updateFailed) {
+  *build = nc::loadedCoreBuild(); *interfaceVersion = QC_INTERFACE_VERSION; *updateFailed = g_coreUpdateFailed;
 }
 void tc_core_wait() { nc::waitCoreUpdate(); }
 void tc_set_menu_frame(void (*callback)(const uint8_t*, int, int)) { appSetMenuFrame(callback); }

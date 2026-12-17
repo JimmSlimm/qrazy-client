@@ -94,12 +94,43 @@ static void invertRigid(const double v[16], double out[16]) {
 // ---- programs
 struct Attr { int loc; VkFormat format; uint32_t offset; };
 struct Prog {
+  // Non-owning shortcut into Impl::pipes, whose entries live for the whole world.
+  struct { uint32_t key = 0, samples = 0; VkPipeline pipe = VK_NULL_HANDLE; } lastPipeline;
   VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE; VkDescriptorSetLayout set2 = VK_NULL_HANDLE; VkPipelineLayout layout = VK_NULL_HANDLE;
   std::vector<Attr> attrs; std::vector<UniformSlot> slots; uint32_t stageVec4 = 0; bool ok = false; uint32_t stride = 56; const char* names = nullptr; std::vector<std::pair<std::string, int>> inputs;
 };
-struct MatGpu { VkDescriptorSet set = VK_NULL_HANDLE; size_t matOff = 0, stageOff = 0; bool ready = false; std::string diffuse; uint32_t stamp = 0; int surface = -1; };
+struct MatGpu {
+  VkDescriptorSet set = VK_NULL_HANDLE;
+  uint32_t programId = NO_PROGRAM, stamp = 0;
+  int surface = -1;
+  uint32_t stageStart = 0, stageLength = 0;
+  size_t matOff = 0, stageOff = 0;
+  std::string diffuse;
+  bool needsUpdate() const { return surface >= 0 || stageLength != 0; }
+};
 struct SurfaceTarget { Image color, depth; VkFramebuffer fb = VK_NULL_HANDLE; int size = 0; };
-struct Grabbed { std::vector<FrameEntry> ent; std::vector<uint8_t> blocks; std::vector<ObjectState> states; std::vector<DrawItem> draws; };
+// The core already packed transforms into draw blocks and sorted the list.
+struct SurfaceDraw {
+  uint32_t materialId, bufferId, firstIndex, indexCount;
+  SurfaceDraw() = default;
+  explicit SurfaceDraw(const DrawItem& d)
+      : materialId(d.materialId), bufferId(d.bufferId), firstIndex(d.firstIndex), indexCount(d.indexCount) {}
+};
+// Keep the Vulkan pipeline inputs and dynamic depth bias after the core reuses its frame list.
+struct DrawState {
+  uint32_t flags, cull, frontFace, topology, blendMode;
+  uint32_t blendEq, blendEqAlpha, blendSrc, blendDst, blendSrcAlpha, blendDstAlpha;
+  uint32_t depthFunc, colorMask, pipelineKey;
+  double polygonFactor, polygonUnits;
+
+  DrawState() = default;
+  DrawState(const ObjectState& s)
+      : flags(s.flags), cull(s.cull), frontFace(s.frontFace), topology(s.topology), blendMode(s.blendMode),
+        blendEq(s.blendEq), blendEqAlpha(s.blendEqAlpha), blendSrc(s.blendSrc), blendDst(s.blendDst),
+        blendSrcAlpha(s.blendSrcAlpha), blendDstAlpha(s.blendDstAlpha), depthFunc(s.depthFunc),
+        colorMask(s.colorMask), pipelineKey(s.pipelineKey), polygonFactor(s.polygonFactor), polygonUnits(s.polygonUnits) {}
+};
+struct Grabbed { std::vector<FrameEntry> ent; std::vector<DrawState> states; std::vector<SurfaceDraw> draws; };
 
 static const int MAX_PASS_SLOTS = 9, MINIMAP_SLOT = MAX_PASS_SLOTS - 1, GUN_SLOT = MINIMAP_SLOT - 1, PASS_SLOT = 16384, LIGHT_SLOT = 512, DRAW_STRIDE = 256, DRAW_CAP = 16384;
 
@@ -184,13 +215,29 @@ struct World::Impl {
   double mapBounds[6] = {-1000, 0, -1000, 1000, 200, 1000};
   double mapFar = 0;
   std::string blob; std::vector<Material> mats; std::vector<Stage> stages; std::vector<Prog> progs; std::vector<MatGpu> matGpu;
-  std::vector<int32_t> batchRec; int batchW = 0; std::vector<uint32_t> stageOffsets; bool stageOk = false;
+  struct Batch { int32_t vertexOffset; uint32_t firstIndex; int32_t lightmapPage; };
+  std::vector<Batch> batches;
+  std::vector<uint32_t> stageOffsets; bool stageOk = false;
+  // rc_stage_prepare allocates this table before rc_mark, so the minimap's
+  // rc_frame_begin resets scratch memory without invalidating the main view's values.
+  const double* mainStages = nullptr;
+  double mainStageTime = 0;
+  const double* stagesForView(double time, bool minimap) {
+    if (!stageOk || worldless) return nullptr;
+    if (minimap && mainStages && mainStageTime == time) return mainStages;
+    const double* values = rc_stage_frames(time);
+    // A different-time minimap overwrites the same core table.
+    mainStages = minimap ? nullptr : values;
+    mainStageTime = time;
+    return values;
+  }
   // GPU
   Buf vbuf, ibuf, passBuf, lightBuf, drawBuf, matBuf; size_t matBump = 0;
   VkDescriptorSetLayout set0Layout = VK_NULL_HANDLE, set1Layout = VK_NULL_HANDLE; VkDescriptorPool pool = VK_NULL_HANDLE; VkSampler samp = VK_NULL_HANDLE, sampClamp = VK_NULL_HANDLE, sampFlat = VK_NULL_HANDLE;   // sampFlat: repeat, linear, level 0 only (a record material with wrapS 10497: the trigger overlay labels)
+  size_t passUsed[MAX_PASS_SLOTS] = {};
   VkDescriptorSet set0[MAX_PASS_SLOTS], set1 = VK_NULL_HANDLE;
   Image white, grey; std::vector<Image> lmPages; std::map<std::pair<std::string, bool>, Image> texCache; std::vector<SurfaceTarget> targets;
-  struct CachedPipe { VkPipeline pipe; ObjectState state; };
+  struct CachedPipe { VkPipeline pipe; DrawState state; };
   std::map<std::tuple<uint32_t, uint32_t, uint32_t>, CachedPipe> pipes;   // program, state key, sample count
   VkRenderPass rpScene = VK_NULL_HANDLE; VkSampleCountFlagBits sceneSamples = VK_SAMPLE_COUNT_1_BIT, passSamples = VK_SAMPLE_COUNT_1_BIT;   // the screen pass's anti-aliasing; passSamples: of the pass being recorded
   uint32_t frameStamp = 0; int nSurfaces = 0; bool loggedObjects = false;
@@ -248,12 +295,19 @@ struct World::Impl {
   }
 
   void buildProgram(Prog& P, const Program& p, const UniformSlot* slots, const uint8_t* b, int idx, bool isWorld = true);
-  void prepareMaterial(uint32_t id, TextureUploadBatch* batch = nullptr);
+  void prepareMaterial(uint32_t id, TextureUploadBatch* batch);
   void writeMaterialDescriptors(uint32_t id, TextureUploadBatch* batch = nullptr);
   void writeMaterialBlock(uint32_t id, const PlanPass* portalPass);
   void fillMaterial(uint32_t id, const double* stageFrames, const PlanPass* portalPass);
-  VkPipeline pipelineFor(uint32_t progId, const ObjectState& s);
-  void grab(Grabbed& list, bool packet, int liveBase = -1);
+  VkPipeline lookupPipeline(uint32_t progId, const DrawState& s);
+  VkPipeline pipelineFor(uint32_t progId, const DrawState& s) {
+    auto& last = progs[progId].lastPipeline;
+    const uint32_t key = uint32_t(s.pipelineKey), samples = uint32_t(passSamples);
+    if (last.pipe && last.key == key && last.samples == samples) return last.pipe;
+    last = {key, samples, lookupPipeline(progId, s)};
+    return last.pipe;
+  }
+  void grab(Grabbed& list, bool packet, int drawBase);
   void createTargets();
 };
 
@@ -310,7 +364,8 @@ void World::Impl::buildProgram(Prog& P, const Program& p, const UniformSlot* slo
 }
 
 void World::Impl::prepareMaterial(uint32_t id, TextureUploadBatch* batch) {
-  MatGpu& g = matGpu[id]; if (g.ready) return; g.ready = true; const Material& m = mats[id]; if (m.programId == NO_PROGRAM || !progs[m.programId].ok) return; const Prog& P = progs[m.programId];
+  MatGpu& g = matGpu[id]; const Material& m = mats[id]; if (m.programId == NO_PROGRAM || !progs[m.programId].ok) return; const Prog& P = progs[m.programId];
+  g.programId = m.programId;
   g.diffuse = diffuseNameOf(m);
   { const std::string nm = lower(blobStr(m.nameOffset, m.nameLen));   // diagnostic: stages of the licht shaders (white-plane bug on qsnrun)
     if (nm.find("licht") != std::string::npos) {
@@ -319,6 +374,13 @@ void World::Impl::prepareMaterial(uint32_t id, TextureUploadBatch* batch) {
         logf("diag   stage %u: image '%s' frameCount %u flags 0x%x alphaFunc %u tcGen %u", (unsigned)k, s.imageLen ? blobStr(s.imageOffset, s.imageLen).c_str() : "", (unsigned)s.frameCount, (unsigned)s.flags, (unsigned)s.alphaFunc, (unsigned)s.tcGen); } } }
   const size_t stageBytes = ((std::max<size_t>(P.stageVec4 * 16, 16) + 255) / 256) * 256;
   g.matOff = matBump; matBump += 512; g.stageOff = matBump; matBump += stageBytes; if (matBump > matBuf.size) fatal("material buffer full (%zu of %zu)", matBump, matBuf.size);
+  // Stage layout is fixed for this map. Clear padding once, then overwrite just the live floats.
+  memset(matBuf.ptr + g.stageOff, 0, std::max<size_t>(P.stageVec4 * 16, 16));
+  if (P.stageVec4 && stageOk && m.stageCount && size_t(m.firstStage) + m.stageCount < stageOffsets.size()) {
+    g.stageStart = stageOffsets[m.firstStage];
+    const uint32_t end = stageOffsets[m.firstStage + m.stageCount];
+    if (end > g.stageStart) g.stageLength = std::min(end - g.stageStart, P.stageVec4 * 4u);
+  }
   VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; ai.descriptorPool = pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &P.set2; NC_CK(vkAllocateDescriptorSets(c.dev, &ai, &g.set));
   // Only portals have a camera-dependent matrix. Other material values
   // stay fixed for the lifetime of this allocation, including picmip changes.
@@ -338,7 +400,7 @@ void World::Impl::writeMaterialDescriptors(uint32_t id, TextureUploadBatch* batc
       case US_DIFFUSE: if (!g.diffuse.empty()) img = &texByName(g.diffuse, true, batch); break;
       case US_LIGHTMAP:
         if (getenv("QRAZY_NC_NOLM")) break;   // diagnostic: every lightmap is white
-        if (m.lightmapMode == LM_PAGE) { const int page = batchRec[(size_t)id * batchW + 14]; if (page >= 0 && page < (int)lmPages.size()) img = &lmPages[page]; }
+        if (m.lightmapMode == LM_PAGE) { const int page = batches[id].lightmapPage; if (page >= 0 && page < (int)lmPages.size()) img = &lmPages[page]; }
         else if (m.lightmapMode == LM_BAKED && m.bakedLightmapLen) img = &texByName(blobStr(m.bakedLightmapOffset, m.bakedLightmapLen), false, batch);
         break;
       case US_STAGE_FRAMES: {
@@ -385,14 +447,14 @@ void World::Impl::fillMaterial(uint32_t id, const double* stageFrames, const Pla
   const MatGpu& g = matGpu[id];
   // Rewrite even when the portal is absent to clear its previous matrix.
   if (g.surface >= 0) writeMaterialBlock(id, portalPass);
-  const Material& m = mats[id]; const Prog& P = progs[m.programId];
-  if (P.stageVec4 && stageOk && stageFrames && m.stageCount) {
-    const uint32_t a = stageOffsets[m.firstStage], b = stageOffsets[m.firstStage + m.stageCount]; float* d = (float*)(matBuf.ptr + g.stageOff);
-    memset(d, 0, P.stageVec4 * 16); for (uint32_t i = a; i < b && (i - a) < P.stageVec4 * 4; ++i) d[i - a] = (float)stageFrames[i];
+  if (stageFrames && g.stageLength) {
+    const double* src = stageFrames + g.stageStart;
+    float* dst = reinterpret_cast<float*>(matBuf.ptr + g.stageOff);
+    for (uint32_t i = 0; i < g.stageLength; ++i) dst[i] = float(src[i]);
   }
 }
 
-VkPipeline World::Impl::pipelineFor(uint32_t progId, const ObjectState& s) {
+VkPipeline World::Impl::lookupPipeline(uint32_t progId, const DrawState& s) {
   const auto key = std::make_tuple(progId, (uint32_t)s.pipelineKey, (uint32_t)passSamples); auto it = pipes.find(key); if (it != pipes.end()) return it->second.pipe;
   const Prog& P = progs[progId];
   if (getenv("QRAZY_NC_DUMPGLSL")) logf("pipeline: program %u flags 0x%x blendMode %u blend %s src %u dst %u eq %u | alpha src %u dst %u | depth test %d write %d func %u | cull %u mask 0x%x", progId, (unsigned)s.flags, s.blendMode, (s.flags & rc::os::OS_BLEND_ENABLED) ? "on" : "off", s.blendSrc, s.blendDst, s.blendEq, s.blendSrcAlpha, s.blendDstAlpha, (s.flags & rc::os::OS_DEPTH_TEST) != 0, (s.flags & rc::os::OS_DEPTH_WRITE) != 0, s.depthFunc, s.cull, s.colorMask);
@@ -422,13 +484,13 @@ VkPipeline World::Impl::pipelineFor(uint32_t progId, const ObjectState& s) {
     "program=%u key=%u samples=%u flags=%u blendMode=%u src=%u dst=%u depthFunc=%u",
     progId, (unsigned)s.pipelineKey, (unsigned)passSamples, (unsigned)s.flags,
     (unsigned)s.blendMode, (unsigned)s.blendSrc, (unsigned)s.blendDst, (unsigned)s.depthFunc);
-  pipes[key] = {pipe, s}; return pipe;
+  pipes.emplace(key, CachedPipe{pipe, s}); return pipe;
 }
 
 void World::setSceneSamples(VkRenderPass scenePass, VkSampleCountFlagBits samples) { ResourceScope own(&m->owned);
   Impl& w = *m;
   if (samples == w.sceneSamples) { if (samples != VK_SAMPLE_COUNT_1_BIT) w.rpScene = scenePass; return; }   // the AO variant of the pass is compatible
-  std::vector<std::pair<uint32_t, ObjectState>> used;
+  std::vector<std::pair<uint32_t, DrawState>> used;
   for (const auto& p : w.pipes) if (std::get<2>(p.first) == (uint32_t)w.sceneSamples) used.push_back({std::get<0>(p.first), p.second.state});
   w.rpScene = scenePass; w.sceneSamples = w.passSamples = samples;
   for (const auto& u : used) w.pipelineFor(u.first, u.second);   // now, not one at a time as they come into view
@@ -436,11 +498,10 @@ void World::setSceneSamples(VkRenderPass scenePass, VkSampleCountFlagBits sample
 }
 
 // The core's lists are overwritten by the next pass: keep a copy of this pass's.
-void World::Impl::grab(Grabbed& L, bool packet, int liveBase) {
-  const int entries = rc_frame_entry_count();
-  int n = replayScratch ? std::min(entries, DRAW_CAP) : entries;
-  if (liveBase >= 0) {
-    if (n > DRAW_CAP - liveBase) { logf("draw block buffer full"); n = DRAW_CAP - liveBase; }
+void World::Impl::grab(Grabbed& L, bool packet, int drawBase) {
+  int n = rc_frame_entry_count();
+  if (n > DRAW_CAP - drawBase) { logf("draw block buffer full"); n = DRAW_CAP - drawBase; }
+  if (!replayScratch) {
     // Leave room for changes in visibility without reserving the maximum for every portal.
     const auto grow = [](auto& v, size_t count) {
       if (count > v.capacity()) v.reserve(std::min(size_t(DRAW_CAP), std::max(count, v.capacity() * 2)));
@@ -451,28 +512,44 @@ void World::Impl::grab(Grabbed& L, bool packet, int liveBase) {
   }
   const FrameEntry* e = (const FrameEntry*)rc_frame_entries(); L.ent.assign(e, e + n);
   const uint8_t* b = rc_frame_draw_blocks();
-  if (liveBase >= 0) {
-    // Consume the core's blocks before another pass can overwrite them.
-    for (int k = 0; k < n; ++k)
-      memcpy(drawBuf.ptr + size_t(liveBase + k) * DRAW_STRIDE, b + size_t(k) * 192, 192);
-  } else L.blocks.assign(b, b + (size_t)n * 192);
-  const ObjectState* s = (const ObjectState*)rc_frame_states(); L.states.assign(s, s + n);
+  // Copy directly into this pass's final slots before the next core call reuses the blocks.
+  for (int k = 0; k < n; ++k)
+    memcpy(drawBuf.ptr + size_t(drawBase + k) * DRAW_STRIDE, b + size_t(k) * 192, 192);
+  const ObjectState* s = (const ObjectState*)rc_frame_states();
+  // Size known-length lists once so the copy loops need no per-entry capacity checks.
+  L.states.resize(n);
+  for (int k = 0; k < n; ++k) L.states[k] = DrawState(s[k]);
   if (packet) {
     const auto* bytes = rc_packet_ptr();
     const auto& section = reinterpret_cast<const Header*>(bytes)->sec[SEC_DRAWS];
     const auto* items = reinterpret_cast<const DrawItem*>(bytes + section.offset);
-    if (!replayScratch && section.count <= L.ent.size()) L.draws.assign(items, items + section.count);
-    else {
+    if (!replayScratch && section.count <= L.ent.size()) {
+      L.draws.resize(section.count);
+      for (uint32_t i = 0; i < section.count; ++i) L.draws[i] = SurfaceDraw(items[i]);
+    } else {
+      L.draws.clear();
       // The core's packet grows and shrinks with visibility. Retain the draws
       // referenced by the bounded frame list rather than copying the whole table.
-      L.draws.clear();
       for (auto& entry : L.ent) if (entry.kind == 0) {
         const auto index = uint32_t(L.draws.size());
-        L.draws.push_back(items[entry.index]);
+        L.draws.emplace_back(items[entry.index]);
         entry.index = index;
       }
     }
   }
+}
+
+// Slots start zeroed. Clear only bytes left behind by a longer previous block.
+// Client overrides through volumeFogOn can extend beyond a short core block.
+static uint8_t* writePass(World::Impl& w, int index, const uint8_t* camera) {
+  const int bytes = rc_pass_block(camera);
+  const size_t size = bytes > 0 && bytes <= PASS_SLOT ? size_t(bytes) : 0;
+  uint8_t* slot = w.passBuf.ptr + size_t(index) * PASS_SLOT;
+  if (size) memcpy(slot, rc_pass_block_ptr(), size);
+  size_t& used = w.passUsed[index];
+  if (size < used) memset(slot + size, 0, used - size);
+  used = std::max(size, 224 + sizeof(float));
+  return slot;
 }
 
 static void passSwitches(const World::Impl& w, uint8_t* slot) {   // the PassBlock's "fast" (r_fastSky, offset 192) and "volumeFogOn" (r_volumeFog, 224; the core set it to 1 where the map has fog)
@@ -534,7 +611,6 @@ void World::prepareReplayEffects() {
   const auto reserve = [](Grabbed& list, bool worldDraws = false) {
     list.ent.reserve(DRAW_CAP);
     list.states.reserve(DRAW_CAP);
-    list.blocks.reserve(size_t(DRAW_CAP) * 192);
     if (worldDraws) list.draws.reserve(DRAW_CAP);
   };
   if (world.worldless) reserve(world.objectList);
@@ -651,6 +727,7 @@ static void gpuBase(World::Impl& w, const Context& ctx) {
   si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT; si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST; si.maxLod = 0.25f; si.anisotropyEnable = VK_FALSE; si.maxAnisotropy = 1.f; NC_CK(vkCreateSampler(ctx.dev, &si, nullptr, &w.sampFlat));
 
   w.passBuf = makeBuf(ctx, (size_t)MAX_PASS_SLOTS * PASS_SLOT, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT); w.lightBuf = makeBuf(ctx, (size_t)MAX_PASS_SLOTS * LIGHT_SLOT, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+  memset(w.passBuf.ptr, 0, size_t(MAX_PASS_SLOTS) * PASS_SLOT);
   w.drawBuf = makeBuf(ctx, (size_t)2 * DRAW_CAP * DRAW_STRIDE, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT); memset(w.lightBuf.ptr, 0, w.lightBuf.size);
   {
     VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; ai.descriptorPool = w.pool; ai.descriptorSetCount = 1;
@@ -759,9 +836,19 @@ bool World::load(const Context& ctx, const FileSource& fsrc, const std::string& 
     logf("fog volumes: %d", nf); break;
   }
   setRenderPhysicsVisible(w.vql);   // rc_reset put PQL back
+  w.mainStages = nullptr;
   const int stageFloats = rc_stage_prepare(); rc_mark();
   w.nSurfaces = rc_plan_surface_count();
-  const int nb = rc_batch_count(), nv = rc_batch_sizes(1), ni = rc_batch_sizes(2); w.batchW = rc_batch_sizes(0); w.batchRec.assign(rc_batch_records(), rc_batch_records() + (size_t)nb * w.batchW);
+  const int nb = rc_batch_count(), nv = rc_batch_sizes(1), ni = rc_batch_sizes(2);
+  // Keep only the batch fields used by drawing and texture refresh.
+  const int width = rc_batch_sizes(0);
+  const int32_t* records = rc_batch_records();
+  w.batches.clear();
+  w.batches.reserve(nb);
+  for (int i = 0; i < nb; ++i) {
+    const int32_t* row = records + size_t(i) * width;
+    w.batches.push_back({row[7], uint32_t(row[9]), row[14]});
+  }
   w.st.batches = nb; w.st.vertices = nv; w.st.indices = ni; w.st.surfaces = w.nSurfaces;
   logf("map: %d batches, %d vertices, %d indices, %d lightmap pages, %d mirror/portal surfaces", nb, nv, ni, rc_page_count(), w.nSurfaces);
 
@@ -852,8 +939,8 @@ static void prepareGun(World::Impl& w, const CameraIn& cam, int slot, uint32_t d
   c.proj[0] = t / aspect; c.proj[5] = t; c.proj[10] = (fz + nz) / (nz - fz); c.proj[11] = -1; c.proj[14] = 2 * fz * nz / (nz - fz); c.nearZ = nz; c.farZ = fz; c.fovY = cam.fovY; c.flags = PASS_VIEWMODEL | (1u << 8);   // bit 8: clear depth
   uint8_t* cp = (uint8_t*)rc_alloc(sizeof c); memcpy(cp, &c, sizeof c);
   if (rc_scene_frame(cp, 2, -1) < 0) return;
-  w.grab(g.list, false); if (g.list.ent.empty()) return;
-  const int pb = rc_pass_block(cp); uint8_t* sl = w.passBuf.ptr + (size_t)slot * PASS_SLOT; memset(sl, 0, PASS_SLOT); if (pb > 0 && pb <= PASS_SLOT) memcpy(sl, rc_pass_block_ptr(), (size_t)pb);
+  w.grab(g.list, false, int(drawBase)); if (g.list.ent.empty()) return;
+  uint8_t* sl = writePass(w, slot, cp);
   *(float*)(sl + 140) = 1.f; *(float*)(sl + 184) = (float)time; *(float*)(sl + 188) = (float)time;
   const auto& obj = *w.obj;
   if (obj.gunGlowOffset != PASS_SLOT) {
@@ -863,39 +950,69 @@ static void prepareGun(World::Impl& w, const CameraIn& cam, int slot, uint32_t d
       (obj.gunGlowMask & 4) ? 1.f : 0.f,
     };
     memcpy(sl + obj.gunGlowOffset, bands, sizeof bands);
+    w.passUsed[slot] = std::max(w.passUsed[slot], obj.gunGlowOffset + sizeof bands);
   }
-  if (obj.gunGlowTimeOffset != PASS_SLOT)
+  if (obj.gunGlowTimeOffset != PASS_SLOT) {
     memcpy(sl + obj.gunGlowTimeOffset, &obj.gunGlowTime, sizeof obj.gunGlowTime);
+    w.passUsed[slot] = std::max(w.passUsed[slot], obj.gunGlowTimeOffset + sizeof obj.gunGlowTime);
+  }
   memcpy(rc_lights_view(), cam.view, sizeof cam.view);
   const float* gunLights = rc_viewgun_lights(cam.pos[0], cam.pos[1], cam.pos[2], w.worldless ? 0 : 1);
   memcpy(w.lightBuf.ptr + (size_t)slot * LIGHT_SLOT, gunLights, 480);
-  if (drawBase + g.list.ent.size() > (size_t)DRAW_CAP) g.list.ent.resize(DRAW_CAP - drawBase);
-  for (size_t k = 0; k < g.list.ent.size(); ++k) memcpy(w.drawBuf.ptr + (size_t)(drawBase + k) * DRAW_STRIDE, g.list.blocks.data() + k * 192, 192);
   g.drawBase = drawBase; g.on = true;
 }
-static void recordObject(World::Impl& w, VkCommandBuffer cb, int passSlot, uint32_t drawSlot, const FrameEntry& e, const ObjectState& s, uint32_t& objSkipped);
-static void recordGun(World::Impl& w, VkCommandBuffer cb, int sw, int sh, int slot, const GunPass& g) {
-  if (!g.on) return; VkClearAttachment ca = {}; ca.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT; ca.clearValue.depthStencil = {1.0f, 0}; VkClearRect cr = {{{0, 0}, {(uint32_t)sw, (uint32_t)sh}}, 0, 1}; if(frameOcclusion){VkViewport v={0,0,(float)sw,(float)sh,0,0.001f};vkCmdSetViewport(cb,0,1,&v);}else vkCmdClearAttachments(cb, 1, &ca, 1, &cr);
-  uint32_t skipped = 0; for (size_t k = 0; k < g.list.ent.size(); ++k) if (g.list.ent[k].kind != 0) recordObject(w, cb, slot, g.drawBase + (uint32_t)k, g.list.ent[k], g.list.states[k], skipped);
+// Scoped to one pass. Adjacent objects can share geometry and a pipeline,
+// but each still needs its own draw offset and material descriptors.
+struct ObjectBindings {
+  const int32_t* ids = nullptr;
+  VkBuffer vertex = VK_NULL_HANDLE, index = VK_NULL_HANDLE;
+  VkPipeline pipeline = VK_NULL_HANDLE;
+};
+
+static void recordObject(World::Impl& w, VkCommandBuffer cb, ObjectBindings& bindings, int passSlot,
+                         uint32_t drawSlot, const FrameEntry& e, const DrawState& s, uint32_t& objSkipped) {
+  if (!bindings.ids) bindings.ids = static_cast<const int32_t*>(rc_scene_array(A_OBJECT_ID));
+  const int h = bindings.ids[e.index] - 100;
+  if (!w.obj || h < 0 || h >= (int)w.obj->modelOfObjectId.size() || w.obj->modelOfObjectId[h] < 0) { ++objSkipped; return; }
+  const ObjModel& om = w.obj->models[w.obj->modelOfObjectId[h]];
+  if (bindings.index != om.ib.buf) {
+    bindings.index = om.ib.buf;
+    vkCmdBindIndexBuffer(cb, bindings.index, 0, VK_INDEX_TYPE_UINT32);
+  }
+  if (s.flags & rc::os::OS_POLYGON_OFFSET) vkCmdSetDepthBias(cb, (float)s.polygonUnits, 0.f, (float)s.polygonFactor);
+  const uint32_t dyn = drawSlot * DRAW_STRIDE;
+  const VkDeviceSize zero = 0;
+  int bound = -1;
+  for (size_t q = 0; q < om.parts.size(); ++q) {
+    const GeoPart& part = om.parts[q];
+    const int program = part.prog < 0 ? om.prog : part.prog;
+    const Prog& Pr = w.progs[program];
+    if (program != bound) {
+      bound = program;
+      const VkBuffer vertex = part.vb ? om.altVb[part.vb - 1].buf : om.vb.buf;
+      if (bindings.vertex != vertex) {
+        bindings.vertex = vertex;
+        vkCmdBindVertexBuffers(cb, 0, 1, &vertex, &zero);
+      }
+      const VkPipeline pipeline = w.pipelineFor((uint32_t)program, s);
+      if (bindings.pipeline != pipeline) {
+        bindings.pipeline = pipeline;
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+      }
+      const VkDescriptorSet sets[] = {w.set0[passSlot], w.set1, om.sets[q]};
+      vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, Pr.layout, 0, 3, sets, 1, &dyn);
+    } else {
+      vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, Pr.layout, 2, 1, &om.sets[q], 0, nullptr);
+    }
+    vkCmdDrawIndexed(cb, part.count, 1, part.first, 0, 0);
+  }
+  ++w.st.objectDraws;
 }
 
-static void recordObject(World::Impl& w, VkCommandBuffer cb, int passSlot, uint32_t drawSlot, const FrameEntry& e, const ObjectState& s, uint32_t& objSkipped) {
-  const VkDeviceSize zero = 0;
-        const int32_t* oid = (const int32_t*)rc_scene_array(A_OBJECT_ID); const int h = oid[e.index] - 100;
-        if (!w.obj || h < 0 || h >= (int)w.obj->modelOfObjectId.size() || w.obj->modelOfObjectId[h] < 0) { ++objSkipped; return; }
-        const ObjModel& om = w.obj->models[w.obj->modelOfObjectId[h]];
-        vkCmdBindIndexBuffer(cb, om.ib.buf, 0, VK_INDEX_TYPE_UINT32);
-        if (s.flags & rc::os::OS_POLYGON_OFFSET) vkCmdSetDepthBias(cb, (float)s.polygonUnits, 0.f, (float)s.polygonFactor);
-        const uint32_t dyn = drawSlot * DRAW_STRIDE; int bound = -1;
-        for (size_t q = 0; q < om.parts.size(); ++q) {
-          const GeoPart& part = om.parts[q]; const int program = part.prog < 0 ? om.prog : part.prog; const Prog& Pr = w.progs[program];
-          if (program != bound) { bound = program;
-            vkCmdBindVertexBuffers(cb, 0, 1, part.vb ? &om.altVb[part.vb - 1].buf : &om.vb.buf, &zero);
-            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, w.pipelineFor((uint32_t)program, s));
-            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, Pr.layout, 0, 1, &w.set0[passSlot], 0, nullptr);
-            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, Pr.layout, 1, 1, &w.set1, 1, &dyn); }
-          vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, Pr.layout, 2, 1, &om.sets[q], 0, nullptr); vkCmdDrawIndexed(cb, part.count, 1, part.first, 0, 0); }
-  ++w.st.objectDraws;
+static void recordGun(World::Impl& w, VkCommandBuffer cb, int sw, int sh, int slot, const GunPass& g) {
+  if (!g.on) return; VkClearAttachment ca = {}; ca.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT; ca.clearValue.depthStencil = {1.0f, 0}; VkClearRect cr = {{{0, 0}, {(uint32_t)sw, (uint32_t)sh}}, 0, 1}; if(frameOcclusion){VkViewport v={0,0,(float)sw,(float)sh,0,0.001f};vkCmdSetViewport(cb,0,1,&v);}else vkCmdClearAttachments(cb, 1, &ca, 1, &cr);
+  ObjectBindings bindings;
+  uint32_t skipped = 0; for (size_t k = 0; k < g.list.ent.size(); ++k) if (g.list.ent[k].kind != 0) recordObject(w, cb, bindings, slot, g.drawBase + (uint32_t)k, g.list.ent[k], g.list.states[k], skipped);
 }
 
 bool World::loadObjectsOnly(const Context& ctx, const FileSource& fsrc, VkRenderPass screenPass) { ResourceScope own(&m->owned);
@@ -916,15 +1033,12 @@ static void recordWorldless(World::Impl& w, VkCommandBuffer cb, VkFramebuffer ma
   Camera c = {}; memcpy(c.view, cam.view, 128); memcpy(c.proj, cam.proj, 128); memcpy(c.position, cam.pos, 24); c.nearZ = cam.nearZ; c.farZ = cam.farZ; c.fovY = cam.fovY; c.flags = PASS_WORLD;
   uint8_t* cp = (uint8_t*)rc_alloc(sizeof c); memcpy(cp, &c, sizeof c);
   const int rc = rc_scene_frame(cp, 1 | 4, -1); if (rc < 0) fatal("rc_scene_frame -> %d", rc);
-  Grabbed& L = w.objectList; w.grab(L, false);
-  const int pb = rc_pass_block(cp); uint8_t* slot = w.passBuf.ptr; memset(slot, 0, PASS_SLOT);
-  if (pb > 0 && pb <= PASS_SLOT) memcpy(slot, rc_pass_block_ptr(), (size_t)pb);
+  Grabbed& L = w.objectList; w.grab(L, false, 0);
+  uint8_t* slot = writePass(w, 0, cp);
   *(float*)(slot + 140) = 1.f; *(float*)(slot + 184) = (float)time; *(float*)(slot + 188) = (float)time;   // outputSRGB (the screen encodes), shaderTime, time
   passSwitches(w, slot);
   if (w.fogMode) { memcpy(slot + 160, w.fogColor, 12); *(float*)(slot + 172) = w.fogDensity; }   // the scene fog: colour (linear) and density (FogExp2)
   objPackLights(cam.view); memcpy(w.lightBuf.ptr, rc_lights_block(), 480);
-  if (L.ent.size() > (size_t)DRAW_CAP) L.ent.resize(DRAW_CAP);
-  for (size_t k = 0; k < L.ent.size(); ++k) memcpy(w.drawBuf.ptr + k * DRAW_STRIDE, L.blocks.data() + k * 192, 192);
   GunPass& gun = w.gun; gun.on = false; prepareGun(w, cam, GUN_SLOT, (uint32_t)L.ent.size(), time, gun);
   const auto t1 = std::chrono::steady_clock::now();
   VkClearValue cv[2]; cv[0].color = {{w.clearColor[0], w.clearColor[1], w.clearColor[2], 1.f}}; cv[1].depthStencil = {1.0f, 0};
@@ -932,8 +1046,9 @@ static void recordWorldless(World::Impl& w, VkCommandBuffer cb, VkFramebuffer ma
   vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
   VkViewport vp = {0, 0, (float)sw, (float)sh, 0, 1}; VkRect2D sc = {{0, 0}, {(uint32_t)sw, (uint32_t)sh}}; vkCmdSetViewport(cb, 0, 1, &vp); vkCmdSetScissor(cb, 0, 1, &sc);
   const float bc0[4] = {0, 0, 0, 0}; vkCmdSetBlendConstants(cb, bc0); vkCmdSetDepthBias(cb, 0.f, 0.f, 0.f);
+  ObjectBindings bindings;
   uint32_t objSkipped = 0;
-  for (size_t k = 0; k < L.ent.size(); ++k) if (L.ent[k].kind != 0) recordObject(w, cb, 0, (uint32_t)k, L.ent[k], L.states[k], objSkipped);
+  for (size_t k = 0; k < L.ent.size(); ++k) if (L.ent[k].kind != 0) recordObject(w, cb, bindings, 0, (uint32_t)k, L.ent[k], L.states[k], objSkipped);
   recordGun(w, cb, sw, sh, GUN_SLOT, gun);
   if (overlay) overlay(cb);
   vkCmdEndRenderPass(cb);
@@ -1084,12 +1199,33 @@ void World::fxHookEnd(int slot) { ResourceScope own(&m->owned); if (m->obj) fxHo
 void World::fxUpdate(double dt, const CameraIn& cam) { ResourceScope own(&m->owned); if (m->obj) fxUpdateImpl(*m, dt, cam); }
 void World::fxSetMarkTime(double seconds) { ResourceScope own(&m->owned); if (m->obj) fxOf(*m).markTime = seconds; }
 
-void World::setShadow(int slot, const double pos[3], const double quat[4], double size, const double u[6]) { ResourceScope own(&m->owned);
-  Impl& w = *m; if (!w.obj || slot < 0 || slot >= SHADOWS) return; const Impl::Obj::Shadow& sh = w.obj->shadows[slot]; const int node = sh.node; if (node < 0) return;
-  double* p = (double*)rc_scene_array(A_POS); double* q = (double*)rc_scene_array(A_QUAT); double* s = (double*)rc_scene_array(A_SCALE); uint32_t* flags = (uint32_t*)rc_scene_array(A_FLAGS);
-  for (int k = 0; k < 3; ++k) p[node * 3 + k] = pos[k]; for (int k = 0; k < 4; ++k) q[node * 4 + k] = quat[k]; s[node * 3] = s[node * 3 + 1] = size; s[node * 3 + 2] = 1; for (int k = 0; k < 6; ++k) *sh.u[k] = (float)u[k]; flags[node] |= 2u;
+void World::updateShadows(const QcShadow* shadows, int count) {
+  Impl& w = *m;
+  if (!w.obj || w.obj->shadows[0].node < 0) return;
+  auto* flags = static_cast<uint32_t*>(rc_scene_array(A_FLAGS));
+  count = std::clamp(count, 0, int(SHADOWS));
+  for (int i = count; i < SHADOWS; ++i) {
+    const int node = w.obj->shadows[i].node;
+    if (node >= 0) flags[node] &= ~2u;
+  }
+  if (!count) return;
+  auto* positions = static_cast<double*>(rc_scene_array(A_POS));
+  auto* rotations = static_cast<double*>(rc_scene_array(A_QUAT));
+  auto* scales = static_cast<double*>(rc_scene_array(A_SCALE));
+  for (int i = 0; i < count; ++i) {
+    const auto& slot = w.obj->shadows[i];
+    const int node = slot.node;
+    if (node < 0) continue;
+    const QcShadow& q = shadows[i];
+    memcpy(positions + node * 3, q.position, sizeof q.position);
+    memcpy(rotations + node * 4, q.quat, sizeof q.quat);
+    scales[node * 3] = scales[node * 3 + 1] = q.size;
+    scales[node * 3 + 2] = 1;
+    const double values[] = {q.fade, q.ext, q.R, q.y0, q.y1, q.rw};
+    for (int k = 0; k < 6; ++k) *slot.u[k] = float(values[k]);
+    flags[node] |= 2u;
+  }
 }
-void World::hideShadow(int slot) { ResourceScope own(&m->owned); Impl& w = *m; if (!w.obj || slot < 0 || slot >= SHADOWS) return; const int node = w.obj->shadows[slot].node; if (node >= 0) ((uint32_t*)rc_scene_array(A_FLAGS))[node] &= ~2u; }
 
 int World::addAvatarBody(const float rgb[3], int uniqueId) { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj) return -1; const double tint[3] = {rgb[0], rgb[1], rgb[2]};
@@ -1114,7 +1250,32 @@ void World::setNodePose(int handle, const double pos[3], const double quat[4], c
   double* p = (double*)rc_scene_array(A_POS); double* q = (double*)rc_scene_array(A_QUAT); double* s = (double*)rc_scene_array(A_SCALE); uint32_t* flags = (uint32_t*)rc_scene_array(A_FLAGS);
   for (int k = 0; k < 3; ++k) { p[node * 3 + k] = pos[k]; s[node * 3 + k] = scale[k]; } for (int k = 0; k < 4; ++k) q[node * 4 + k] = quat[k]; if (visible) flags[node] |= 2u; else flags[node] &= ~2u;
 }
-void World::setOpacity(int handle, double opacity) { ResourceScope own(&m->owned); Impl& w = *m; if (!w.obj || handle < 0 || handle >= (int)w.obj->insts.size()) return; auto& model = w.obj->models[(size_t)w.obj->insts[handle].model]; if (model.opacityPtrs.empty()) { if (model.opacityPtr) *model.opacityPtr = (float)opacity; } else for (float* o : model.opacityPtrs) *o = (float)opacity; }
+void World::updateAvatarPoses(const QcPeerNode* parts, const int* handles, int count) {
+  auto* objects = m->obj.get();
+  if (!objects || count <= 0) return;
+  // Resolve arrays after all new models are registered. Never retain core pointers across batches.
+  auto* positions = static_cast<double*>(rc_scene_array(A_POS));
+  auto* rotations = static_cast<double*>(rc_scene_array(A_QUAT));
+  auto* scales = static_cast<double*>(rc_scene_array(A_SCALE));
+  auto* flags = static_cast<uint32_t*>(rc_scene_array(A_FLAGS));
+  for (int i = 0; i < count; ++i) {
+    const int handle = handles[i];
+    if (handle < 0 || size_t(handle) >= objects->insts.size()) continue;
+    const auto& inst = objects->insts[handle];
+    const auto& part = parts[i];
+    if (part.part != QC_PART_PLATE) {
+      const auto& model = objects->models[inst.model];
+      if (!model.opacityPtrs.empty()) {
+        for (float* value : model.opacityPtrs) *value = part.tint[3];
+      } else if (model.opacityPtr) *model.opacityPtr = part.tint[3];
+    }
+    const int node = inst.node;
+    memcpy(positions + node * 3, part.pos, sizeof part.pos);
+    memcpy(rotations + node * 4, part.quat, sizeof part.quat);
+    memcpy(scales + node * 3, part.scale, sizeof part.scale);
+    flags[node] |= 2u;
+  }
+}
 int World::addRaceFlag() { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj) return -1; auto& o = *w.obj;
   if (o.raceModels[0] < 0) {
@@ -1279,25 +1440,49 @@ void World::setGunGlow(uint32_t mask, double time) { ResourceScope own(&m->owned
   m->obj->gunGlowTime = (float)fmod(time, 1.0 / 0.35);   // the shader's bands repeat every 1 / 0.35 s
 }
 
+// The minimap consumes core DrawItems directly. Other passes retain compact SurfaceDraws.
+template <typename Draw, typename State>
 static void recordDraws(World::Impl& w, VkCommandBuffer cb, int i, uint32_t base, size_t count,
-                        const FrameEntry* entries, const ObjectState* states, const DrawItem* draws, uint32_t& objSkipped) {
+                        const FrameEntry* entries, const State* states, const Draw* draws, const double* stageFrames, uint32_t& objSkipped) {
   VkDeviceSize zero = 0;
-  VkPipeline cur = VK_NULL_HANDLE; const void* curSet = nullptr;
+  VkPipeline cur = VK_NULL_HANDLE; VkDescriptorSet curSet = VK_NULL_HANDLE;
+  ObjectBindings bindings;
   bool worldBound = false;
   for (size_t k = 0; k < count; ++k) {
     const FrameEntry& e = entries[k];
     if (e.kind != 0) {   // an object: a scene-store node. Its model is found through the node's object id.
-      recordObject(w, cb, i, base + (uint32_t)k, e, states[k], objSkipped); worldBound = false; cur = VK_NULL_HANDLE; curSet = nullptr; continue;
+      recordObject(w, cb, bindings, i, base + (uint32_t)k, e, states[k], objSkipped); worldBound = false; cur = VK_NULL_HANDLE; curSet = VK_NULL_HANDLE; continue;
     }
-    if (!worldBound) { vkCmdBindVertexBuffers(cb, 0, 1, &w.vbuf.buf, &zero); vkCmdBindIndexBuffer(cb, w.ibuf.buf, 0, VK_INDEX_TYPE_UINT32); worldBound = true; }
-    const DrawItem& d = draws[e.index]; const Material& mt = w.mats[d.materialId]; if (mt.programId == NO_PROGRAM || (mt.flags & MF_HIDDEN) || !w.progs[mt.programId].ok) continue;
-    const Prog& Pr = w.progs[mt.programId]; const ObjectState& s = states[k]; const VkPipeline pipe = w.pipelineFor(mt.programId, s);
-    if (pipe != cur) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); cur = pipe; curSet = nullptr; vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, Pr.layout, 0, 1, &w.set0[i], 0, nullptr); }
+    if (!worldBound) {
+      vkCmdBindVertexBuffers(cb, 0, 1, &w.vbuf.buf, &zero);
+      vkCmdBindIndexBuffer(cb, w.ibuf.buf, 0, VK_INDEX_TYPE_UINT32);
+      bindings.vertex = bindings.index = VK_NULL_HANDLE;
+      bindings.pipeline = VK_NULL_HANDLE;
+      worldBound = true;
+    }
+    const Draw& d = draws[e.index];
+    MatGpu& material = w.matGpu[d.materialId];
+    if (!material.set) continue;  // Hidden or invalid materials never receive a set during load.
+    // Update mapped uniforms once per frame while walking the existing draw list.
+    if (material.needsUpdate() && material.stamp != w.frameStamp) {
+      material.stamp = w.frameStamp;
+      w.fillMaterial(d.materialId, stageFrames, material.surface >= 0 ? w.portalPasses[material.surface] : nullptr);
+    }
+    const Prog& Pr = w.progs[material.programId];
+    const DrawState& s = states[k];
+    const VkPipeline pipe = w.pipelineFor(material.programId, s);
+    const bool pipelineChanged = pipe != cur;
+    if (pipelineChanged) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); cur = pipe; }
     if (s.flags & rc::os::OS_POLYGON_OFFSET) vkCmdSetDepthBias(cb, (float)s.polygonUnits, 0.f, (float)s.polygonFactor);
-    const uint32_t dyn = (base + (uint32_t)k) * DRAW_STRIDE; vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, Pr.layout, 1, 1, &w.set1, 1, &dyn);
-    const VkDescriptorSet ms = w.matGpu[d.materialId].set; if (curSet != (const void*)ms) { vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, Pr.layout, 2, 1, &ms, 0, nullptr); curSet = (const void*)ms; }
-    const int32_t* br = &w.batchRec[(size_t)d.bufferId * w.batchW];
-    vkCmdDrawIndexed(cb, d.indexCount, 1, (uint32_t)br[9] + d.firstIndex, br[7], 0); ++w.st.worldDraws;
+    // Set 1 always needs a new dynamic offset. Include adjacent sets only when needed.
+    const uint32_t dyn = (base + (uint32_t)k) * DRAW_STRIDE;
+    const VkDescriptorSet sets[] = {w.set0[i], w.set1, material.set};
+    const uint32_t first = pipelineChanged ? 0 : 1;
+    const uint32_t end = pipelineChanged || sets[2] != curSet ? 3 : 2;
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, Pr.layout, first, end - first, sets + first, 1, &dyn);
+    curSet = sets[2];
+    const auto& batch = w.batches[d.bufferId];
+    vkCmdDrawIndexed(cb, d.indexCount, 1, batch.firstIndex + d.firstIndex, batch.vertexOffset, 0); ++w.st.worldDraws;
   }
 }
 
@@ -1317,31 +1502,24 @@ void World::record(VkCommandBuffer cb, VkFramebuffer mainFb, int sw, int sh, con
   const int nPass = rc_plan_run(nullptr, nullptr); w.st.passes = nPass; if (nPass < 0) fatal("rc_plan_run -> %d", nPass);
   const PlanPass* passes = (const PlanPass*)rc_plan_passes(); const uint8_t* drawn = rc_plan_drawn();
 
-  // ---- every pass's list and uniform blocks are written first (the core's buffers are overwritten by the next pass), then all passes are recorded
-  const double* stageFrames = w.stageOk ? rc_stage_frames(time) : nullptr;
+  // ---- every pass's list and draw blocks are written first (the core's buffers are overwritten by the next pass), then all passes are recorded
   auto& pp = w.passes; pp.assign(passes, passes + (w.replayScratch ? std::min(nPass, GUN_SLOT) : nPass));
   auto& lists = w.lists;
   uint32_t drawBase[MAX_PASS_SLOTS] = {}, drawNext = 0;
   auto& portalPassOf = w.portalPasses; portalPassOf.assign((size_t)std::max(1, w.nSurfaces), nullptr); for (auto& p : pp) if (p.surface >= 0 && p.surface < w.nSurfaces) portalPassOf[p.surface] = &p;
   for (int i = 0; i < nPass && i < GUN_SLOT; ++i) {
     if (rc_plan_pass_frame(i, time, corePoses, corePoses ? nPoses : 0, 0, -1) < 0) fatal("rc_plan_pass_frame(%d) failed", i);
-    w.grab(lists[i], (pp[i].flags & PF_WORLD) != 0, w.replayScratch ? -1 : int(drawNext));
-    const int pb = rc_pass_block((const uint8_t*)&pp[i].camera); uint8_t* slot = w.passBuf.ptr + (size_t)i * PASS_SLOT; memset(slot, 0, PASS_SLOT);
-    if (pb > 0 && pb <= PASS_SLOT) memcpy(slot, rc_pass_block_ptr(), (size_t)pb);
+    w.grab(lists[i], (pp[i].flags & PF_WORLD) != 0, int(drawNext));
+    uint8_t* slot = writePass(w, i, (const uint8_t*)&pp[i].camera);
     *(float*)(slot + 140) = ((pp[i].flags & PF_LINEAR_TARGET) || getenv("QRAZY_NC_LINEAR")) ? 0.f : 1.f;   // outputSRGB: the screen encodes, a linear target does not
     *(float*)(slot + 184) = (float)time; *(float*)(slot + 188) = (float)time;   // shaderTime, time
     passSwitches(w, slot);
     objPackLights(pp[i].camera.view); memcpy(w.lightBuf.ptr + (size_t)i * LIGHT_SLOT, rc_lights_block(), 480);   // the lit objects' LIGHT block for this pass's view
-    const size_t n = lists[i].ent.size(); drawBase[i] = drawNext; if (drawNext + n > (size_t)DRAW_CAP) { logf("draw block buffer full"); lists[i].ent.resize(DRAW_CAP - drawNext); }
-    if (w.replayScratch) for (size_t k = 0; k < lists[i].ent.size(); ++k) memcpy(w.drawBuf.ptr + (size_t)(drawNext + k) * DRAW_STRIDE, lists[i].blocks.data() + k * 192, 192);
+    drawBase[i] = drawNext;
     drawNext += (uint32_t)lists[i].ent.size();
-    for (const FrameEntry& e : lists[i].ent) {
-      if (e.kind != 0) continue; const DrawItem& d = lists[i].draws[e.index]; MatGpu& g = w.matGpu[d.materialId]; if (g.stamp == w.frameStamp) continue;
-      const Material& mt = w.mats[d.materialId]; if (mt.programId == NO_PROGRAM || !w.progs[mt.programId].ok) continue;
-      w.prepareMaterial(d.materialId); g.stamp = w.frameStamp; w.fillMaterial(d.materialId, stageFrames, g.surface >= 0 ? portalPassOf[g.surface] : nullptr);
-    }
   }
   GunPass& gun = w.gun; gun.on = false; prepareGun(w, cam, GUN_SLOT, drawNext, time, gun);
+  const double* stageFrames = w.stagesForView(time, false);
   const auto t1 = std::chrono::steady_clock::now();
 
   // ---- record
@@ -1354,7 +1532,7 @@ void World::record(VkCommandBuffer cb, VkFramebuffer mainFb, int sw, int sh, con
     VkViewport vp = {0, 0, (float)rw, (float)rh, 0, 1}; VkRect2D sc = {{0, 0}, {(uint32_t)rw, (uint32_t)rh}}; vkCmdSetViewport(cb, 0, 1, &vp); vkCmdSetScissor(cb, 0, 1, &sc);
     const float bc0[4] = {0, 0, 0, 0}; vkCmdSetBlendConstants(cb, bc0); vkCmdSetDepthBias(cb, 0.f, 0.f, 0.f);
     const Grabbed& L = lists[i];
-    recordDraws(w, cb, i, drawBase[i], L.ent.size(), L.ent.data(), L.states.data(), L.draws.data(), objSkipped);
+    recordDraws(w, cb, i, drawBase[i], L.ent.size(), L.ent.data(), L.states.data(), L.draws.data(), stageFrames, objSkipped);
     if (toScreen) recordGun(w, cb, sw, sh, GUN_SLOT, gun);
     if (toScreen && overlay) overlay(cb);
     vkCmdEndRenderPass(cb);
@@ -1388,10 +1566,7 @@ bool World::recordMinimap(VkCommandBuffer cb, int wPixels, int hPixels, const fl
   const uint8_t* blocks = rc_frame_draw_blocks();
   for (int i = 0; i < count; ++i)
     memcpy(w.drawBuf.ptr + (size_t)(DRAW_CAP + i) * DRAW_STRIDE, blocks + (size_t)i * 192, 192);
-  const int pb = rc_pass_block(camera);
-  uint8_t* slot = w.passBuf.ptr + MINIMAP_SLOT * PASS_SLOT;
-  memset(slot, 0, PASS_SLOT);
-  if (pb > 0 && pb <= PASS_SLOT) memcpy(slot, rc_pass_block_ptr(), (size_t)pb);
+  uint8_t* slot = writePass(w, MINIMAP_SLOT, camera);
   *(float*)(slot + 140) = getenv("QRAZY_NC_LINEAR") ? 0.f : 1.f;
   *(float*)(slot + 184) = *(float*)(slot + 188) = (float)time;
   passSwitches(w, slot);
@@ -1403,17 +1578,8 @@ bool World::recordMinimap(VkCommandBuffer cb, int wPixels, int hPixels, const fl
     const uint8_t* packet = rc_packet_ptr();
     const Header* header = reinterpret_cast<const Header*>(packet);
     draws = reinterpret_cast<const DrawItem*>(packet + header->sec[SEC_DRAWS].offset);
-    const double* stageFrames = w.stageOk ? rc_stage_frames(time) : nullptr;
-    const auto* entries = reinterpret_cast<const FrameEntry*>(rc_frame_entries());
-    for (int i = 0; i < count; ++i) {
-      if (entries[i].kind != 0) continue;
-      const uint32_t id = draws[entries[i].index].materialId;
-      MatGpu& gpu = w.matGpu[id];
-      if (!gpu.set || gpu.stamp == w.frameStamp) continue;
-      gpu.stamp = w.frameStamp;
-      w.fillMaterial(id, stageFrames, gpu.surface >= 0 ? w.portalPasses[gpu.surface] : nullptr);
-    }
   }
+  const double* stageFrames = w.stagesForView(time, true);
 
   if (timestamps) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps, 2);
   VkRect2D scissor = {{left, top}, {(uint32_t)(right - left), (uint32_t)(bottom - top)}};
@@ -1432,7 +1598,7 @@ bool World::recordMinimap(VkCommandBuffer cb, int wPixels, int hPixels, const fl
   vkCmdSetDepthBias(cb, 0, 0, 0);
   uint32_t skipped = 0;
   recordDraws(w, cb, MINIMAP_SLOT, DRAW_CAP, count, reinterpret_cast<const FrameEntry*>(rc_frame_entries()),
-              reinterpret_cast<const ObjectState*>(rc_frame_states()), draws, skipped);
+              reinterpret_cast<const ObjectState*>(rc_frame_states()), draws, stageFrames, skipped);
   if (timestamps) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps, 3);
   return true;
 }

@@ -843,6 +843,12 @@
     config: Object.freeze({ version: 1, importFile: async () => (await rpc('config-import')).data, exportFile: async (name, text) => (await rpc('config-export', {name,text})).data }),
     models: Object.freeze({ version: 1, pickFile: async () => { const d=(await rpc('model-import')).data;if(d.cancelled)return null;const s=atob(d.base64),b=new Uint8Array(s.length);for(let i=0;i<s.length;i++)b[i]=s.charCodeAt(i);return new File([b],d.name,{type:'model/gltf-binary'}); } }),
     quit: () => rpc('quit'),
+    // The game core this launch loaded; it only changes with a client restart.
+    core: Object.freeze({ version: 1, getState: async () => {
+      const state = await rpc('core-state');
+      if (!state?.ok) throw new Error('Core state unavailable');
+      return { build: state.build, interfaceVersion: state.interfaceVersion, updateFailed: state.updateFailed };
+    } }),
     fullscreen: Object.freeze({ getState: async () => (await rpc('fullscreen-state')).fullscreen, toggle: async () => (await rpc('fullscreen-toggle')).fullscreen, onChange: fn => subscribe(fullscreen, fn) })
   }) });
   window.addEventListener('pagehide', release);

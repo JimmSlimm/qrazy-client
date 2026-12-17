@@ -91,21 +91,15 @@ class RunSender {
 };
 
 // Applies the core's avatar node records (4 per avatar: body, gun, accessory, plate) to scene nodes. Slots 0..15 = the peer table's, 16 = the track ghost. Nodes are created on first use and kept.
-inline void insert(std::vector<int>& sorted, int value) {
-  auto at = std::lower_bound(sorted.begin(), sorted.end(), value);
-  if (at == sorted.end() || *at != value) sorted.insert(at, value);
-}
-inline bool contains(const std::vector<int>& sorted, int value) {
-  return std::binary_search(sorted.begin(), sorted.end(), value);
-}
-
 class AvatarView {
  public:
   static constexpr int SLOTS = 17, GHOST_SLOT = 16;
   bool accessories = false;   // render.showDick: off = no accessory is drawn
-  void begin() { hidden_.swap(shown_); shown_.clear(); }
+  void begin() { previous_.swap(shown_); shown_.clear(); }
   // At load, before the pipeline warm-up: the ghost's guns, and a hidden body and plate for their programs and pipelines, so a first appearance builds no pipeline.
   void prepare(World& w) {
+    previous_.reserve(SLOTS * 4);
+    shown_.reserve(SLOTS * 4);
     static const float white[3] = {1, 1, 1};
     const auto hide = [&w](int h) { static const double away[3] = {0, -1e5, 0}, q[4] = {0, 0, 0, 1}, s[3] = {1, 1, 1}; w.setNodePose(h, away, q, s, false); return h; };   // a new node is visible at the map origin
     hide(w.addAvatarBody(white, 1000));   // outside body_'s ids: the real colours are not known yet
@@ -114,29 +108,133 @@ class AvatarView {
   }
   // name / sub of the plate image a slot asks for (called once per new plate key).
   template <class Text> void apply(World& w, Hud* hud, const QcPeerNode* n, int count, int slotBase, Text text) {
+    if (count <= 0) return;
+    int handles[QC_PEER_MAX * 4];  // Capacity passed to qc_peer_frame, also covers the four ghost parts.
+    count = std::min(count, QC_PEER_MAX * 4);
+    const auto before = shown_.size();
     for (int i = 0; i < count; ++i) {
+      handles[i] = -1;
       const QcPeerNode& r = n[i]; if (!(r.flags & QC_NF_VISIBLE)) continue; const int slot = slotBase + r.slot; if (slot < 0 || slot >= SLOTS) continue; int h = -1;
+      auto& last = lastParts_[slot];
       if (r.part == QC_PART_BODY) {
-        auto lin = [](float v) { return (uint32_t)std::max(0.f, std::min(255.f, v * 255.f + .5f)); }; const uint64_t key = (uint64_t)slot << 32 | lin(r.tint[0]) << 16 | lin(r.tint[1]) << 8 | lin(r.tint[2]);
-        auto f = body_.find(key); if (f == body_.end()) { if (body_.size() >= 96) continue; f = body_.emplace(key, w.addAvatarBody(r.tint, (int)body_.size() + 1)).first; } h = f->second; w.setOpacity(h, r.tint[3]);
+        auto lin = [](float v) { return (uint32_t)std::max(0.f, std::min(255.f, v * 255.f + .5f)); };
+        const uint64_t key = (uint64_t)slot << 32 | lin(r.tint[0]) << 16 | lin(r.tint[1]) << 8 | lin(r.tint[2]);
+        h = last.body.resolve(body_, key, [&] {
+          if (body_.size() >= 96) return -1;
+          return body_.emplace(key, w.addAvatarBody(r.tint, (int)body_.size() + 1)).first->second;
+        });
       } else if (r.part == QC_PART_GUN) {
-        const int key = slot * 32 + r.variant; auto f = gun_.find(key); if (f == gun_.end()) f = gun_.emplace(key, w.addAvatarGun(r.variant, key)).first; h = f->second; w.setOpacity(h, r.tint[3]);
+        const int key = slot * 32 + r.variant;
+        h = last.gun.resolve(gun_, key, [&] {
+          return gun_.emplace(key, w.addAvatarGun(r.variant, key)).first->second;
+        });
       } else if (r.part == QC_PART_ACCESSORY) {
-        if (!accessories || r.variant <= 0) continue; const int key = slot * 64 + r.variant; auto f = acc_.find(key);
-        if (f == acc_.end()) { QcPartSpec ps; if (!qc_peer_part_spec(QC_PART_ACCESSORY, r.variant, &ps)) continue; const uint32_t c = (uint32_t)ps.reserved[0]; const float rgb[3] = {srgbToLinear(((c >> 16) & 255) / 255.0), srgbToLinear(((c >> 8) & 255) / 255.0), srgbToLinear((c & 255) / 255.0)}; f = acc_.emplace(key, w.addAvatarAccessory(rgb, key)).first; }
-        h = f->second; w.setOpacity(h, r.tint[3]);
+        if (!accessories || r.variant <= 0) continue;
+        const int key = slot * 64 + r.variant;
+        h = last.accessory.resolve(acc_, key, [&] {
+          QcPartSpec ps;
+          if (!qc_peer_part_spec(QC_PART_ACCESSORY, r.variant, &ps)) return -1;
+          const uint32_t c = (uint32_t)ps.reserved[0];
+          const float rgb[3] = {srgbToLinear(((c >> 16) & 255) / 255.0), srgbToLinear(((c >> 8) & 255) / 255.0), srgbToLinear((c & 255) / 255.0)};
+          return acc_.emplace(key, w.addAvatarAccessory(rgb, key)).first->second;
+        });
       } else if (r.part == QC_PART_PLATE) {
-        if (!hud || !r.key) continue; const uint64_t pk = (uint64_t)slot << 32 | r.key; auto f = plate_.find(pk);
-        if (f == plate_.end()) { if (plate_.size() >= 96) continue; std::string name, sub; if (!text(r.slot, name, sub)) continue; if (text_plate_bake((const uint8_t*)name.data(), (uint32_t)name.size(), (const uint8_t*)sub.data(), (uint32_t)sub.size()) != 1) continue;
-          f = plate_.emplace(pk, w.addPlate(text_plate_pixels(), TEXT_PLATE_W, TEXT_PLATE_H)).first; logf("plate baked for key %u", r.key); }
-        h = f->second;
+        if (!hud || !r.key) continue;
+        const uint64_t key = (uint64_t)slot << 32 | r.key;
+        h = last.plate.resolve(plate_, key, [&] {
+          if (plate_.size() >= 96) return -1;
+          std::string name, sub;
+          if (!text(r.slot, name, sub)) return -1;
+          if (text_plate_bake((const uint8_t*)name.data(), (uint32_t)name.size(), (const uint8_t*)sub.data(), (uint32_t)sub.size()) != 1) return -1;
+          const int handle = w.addPlate(text_plate_pixels(), TEXT_PLATE_W, TEXT_PLATE_H);
+          plate_.emplace(key, handle);
+          logf("plate baked for key %u", r.key);
+          return handle;
+        });
       }
-      if (h < 0) continue; w.setNodePose(h, r.pos, r.quat, r.scale, true); insert(shown_, h); auto old = std::lower_bound(hidden_.begin(), hidden_.end(), h); if (old != hidden_.end() && *old == h) hidden_.erase(old);
+      if (h < 0) continue;
+      handles[i] = h;
+      shown_.push_back(h);
+    }
+    if (shown_.size() != before) w.updateAvatarPoses(n, handles, count);
+  }
+  void end(World& w) {
+    // Poses change every frame, but the list of visible parts usually stays the same.
+    const auto first = std::mismatch(previous_.begin(), previous_.end(), shown_.begin(), shown_.end()).first;
+    if (first == previous_.end()) return;
+    static const double away[3] = {0, -1e5, 0}, q[4] = {0, 0, 0, 1}, s[3] = {1, 1, 1};
+    // Keep the new list in core order for next frame. Hide old handles once in ascending order.
+    auto stop = previous_.end();
+    auto current = shown_.end();
+    while (stop != first && current != shown_.begin() && stop[-1] == current[-1]) {
+      --stop;
+      --current;
+    }
+    std::sort(first, stop);
+    const auto last = std::unique(first, stop);
+    for (auto it = first; it != last; ++it) {
+      if (std::find(shown_.begin(), shown_.end(), *it) == shown_.end())
+        w.setNodePose(*it, away, q, s, false);
     }
   }
-  void end(World& w) { static const double away[3] = {0, -1e5, 0}, q[4] = {0, 0, 0, 1}, s[3] = {1, 1, 1}; for (int h : hidden_) w.setNodePose(h, away, q, s, false); hidden_.clear(); }
  private:
-  std::map<uint64_t, int> body_; std::map<int, int> gun_, acc_; std::map<uint64_t, int> plate_; std::vector<int> shown_, hidden_;
+  // The model maps only grow during a match. Keep the last successful lookup
+  // per slot and part, while allowing unavailable nameplates to be retried.
+  template<class Key> struct LastHandle {
+    Key key{};
+    int handle = -1;
+    template<class Create> int resolve(const std::map<Key, int>& models, Key wanted, Create create) {
+      if (handle >= 0 && key == wanted) return handle;
+      const auto found = models.find(wanted);
+      const int result = found == models.end() ? create() : found->second;
+      if (result >= 0) { key = wanted; handle = result; }
+      return result;
+    }
+  };
+  struct Parts {
+    LastHandle<uint64_t> body, plate;
+    LastHandle<int> gun, accessory;
+  } lastParts_[SLOTS];
+  std::map<uint64_t, int> body_; std::map<int, int> gun_, acc_; std::map<uint64_t, int> plate_; std::vector<int> shown_, previous_;
+};
+
+// Keep the core's emission order for fast comparisons and a sorted set for
+// membership and removal. Only rebuild the set when the sequence changes.
+class ActiveEffects {
+ public:
+  explicit ActiveEffects(size_t capacity) {
+    order_.reserve(capacity);
+    active_.reserve(capacity);
+    next_.reserve(capacity);
+  }
+  bool track(int id) {
+    const size_t index = seen_++;
+    if (index < order_.size() && order_[index] == id) return false;
+    changed_ = true;
+    if (index == order_.size()) order_.push_back(id);
+    else order_[index] = id;
+    return !std::binary_search(active_.begin(), active_.end(), id);
+  }
+  template<class End> void finish(End end) {
+    if (changed_ || seen_ != order_.size()) {
+      order_.resize(seen_);
+      next_.assign(order_.begin(), order_.end());
+      std::sort(next_.begin(), next_.end());
+      next_.erase(std::unique(next_.begin(), next_.end()), next_.end());
+      auto current = next_.begin();
+      for (int id : active_) {
+        while (current != next_.end() && *current < id) ++current;
+        if (current == next_.end() || *current != id) end(id);
+      }
+      active_.swap(next_);
+    }
+    seen_ = 0;
+    changed_ = false;
+  }
+ private:
+  std::vector<int> order_, active_, next_;
+  size_t seen_ = 0;
+  bool changed_ = false;
 };
 
 // Other players' shots and hooks, as the core's records say (qc_peer_fx_*): missiles and cables to draw, one-shot marks, and the due sounds.
@@ -144,18 +242,17 @@ class PeerFxView {
  public:
   // followed: the player watched in first person (0 none); their cable starts at followedFrom, the first-person hook origin
   void update(World& w, double now, bool runway, int followed, const double* followedFrom, bool own = false) {
-    nextMissiles_.clear(); nextHooks_.clear(); nWatched_ = 0; int n = qc_peer_fx_frame(now, fx_, QC_FX_MAX);
+    nWatched_ = 0; int n = qc_peer_fx_frame(now, fx_, QC_FX_MAX);
     if (own) { const int no = qc_sim_fx_frame(fx_ + n, QC_SIM_FX_MAX); if (no > 0) n += no; }   // the player's own shots: the same records, always solid
-    nextBlasts_.clear();
     for (int i = 0; i < n; ++i) { const QcPeerFx& r = fx_[i];
-      if (r.kind == QC_FX_BLAST && r.id >= 0x40000000) { insert(nextBlasts_, r.id); if (!contains(blasts_, r.id)) { const double* nn = (r.dir[0] * r.dir[0] + r.dir[1] * r.dir[1] + r.dir[2] * r.dir[2] > 0.5) ? r.dir : nullptr; w.fxBlast(r.reserved1 >> 1, r.pos, blastSplash(r.reserved1 >> 1, r.mode), nn, false); } continue; }
-      if (r.kind == QC_FX_MISSILE) { const int variant = r.reserved1, id = ((variant & 1) ? World::PEER_PROJECTILE_BASE : World::WATCHED_PROJECTILE_BASE) + r.id; insert(nextMissiles_, id); const bool isNew = !contains(missiles_, id); w.fxProjectile(id, variant >> 1, r.pos, r.dir, isNew); }   // the core's finished look: variant = weapon * 2 + ghost
+      if (r.kind == QC_FX_BLAST && r.id >= 0x40000000) { if (blasts_.track(r.id)) { const double* nn = (r.dir[0] * r.dir[0] + r.dir[1] * r.dir[1] + r.dir[2] * r.dir[2] > 0.5) ? r.dir : nullptr; w.fxBlast(r.reserved1 >> 1, r.pos, blastSplash(r.reserved1 >> 1, r.mode), nn, false); } continue; }
+      if (r.kind == QC_FX_MISSILE) { const int variant = r.reserved1, id = ((variant & 1) ? World::PEER_PROJECTILE_BASE : World::WATCHED_PROJECTILE_BASE) + r.id; const bool isNew = missiles_.track(id); w.fxProjectile(id, variant >> 1, r.pos, r.dir, isNew); }   // the core's finished look: variant = weapon * 2 + ghost
       else if (r.kind == QC_FX_BLAST && !(r.reserved1 & 1) && nWatched_ < 8) memcpy(watched_[nWatched_++], r.from, sizeof watched_[0]);   // the spectated player's blast: its explosion event below is drawn solid
-      else if (r.kind == QC_FX_HOOK) { const int s = r.slot + 1; insert(nextHooks_, s); w.fxHook((r.flags & QC_FXF_FIRST_PERSON) ? followedFrom : r.from, r.pos, r.t, (r.flags & QC_FXF_ATTACHED) != 0, s); }
+      else if (r.kind == QC_FX_HOOK) { const int s = r.slot + 1; hooks_.track(s); w.fxHook((r.flags & QC_FXF_FIRST_PERSON) ? followedFrom : r.from, r.pos, r.t, (r.flags & QC_FXF_ATTACHED) != 0, s); }
     }
-    for (int id : missiles_) if (!contains(nextMissiles_, id)) w.fxProjectileEnd(id);
-    for (int s : hooks_) if (!contains(nextHooks_, s)) w.fxHookEnd(s);
-    blasts_.swap(nextBlasts_); missiles_.swap(nextMissiles_); hooks_.swap(nextHooks_);
+    missiles_.finish([&](int id) { w.fxProjectileEnd(id); });
+    hooks_.finish([&](int slot) { w.fxHookEnd(slot); });
+    blasts_.finish([](int) {});
     const int ne = qc_peer_fx_events(now, ev_, 64);
     for (int i = 0; i < ne; ++i) { const QcPeerFxEvent& e = ev_[i];
       if (e.kind == QC_FXE_HITSCAN) fxShot(w, QC_SESFX_HITSCAN, e.weapon, e.mode, runway, e.a, e.b, e.c, (int)e.aux0, e.fraction);   // the rail's beam is among the core's commands
@@ -164,9 +261,10 @@ class PeerFxView {
     }
   }
  private:
-  QcPeerFx fx_[QC_FX_MAX + QC_SIM_FX_MAX]; std::vector<int> blasts_, nextBlasts_;
+  QcPeerFx fx_[QC_FX_MAX + QC_SIM_FX_MAX];
   QcPeerFxEvent ev_[64];
-  std::vector<int> missiles_, hooks_, nextMissiles_, nextHooks_; double watched_[8][3]; int nWatched_ = 0;
+  ActiveEffects missiles_{QC_FX_MAX + QC_SIM_FX_MAX}, hooks_{QC_FX_MAX}, blasts_{QC_FX_MAX + QC_SIM_FX_MAX};
+  double watched_[8][3]; int nWatched_ = 0;
 };
 
 // The followed player's run clock, as of the last HUD message (qc_ses_compose reads it).

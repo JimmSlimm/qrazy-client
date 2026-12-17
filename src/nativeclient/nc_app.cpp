@@ -677,19 +677,45 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
 #endif
   struct GpuGuard { nc::Context& c; nc::Swapchain& sc; bool done = false; ~GpuGuard() { if (!done) try { nc::destroyMatchGraphics(c, sc); } catch (...) {} } } gpuGuard{c, sc};   // also clean up a partially initialized context or swapchain
   if (!nc::createContext(c, hwnd, plat.instance)) nc::fatal("no GPU can present to this window");
-  VkRenderPass rp = nc::makeScreenRenderPass(c, VK_FORMAT_B8G8R8A8_UNORM, true);
+  VkRenderPass rp = nc::makeScreenRenderPass(c, VK_FORMAT_B8G8R8A8_UNORM, nc::ScreenPass::Scene);
+  const VkRenderPass postPass = nc::makeScreenRenderPass(c, VK_FORMAT_B8G8R8A8_UNORM, nc::ScreenPass::Post);
   nc::buildSwapchain(c, sc, g_w, g_h, pm, rp);
   StopMatch stopMatch{optSim};
   nc::Split split;   // declared after stopMatch: the split ends before the match stops
   // ---- anti-aliasing (the "antialias" setting): the scene is drawn multisampled and resolved into the image it would otherwise be drawn into; the HUD follows in a single-sample pass
   const VkSampleCountFlagBits aaSamples = nc::pickSceneSamples(c);
   VkRenderPass aaScenePass = VK_NULL_HANDLE, aaAoScenePass = VK_NULL_HANDLE, aaOverlayPass = VK_NULL_HANDLE;
-  if (aaSamples != VK_SAMPLE_COUNT_1_BIT) { aaScenePass = nc::makeSceneRenderPass(c, VK_FORMAT_B8G8R8A8_UNORM, aaSamples); aaAoScenePass = nc::makeSceneRenderPass(c, VK_FORMAT_B8G8R8A8_UNORM, aaSamples, true); aaOverlayPass = nc::makeScreenRenderPass(c, VK_FORMAT_B8G8R8A8_UNORM, false); }
+  if (aaSamples != VK_SAMPLE_COUNT_1_BIT) { aaScenePass = nc::makeSceneRenderPass(c, VK_FORMAT_B8G8R8A8_UNORM, aaSamples); aaAoScenePass = nc::makeSceneRenderPass(c, VK_FORMAT_B8G8R8A8_UNORM, aaSamples, true); aaOverlayPass = nc::makeScreenRenderPass(c, VK_FORMAT_B8G8R8A8_UNORM, nc::ScreenPass::Overlay); }
   nc::SceneTargets aa; int aaLogged = -1;
   nc::logf("swapchain %dx%d, %zu images, present mode requested %d got %d", sc.w, sc.h, sc.images.size(), (int)sc.requested, (int)sc.actual);
 
   // ---- the map (optional: without --root the loop just clears)
-  nc::PostPass regularPost, aoPost, aoMsPost; aoMsPost.msDepth = true; uint32_t pathRevision = 0;
+  nc::PostPass regularPost, aoPost, aoMsPost; aoMsPost.msDepth = true; aoMsPost.resolvedDepth = c.depthResolve; uint32_t pathRevision = 0;
+  struct SceneTarget { VkFramebuffer fb; int rw, rh; bool usePost, useAa; nc::PostPass* post; };
+  // r_renderScale / r_gamma / r_contrast / antialias / image strength / ambient occlusion: where the scene is drawn (inPass: the HUD goes in the scene's own pass)
+  const auto beginScene = [&](nc::World* scene, const QcSettings& s, uint32_t idx) {
+    frameOcclusion=scene?qrazyOcclusion.load():0;
+    const bool wantAa = s.antialias != 0;
+    const bool msOcclusion = frameOcclusion && wantAa && aaSamples != VK_SAMPLE_COUNT_1_BIT;
+    auto& post=msOcclusion?aoMsPost:frameOcclusion?aoPost:regularPost;
+    const bool usePost = scene && (frameOcclusion || qrazyImageStrength.load() != 0 || s.renderScale != 1 || s.gamma != 1 || s.contrast != 1);
+    int rw = sc.w, rh = sc.h;
+    if (usePost) {
+      const double k = std::clamp(s.renderScale, 0.1, 2.0); const int cap = (int)c.props.limits.maxImageDimension2D;
+      rw = std::clamp((int)lround(sc.w * k), 1, cap); rh = std::clamp((int)lround(sc.h * k), 1, cap);
+      if (rw != post.w || rh != post.h) post.resize(c, rp, rw, rh);
+    }
+    const VkSampleCountFlagBits samples = scene && wantAa ? aaSamples : VK_SAMPLE_COUNT_1_BIT;
+    const bool useAa = samples != VK_SAMPLE_COUNT_1_BIT;
+    if (scene) {   // rebuilt only when the setting, the size or the image resolved into changes
+      const VkRenderPass scenePass = msOcclusion ? aaAoScenePass : aaScenePass;
+      aa.update(c, scenePass, samples, rw, rh, usePost ? &post.color.view : sc.views.data(), usePost ? 1 : sc.views.size(), usePost ? (uint64_t(msOcclusion ? 2 : 1) << 32) | post.generation : sc.generation, msOcclusion);
+      if (msOcclusion) post.bindDepth(c, post.resolvedDepth ? aa.depthResolve : aa.depth, aa.generation);
+      scene->setSceneSamples(scenePass, samples);
+      if (aaLogged != (wantAa ? 1 : 0)) { aaLogged = wantAa ? 1 : 0; nc::logf("anti-aliasing: %s, %d sample(s)%s", wantAa ? "on" : "off", (int)samples, wantAa && !useAa ? " (this GPU has no multisampling)" : ""); }
+    }
+    return SceneTarget{useAa ? aa.fbs[usePost ? 0 : idx] : usePost ? post.fb : sc.fbs[idx], rw, rh, usePost, useAa, &post};
+  };
   const bool traceMapLoad = std::getenv("QRAZY_TRACE_MAP_LOAD") != nullptr;
   const auto markLoad = [&](const char* stage) {
     if (traceMapLoad) nc::logf("map-load bsp=%s stage=%s qpc=%lld frequency=%lld", optBsp.c_str(), stage,
@@ -956,7 +982,9 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   if (haveWorld) avatars.prepare(world);
   markLoad("pipeline-warm-start");
   if (haveWorld) world.warmPipelines();
-  if (haveWorld && g_set->antialias != 0) world.setSceneSamples(aaScenePass, aaSamples);   // during the load, not in the first frame
+  // Build enabled AO pipelines and targets during loading, before the first gameplay frame.
+  if (haveWorld && qrazyOcclusion.load()) beginScene(&world, *g_set, 0);
+  else if (haveWorld && g_set->antialias != 0) world.setSceneSamples(aaScenePass, aaSamples);
   markLoad("pipeline-warm-return");
   if (haveHud && (haveWorld && !optRunway)) { world.onProgress = nullptr; showLoading("Loading " + loadName + ": starting", 0.98, true); hud.endLoading(); }
   nc::Audio audio; bool haveAudio = false;
@@ -1140,10 +1168,12 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     if (networkMatch) {
       hub.fact(QC_NET_WATCH_VIEW, followN < 0, g_watchPaused || suspended || g_input.typing.load());
       if (suspended) followSounds.clear();
-      hub.service([&](int bits, const std::string& text, double receivedAt) {
+      const auto onFollow = [&](int bits, const std::string& text, double receivedAt) {
         const bool watchedSound = (bits & QC_NET_FOLLOW_SOUND) && haveAudio && !suspended && followN > 0;
         const bool legacyWatchedState = (bits & QC_NET_FOLLOW_STATE) && !coreProvidesHudKeys;
-        if (!watchedSound && !(bits & QC_NET_FOLLOW_STATE) && !traceFollowHud) return;
+        // Run and world updates only affect a followed player. Older cores still need key messages.
+        if (!traceFollowHud && !watchedSound && !legacyWatchedState &&
+            (!(bits & QC_NET_FOLLOW_STATE) || followN <= 0)) return;
         nc::J message;
         if (!nc::parseJson(text, message)) return;
         if ((bits & QC_NET_FOLLOW_STATE) && followN > 0 && message.str("type") == "run" && nc::isFollowedSender(followN, message.str("id"))) {
@@ -1186,7 +1216,9 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
             }
           }
         }
-      });
+      };
+      // service invokes the callback synchronously. Borrow the closure instead of copying its captures.
+      hub.service(std::cref(onFollow));
       haveNet = hub.connected();
       if (soundMapRevision != hub.mapRevision()) {
         soundMapRevision = hub.mapRevision();
@@ -1413,33 +1445,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) nc::fatal("acquire: %d", (int)ar);
     return true;
   };
-  struct SceneTarget { VkFramebuffer fb; int rw, rh; bool usePost, useAa; nc::PostPass* post; };
-  // r_renderScale / r_gamma / r_contrast / antialias / image strength / ambient occlusion: where the scene is drawn (inPass: the HUD goes in the scene's own pass)
-  const auto beginScene = [&](nc::World* scene, const QcSettings& s, uint32_t idx) {
-    frameOcclusion=scene?qrazyOcclusion.load():0;
-    const bool wantAa = s.antialias != 0;
-    const bool msOcclusion = frameOcclusion && wantAa && aaSamples != VK_SAMPLE_COUNT_1_BIT;
-    auto& post=msOcclusion?aoMsPost:frameOcclusion?aoPost:regularPost;
-    const bool usePost = scene && (frameOcclusion || qrazyImageStrength.load() != 0 || s.renderScale != 1 || s.gamma != 1 || s.contrast != 1);
-    int rw = sc.w, rh = sc.h;
-    if (usePost) {
-      const double k = std::clamp(s.renderScale, 0.1, 2.0); const int cap = (int)c.props.limits.maxImageDimension2D;
-      rw = std::clamp((int)lround(sc.w * k), 1, cap); rh = std::clamp((int)lround(sc.h * k), 1, cap);
-      if (rw != post.w || rh != post.h) post.resize(c, rp, rw, rh);
-    }
-    const VkSampleCountFlagBits samples = scene && wantAa ? aaSamples : VK_SAMPLE_COUNT_1_BIT;
-    const bool useAa = samples != VK_SAMPLE_COUNT_1_BIT;
-    if (scene) {   // rebuilt only when the setting, the size or the image resolved into changes
-      const VkRenderPass scenePass = msOcclusion ? aaAoScenePass : aaScenePass;
-      aa.update(c, scenePass, samples, rw, rh, usePost ? &post.color.view : sc.views.data(), usePost ? 1 : sc.views.size(), usePost ? (uint64_t(msOcclusion ? 2 : 1) << 32) | post.generation : sc.generation, msOcclusion);
-      if (msOcclusion) post.bindDepth(c, aa.depth, aa.generation);
-      scene->setSceneSamples(scenePass, samples);
-      if (aaLogged != (wantAa ? 1 : 0)) { aaLogged = wantAa ? 1 : 0; nc::logf("anti-aliasing: %s, %d sample(s)%s", wantAa ? "on" : "off", (int)samples, wantAa && !useAa ? " (this GPU has no multisampling)" : ""); }
-    }
-    return SceneTarget{useAa ? aa.fbs[usePost ? 0 : idx] : usePost ? post.fb : sc.fbs[idx], rw, rh, usePost, useAa, &post};
-  };
   const auto endScene = [&](const SceneTarget& target, const QcSettings& s, uint32_t idx, const std::function<void(VkCommandBuffer)>& overlay) {
-    if (target.usePost) target.post->record(cb, rp, sc.fbs[idx], sc.w, sc.h, s.gamma, s.contrast, overlay);
+    if (target.usePost) target.post->record(cb, postPass, sc.fbs[idx], sc.w, sc.h, s.gamma, s.contrast, overlay);
     else if (target.useAa && overlay) nc::recordOverlayPass(cb, aaOverlayPass, sc.fbs[idx], sc.w, sc.h, overlay);
   };
   const auto clearFrame = [&](uint32_t idx, const VkClearColorValue& color, const std::function<void(VkCommandBuffer)>& overlay) {   // no scene: loading
@@ -2486,7 +2493,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
             QcShadowIn in{}; in.flags = QC_SHADOW_WORLD; in.followed = followN > 0 ? followN : 0;
             if (followN < 0) { in.flags |= QC_SHADOW_SELF; in.self[0] = haveCamera ? camera.eye[0] : cur.pos[0]; in.self[1] = cur.pos[1]; in.self[2] = haveCamera ? camera.eye[2] : cur.pos[2]; in.selfYaw = g_input.yaw; in.selfAccX = g_ownShadow[0]; in.selfAccZ = g_ownShadow[1]; }
             static QcShadow quads[QC_SHADOW_MAX]; const int count = std::max(0, qc_ses_shadows(&in, quads, QC_SHADOW_MAX));
-            for (int s = 0; s < nc::World::SHADOWS; ++s) { if (s >= count) { world.hideShadow(s); continue; } const QcShadow& q = quads[s]; const double u[6] = {q.fade, q.ext, q.R, q.y0, q.y1, q.rw}; world.setShadow(s, q.position, q.quat, q.size, u); }
+            world.updateShadows(quads, count);
           }
           avatars.end(world);
           {   // cg_ghostPath (main.js drawGhostPath): the ghost's route, passed and ahead

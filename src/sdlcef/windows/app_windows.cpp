@@ -81,7 +81,7 @@ static void NativeMenuFrame(const uint8_t* pixels, int width, int height) {
   std::lock_guard<std::mutex> frameLock(menu_frame_mutex);
   menu_frame_url = std::move(url);
 }
-void tc_core_prepare(const char* cacheDir,bool fetch,bool staging);void tc_core_wait();void tc_set_tab(void (*f)(bool));bool tc_get_pose(double* out14);bool tc_pose_script(std::string& js);bool tc_take_started();bool tc_hud_feed();bool tc_audio_feed();void tc_hud_ready();std::string tc_error_code();bool tc_take_pose_request();static std::string NativeMenuScript(const std::string& backdrop = {}) {
+void tc_core_prepare(const char* cacheDir,bool fetch,bool staging);void tc_core_wait();void tc_core_state(long long* build,int* interfaceVersion,bool* updateFailed);void tc_set_tab(void (*f)(bool));bool tc_get_pose(double* out14);bool tc_pose_script(std::string& js);bool tc_take_started();bool tc_hud_feed();bool tc_audio_feed();void tc_hud_ready();std::string tc_error_code();bool tc_take_pose_request();static std::string NativeMenuScript(const std::string& backdrop = {}) {
   char pose[256] = {};
   double p[14];
   if (tc_get_pose(p)) std::snprintf(pose, sizeof pose, "x:%.3f,y:%.3f,z:%.3f,yaw:%.6f,pitch:%.6f", p[0],p[1],p[2],p[3],p[4]);
@@ -1047,6 +1047,13 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
       if(why)result->SetString("reason",why);
       captured=ok;if(ok){SDL_StopTextInput(window);if(!SDL_DisableScreenSaver())std::fprintf(stderr,"PROTOTYPE idle inhibition failed\n");}
       result->SetBool("ok",ok);result->SetInt("generation",++generation);
+    }else if(op=="core-state"){
+#ifdef QRAZY_NATIVE_CLIENT
+      long long build=0;int iface=0;bool failed=false;tc_core_state(&build,&iface,&failed);
+      result->SetBool("ok",true);result->SetDouble("build",static_cast<double>(build));result->SetInt("interfaceVersion",iface);result->SetBool("updateFailed",failed);
+#else
+      result->SetBool("ok",false);
+#endif
     }else if(op=="quit"){QuitLog("close: qrazyDesktop.quit op");Release("quit");closing=true;}
     else if(op=="refresh-game") {
       bool ok=browser&&!closing&&!fatal&&!loading&&Focused();

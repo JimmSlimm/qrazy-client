@@ -1,6 +1,19 @@
 {
   "releases": [
     {
+      "version": "0.9.1",
+      "date": "2026-12-17",
+      "added": [],
+      "changed": [
+        "Windows and Linux: A new game update is now downloaded during startup, so one client restart is enough.",
+        "Windows and Linux: Ambient occlusion is now calculated at half resolution for better performance.",
+        "Windows and Linux: Various smaller performance optimizations."
+      ],
+      "fixed": [
+        "Linux: In-app updates work again. On 0.9.0, download the new AppImage once; your settings are kept."
+      ]
+    },
+    {
       "version": "0.9.0",
       "date": "2026-12-16",
       "added": [],

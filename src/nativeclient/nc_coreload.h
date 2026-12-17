@@ -106,7 +106,10 @@ int matchHud(QcHudFrame& out);
 int matchHudKeys(int followed);  // -1 if the optional core export is unavailable.
 
 // Background retrieval of a newer core from the selected channel.
-void startCoreUpdate(const std::string& cacheDir, bool staging, int interfaceVersion);
+void startCoreUpdate(const std::string& cacheDir, const std::vector<std::string>& installed, bool staging, int interfaceVersion);
+struct CoreUpdateStatus { long long listed = 0; size_t size = 0; bool downloading = false, done = false; };
+CoreUpdateStatus coreUpdateStatus();   // of the update started this launch
+long long loadedCoreBuild();           // 0: nothing loaded, or an unnumbered (dev) core
 void waitCoreUpdate();   // joins the background thread (tests, shutdown)
 
 }  // namespace nc

@@ -195,7 +195,7 @@ class Native final : public CefV8Handler {
     if (!frame || !frame->IsMain() || !Trusted(frame->GetURL()) || args.size() != 3 || !args[2]->IsString() || args[2]->GetStringValue().length()>1500000 ||
         !args[0]->IsString() || !args[1]->IsInt()) { exception = "Unauthorized native bridge call"; return true; }
     const auto op = args[0]->GetStringValue().ToString();
-    if (op != "model-import" && op != "capture" && op != "release" && op != "clock" && op != "quit" && op != "fullscreen-state" && op != "fullscreen-toggle" && op != "assets" && op != "status" && op != "refresh-game" && op != "retry" && op != "diagnostics" && op != "clipboard-write" && op != "config-import" && op != "config-export" && op != "update-notice" && op != "update-state" && op != "update-check" && op != "update-install" && op != "changelog" && op != "open-folder" && op != "menu-entry-get" && op != "menu-entry-set" && op != "vsync-get" && op != "vsync-set" && op != "max-fps-get" && op != "max-fps-set" && op != "background-max-fps-get" && op != "background-max-fps-set" && op != "steam-start" && op != "steam-cancel") {
+    if (op != "model-import" && op != "capture" && op != "release" && op != "clock" && op != "quit" && op != "core-state" && op != "fullscreen-state" && op != "fullscreen-toggle" && op != "assets" && op != "status" && op != "refresh-game" && op != "retry" && op != "diagnostics" && op != "clipboard-write" && op != "config-import" && op != "config-export" && op != "update-notice" && op != "update-state" && op != "update-check" && op != "update-install" && op != "changelog" && op != "open-folder" && op != "menu-entry-get" && op != "menu-entry-set" && op != "vsync-get" && op != "vsync-set" && op != "max-fps-get" && op != "max-fps-set" && op != "background-max-fps-get" && op != "background-max-fps-set" && op != "steam-start" && op != "steam-cancel") {
       exception = "Unknown native operation"; return true;
     }
     auto message = CefProcessMessage::Create("qrazy-command-v1");
@@ -910,6 +910,13 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
         (stage!="server"&&stage!="map"&&stage!="assets"&&stage!="graphics"&&stage!="game")||
         (recovery!="none"&&recovery!="reload")||(recovery=="reload"&&phase!="error")||data_payload->GetString("message").length()>500||data_payload->GetString("details").length()>2000||data_payload->GetString("code").length()>80)return true;
       if(phase=="error")Release("game-error");
+    } else if(op=="core-state") {
+#ifdef QRAZY_NATIVE_VULKAN
+      long long build=0;int iface=0;bool failed=false;tc_core_state(&build,&iface,&failed);
+      result->SetBool("ok",true);result->SetDouble("build",static_cast<double>(build));result->SetInt("interfaceVersion",iface);result->SetBool("updateFailed",failed);
+#else
+      result->SetBool("ok",false);
+#endif
     } else if(op=="refresh-game") {
       bool ok=browser&&!closing&&!loading&&!hidden_check&&PageFocused();result->SetBool("ok",ok);
       if(ok){Release("refresh");ResetWorkers();BeginLoad();connect_started=SDL_GetTicks();server_retry.Start(connect_started);server_retry.Attempt(connect_started);popup_visible=false;selection.clear();CancelPreedit();browser->GetHost()->SetAudioMuted(true);browser->ReloadIgnoreCache();}

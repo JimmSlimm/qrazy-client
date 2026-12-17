@@ -12,6 +12,7 @@
 // surface belongs to the match while it is shown and to the menu presenter otherwise.
 bool tc_prepare_core();
 void tc_core_prepare(const char* cacheDir, bool fetch, bool staging);
+void tc_core_state(long long* build, int* interfaceVersion, bool* updateFailed);
 void tc_core_wait();
 void tc_start(NativeWindow window, const char* args);
 void tc_stop();

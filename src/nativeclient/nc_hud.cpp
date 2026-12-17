@@ -31,10 +31,17 @@ namespace nc {
 static uint32_t rd32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
 struct HudVertex { float x, y, u, v; uint32_t c; float cx, cy, cr; };   // cx, cy, cr: the circle clip in pixels (cr 0 = none)
 static_assert(sizeof(HudVertex) == 32, "HudVertex");
+// One allocation, with vertices first and a separate index range after them.
+// Each emitted item is at most one quad. Triangles share the same draw batches.
+static constexpr size_t HUD_QUAD_BYTES = 4 * sizeof(HudVertex) + 6 * sizeof(uint32_t);
+static constexpr VkBufferUsageFlags HUD_GEOMETRY = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+static size_t hudIndexOffset(const Buf& buffer) {
+  return (buffer.size / HUD_QUAD_BYTES) * 4 * sizeof(HudVertex);
+}
 struct HudDraw { uint32_t tex, blend, first, count; int32_t sx, sy; uint32_t sw, sh; };
 
 // The pinned text core provides 16 atlas pages and 2048 reusable glyph slots.
-static constexpr uint32_t REPLAY_ATLAS_PAGES = 16, REPLAY_GLYPH_SLOTS = 2048;
+static constexpr uint32_t REPLAY_ATLAS_PAGES = 16, HUD_GLYPH_SLOTS = 2048;
 static constexpr size_t REPLAY_HUD_QUADS = 4096 + 32768;
 static const uint32_t PAGE_TEX = 0x10000;   // texture id of an atlas page: PAGE_TEX + page id
 // the constant tables of the game's HUD (hud-status.js BAR_WEAPONS / POWERUP_ICONS via render-core/text/hud-state.mjs HUD_TABLES)
@@ -48,8 +55,9 @@ struct Hud::Impl {
   Context c; VkRenderPass rp = VK_NULL_HANDLE; bool ok = false;
   VkDescriptorSetLayout setLayout = VK_NULL_HANDLE; VkPipelineLayout layout = VK_NULL_HANDLE; VkPipeline pipes[3] = {}; VkDescriptorPool pool = VK_NULL_HANDLE; VkSampler sampLinear = VK_NULL_HANDLE, sampNearest = VK_NULL_HANDLE;
   Buf vb, stage; std::map<uint32_t, VkDescriptorSet> texSets; std::vector<Image> images;
-  std::map<uint32_t, hud::GlyphDef> defs; struct Page { Image img; bool ready = false; }; std::map<uint32_t, Page> pages;
-  std::vector<hud::GlyphDef> replayDefs;
+  struct Page { Image img; bool ready = false; }; std::map<uint32_t, Page> pages;
+  std::vector<hud::GlyphDef> glyphSlots;
+  std::map<uint32_t, hud::GlyphDef> extraGlyphs;  // Preserve larger IDs from other live core versions.
   void allocateAtlasPage(uint32_t page);
   std::vector<std::vector<uint8_t>> fonts; bool privateText = false; float uiScale = 1.f; std::string chat; bool chatHistory = false; bool cgazOn = false; uint8_t cgazState[136] = {};
   struct ElHit { std::vector<std::array<float, 4>> rects; std::vector<std::string> links; };
@@ -390,10 +398,10 @@ bool Hud::init(const Context& ctx, VkRenderPass renderPass, const std::string& f
     VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO}; gi.stageCount = 2; gi.pStages = st; gi.pVertexInputState = &vi; gi.pInputAssemblyState = &ia; gi.pViewportState = &vp; gi.pRasterizationState = &rs;
     gi.pMultisampleState = &ms; gi.pDepthStencilState = &ds; gi.pColorBlendState = &cb; gi.pDynamicState = &dy; gi.layout = h.layout; gi.renderPass = renderPass; NC_CK(vkCreateGraphicsPipelines(ctx.dev, VK_NULL_HANDLE, 1, &gi, nullptr, &h.pipes[blend]));
   }
-  h.vb = makeBuf(ctx, sizeof(HudVertex) * 6 * (privateText ? REPLAY_HUD_QUADS : 8192), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+  h.vb = makeBuf(ctx, HUD_QUAD_BYTES * (privateText ? REPLAY_HUD_QUADS : 8192), HUD_GEOMETRY);
   h.stage = makeBuf(ctx, privateText ? REPLAY_ATLAS_PAGES * 512u * 512u : 2u << 20, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+  h.glyphSlots.resize(HUD_GLYPH_SLOTS);
   if (privateText) {
-    h.replayDefs.resize(REPLAY_GLYPH_SLOTS);
     for (uint32_t page = 0; page < REPLAY_ATLAS_PAGES; ++page) h.allocateAtlasPage(page);
   }
   const uint8_t white[4] = {255, 255, 255, 255}; h.images.push_back(makeTexture(ctx, white, 1, 1, false)); h.registerTexture(0, h.images.back(), false);
@@ -464,11 +472,11 @@ void Hud::Impl::apply(VkCommandBuffer cb, const uint8_t* wire, size_t len) {
   const hud::AtlasUpdate* ups = (const hud::AtlasUpdate*)(dd + h->defCount); const uint8_t* upload = (const uint8_t*)(ups + h->updateCount);
   if (sizeof *h + (size_t)h->itemCount * sizeof *it + (size_t)h->glyphCount * sizeof *gl + (size_t)h->defCount * sizeof *dd + (size_t)h->updateCount * sizeof *ups + h->uploadBytes > len) { logf("HUD list truncated"); return; }
   if (h->flags & hud::F_RESET) {
-    if (replayDefs.empty()) defs.clear();
-    else std::fill(replayDefs.begin(), replayDefs.end(), hud::GlyphDef{});
+    std::fill(glyphSlots.begin(), glyphSlots.end(), hud::GlyphDef{});
+    extraGlyphs.clear();
   }   // the reset list resends every page in full
   if (h->uploadBytes > stage.size) {   // Live HUD resets can carry several MiB of atlas data.
-    if (!replayDefs.empty()) return;
+    if (privateText) return;
     if (h->uploadBytes > (64u << 20)) { logf("HUD upload area too large (%u)", h->uploadBytes); return; }
     size_t want = stage.size; while (want < h->uploadBytes) want *= 2; vkDeviceWaitIdle(c.dev); vkDestroyBuffer(c.dev, stage.buf, nullptr); vkFreeMemory(c.dev, stage.mem, nullptr);
     stage = makeBuf(c, want, VK_BUFFER_USAGE_TRANSFER_SRC_BIT); logf("HUD staging buffer grown to %zu bytes", want);
@@ -477,7 +485,7 @@ void Hud::Impl::apply(VkCommandBuffer cb, const uint8_t* wire, size_t len) {
     memcpy(stage.ptr, upload, h->uploadBytes);
     for (uint32_t i = 0; i < h->updateCount; ++i) {
       const hud::AtlasUpdate& u = ups[i];
-      if (!replayDefs.empty() && u.page >= REPLAY_ATLAS_PAGES) continue;
+      if (privateText && u.page >= REPLAY_ATLAS_PAGES) continue;
       Page& pg = pages[u.page];
       if (!pg.img.img) allocateAtlasPage(u.page);
       imageBarrier(cb, pg.img.img, pg.ready ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, pg.ready ? VK_ACCESS_SHADER_READ_BIT : 0, VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -490,34 +498,51 @@ void Hud::Impl::apply(VkCommandBuffer cb, const uint8_t* wire, size_t len) {
     }
   }
   for (uint32_t i = 0; i < h->defCount; ++i) {
-    if (replayDefs.empty()) defs[dd[i].glyphId] = dd[i];
-    else if (dd[i].glyphId < replayDefs.size()) replayDefs[dd[i].glyphId] = dd[i];
+    const uint32_t id = dd[i].glyphId;
+    if (id < glyphSlots.size()) glyphSlots[id] = dd[i];
+    else if (!privateText) extraGlyphs[id] = dd[i];
   }   // insert or REPLACE
 }
 
 // the executor proper: the list's bytes -> vertices and draw ranges
 void Hud::Impl::buildVertices(const uint8_t* wire) {
   const hud::Header* h = (const hud::Header*)wire; const hud::Item* it = (const hud::Item*)(wire + sizeof(hud::Header)); const hud::Glyph* gl = (const hud::Glyph*)(it + h->itemCount);
-  const size_t required = 6 * sizeof(HudVertex) * (size_t(h->itemCount) + h->glyphCount);
+  const size_t required = HUD_QUAD_BYTES * (size_t(h->itemCount) + h->glyphCount);
   if (required > vb.size) {
-    if (!replayDefs.empty()) { draws.clear(); return; }
+    if (privateText) { draws.clear(); return; }
     size_t capacity = vb.size;
     while (capacity < required) capacity *= 2;
     vkDeviceWaitIdle(c.dev);
     vkDestroyBuffer(c.dev, vb.buf, nullptr);
     vkFreeMemory(c.dev, vb.mem, nullptr);
-    vb = makeBuf(c, capacity, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    vb = makeBuf(c, capacity, HUD_GEOMETRY);
   }
   draws.clear(); HudVertex* v = (HudVertex*)vb.ptr; uint32_t nv = 0; const float sx = 2.f / h->fbWidth, sy = 2.f / h->fbHeight; const float S = uiScale;
+  auto* indices = reinterpret_cast<uint32_t*>(vb.ptr + hudIndexOffset(vb));
+  uint32_t ni = 0;
   struct Clip { int x, y, w, h; }; Clip stack[5]; int depth = 0; stack[0] = {0, 0, (int)h->fbWidth, (int)h->fbHeight}; float circ[3] = {0, 0, 0};   // circ: the circle clip (centre, radius in pixels), radius 0 = none; circles do not nest
   auto emit = [&](const HudVertex* q, uint32_t n, uint32_t tex, uint32_t blend) {
-    memcpy(v + nv, q, n * sizeof(HudVertex)); const Clip& cl = stack[depth];
-    if (!draws.empty()) { HudDraw& d = draws.back(); if (d.tex == tex && d.blend == blend && d.sx == cl.x && d.sy == cl.y && d.sw == (uint32_t)cl.w && d.sh == (uint32_t)cl.h && d.first + d.count == nv) { d.count += n; nv += n; return; } }
-    draws.push_back({tex, blend, nv, n, cl.x, cl.y, (uint32_t)cl.w, (uint32_t)cl.h}); nv += n;
+    memcpy(v + nv, q, n * sizeof(HudVertex));
+    const uint32_t first = ni;
+    indices[ni++] = nv; indices[ni++] = nv + 1; indices[ni++] = nv + 2;
+    if (n == 4) {
+      indices[ni++] = nv; indices[ni++] = nv + 2; indices[ni++] = nv + 3;
+    }
+    nv += n;
+    const Clip& cl = stack[depth];
+    if (!draws.empty()) {
+      HudDraw& d = draws.back();
+      if (d.tex == tex && d.blend == blend && d.sx == cl.x && d.sy == cl.y &&
+          d.sw == (uint32_t)cl.w && d.sh == (uint32_t)cl.h && d.first + d.count == first) {
+        d.count += ni - first;
+        return;
+      }
+    }
+    draws.push_back({tex, blend, first, ni - first, cl.x, cl.y, (uint32_t)cl.w, (uint32_t)cl.h});
   };
   auto ndc = [&](float x, float y, float u, float vv, uint32_t color) { return HudVertex{x * sx - 1, y * sy - 1, u, vv, color, circ[0], circ[1], circ[2]}; };
   auto add = [&](float x, float y, float w, float hh, float u0, float v0, float u1, float v1, uint32_t color, uint32_t tex, uint32_t blend) {
-    const HudVertex q[6] = {ndc(x, y, u0, v0, color), ndc(x + w, y, u1, v0, color), ndc(x + w, y + hh, u1, v1, color), ndc(x, y, u0, v0, color), ndc(x + w, y + hh, u1, v1, color), ndc(x, y + hh, u0, v1, color)}; emit(q, 6, tex, blend);
+    const HudVertex q[4] = {ndc(x, y, u0, v0, color), ndc(x + w, y, u1, v0, color), ndc(x + w, y + hh, u1, v1, color), ndc(x, y + hh, u0, v1, color)}; emit(q, 4, tex, blend);
   };
   int chT = 0;   // the crosshair bar thickness in device px (set by each bar, read by the dot): a port of snapAxis in qlrace2 render-core/text/hud-executor.mjs, the reference
   struct Snap { int lo, hi; };
@@ -547,19 +572,19 @@ void Hud::Impl::buildVertices(const uint8_t* wire) {
       case hud::K_QUAD_ROT: {   // the rectangle turned by `first` (float bits, radians, clockwise on screen) around its centre
         float a; memcpy(&a, &m.first, 4); const float cs = cosf(a), sn = sinf(a), cx = m.x + m.w * .5f, cy = m.y + m.h * .5f, hx = m.w * .5f, hy = m.h * .5f;
         auto corner = [&](float dx, float dy, float u, float vv) { return ndc(cx + dx * cs - dy * sn, cy + dx * sn + dy * cs, u, vv, m.color); };
-        const HudVertex a0 = corner(-hx, -hy, m.u0, m.v0), b0 = corner(hx, -hy, m.u1, m.v0), c0 = corner(hx, hy, m.u1, m.v1), d0 = corner(-hx, hy, m.u0, m.v1); const HudVertex q[6] = {a0, b0, c0, a0, c0, d0}; emit(q, 6, m.tex, blend); break; }
+        const HudVertex a0 = corner(-hx, -hy, m.u0, m.v0), b0 = corner(hx, -hy, m.u1, m.v0), c0 = corner(hx, hy, m.u1, m.v1), d0 = corner(-hx, hy, m.u0, m.v1); const HudVertex q[4] = {a0, b0, c0, d0}; emit(q, 4, m.tex, blend); break; }
       case hud::K_TRI: { const HudVertex q[3] = {ndc(m.x, m.y, .5f, .5f, m.color), ndc(m.w, m.h, .5f, .5f, m.color), ndc(m.u0, m.v0, .5f, .5f, m.color)}; emit(q, 3, 0, blend); break; }   // points (x,y), (w,h), (u0,v0)
-      case hud::K_GLYPHS:
+      case hud::K_GLYPHS: {
         if (m.tex != 0) break;   // the static interim atlases are not used by the engine's producers
+        const float originX = floorf(S * m.x + .5f), originY = floorf(S * m.y + .5f);
         for (uint32_t k = 0; k < m.count; ++k) {
           const hud::Glyph& g = gl[m.first + k];
-          const float px = (floorf(S * m.x + .5f) + floorf(S * g.dx26 / 64.f + .5f)) / S, py = (floorf(S * m.y + .5f) + floorf(S * g.dy26 / 64.f + .5f)) / S;   // run origin and glyph offset rounded separately, so a shadow copy keeps one offset for every glyph
+          const float px = (originX + floorf(S * g.dx26 / 64.f + .5f)) / S, py = (originY + floorf(S * g.dy26 / 64.f + .5f)) / S;   // run origin and glyph offset rounded separately, so a shadow copy keeps one offset for every glyph
           const hud::GlyphDef* def = nullptr;
-          if (!replayDefs.empty()) {
-            if (g.glyphId < replayDefs.size()) def = &replayDefs[g.glyphId];
-          } else {
-            const auto found = defs.find(g.glyphId);
-            if (found != defs.end()) def = &found->second;
+          if (g.glyphId < glyphSlots.size()) def = &glyphSlots[g.glyphId];
+          else if (!privateText) {
+            const auto found = extraGlyphs.find(g.glyphId);
+            if (found != extraGlyphs.end()) def = &found->second;
           }
           if (!def || !def->w) continue;
           const hud::GlyphDef& e = *def;
@@ -568,6 +593,7 @@ void Hud::Impl::buildVertices(const uint8_t* wire) {
           add(px + e.bearingX * st, py + e.bearingY * st, e.w * st, e.h * st, e.x / 512.f, e.y / 512.f, (e.x + e.w) / 512.f, (e.y + e.h) / 512.f, m.color, PAGE_TEX + e.page, blend);
         }
         break;
+      }
       case hud::K_CLIP_PUSH: case hud::K_CIRCLE_CLIP_PUSH:
         if (depth < 4) {
           const Clip& cl = stack[depth]; const int x0 = std::max(cl.x, (int)m.x), y0 = std::max(cl.y, (int)m.y), x1 = std::min(cl.x + cl.w, (int)(m.x + m.w)), y1 = std::min(cl.y + cl.h, (int)(m.y + m.h));
@@ -713,15 +739,29 @@ void Hud::endLoading() { text_hud_el_clear(21); }
 void Hud::record(VkCommandBuffer cb, int W, int H) {
   Impl& h = *m; if (!h.ok || !h.cur) return; const hud::Header* hd = (const hud::Header*)h.cur;
   if (!h.haveSerial || h.devW != W || h.devH != H || hd->serial != h.serial || (hd->flags & hud::F_RESET)) { h.devW = W; h.devH = H; h.buildVertices(h.cur); h.serial = hd->serial; h.haveSerial = true; }   // serial unchanged: the vertices of the last frame are reused
-  VkDeviceSize zero = 0; vkCmdBindVertexBuffers(cb, 0, 1, &h.vb.buf, &zero); uint32_t curBlend = 99; uint32_t curTex = 0xffffffffu; VkViewport vp = {0, 0, (float)W, (float)H, 0, 1}; vkCmdSetViewport(cb, 0, 1, &vp);
+  VkDeviceSize zero = 0; vkCmdBindVertexBuffers(cb, 0, 1, &h.vb.buf, &zero); VkViewport vp = {0, 0, (float)W, (float)H, 0, 1}; vkCmdSetViewport(cb, 0, 1, &vp);
+  vkCmdBindIndexBuffer(cb, h.vb.buf, hudIndexOffset(h.vb), VK_INDEX_TYPE_UINT32);
   const float kx = (float)W / (float)hd->fbWidth, ky = (float)H / (float)hd->fbHeight;   // the clip boxes are in the list's pixels; the target may be another size
+  // All HUD pipelines share one layout and use dynamic scissors. Both bindings
+  // survive blend changes, but must be established anew for each HUD pass.
+  const HudDraw* previous = nullptr;
   for (const HudDraw& d : h.draws) {
-    auto ts = h.texSets.find(d.tex); if (ts == h.texSets.end()) continue;
-    if (d.blend != curBlend) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, h.pipes[std::min<uint32_t>(d.blend, 2)]); curBlend = d.blend; curTex = 0xffffffffu; }
-    const int cx0 = std::max(0, (int)floorf(d.sx * kx)), cy0 = std::max(0, (int)floorf(d.sy * ky)), cx1 = std::min(W, (int)ceilf((d.sx + d.sw) * kx)), cy1 = std::min(H, (int)ceilf((d.sy + d.sh) * ky));
-    if (cx1 <= cx0 || cy1 <= cy0) continue; VkRect2D sc = {{cx0, cy0}, {(uint32_t)(cx1 - cx0), (uint32_t)(cy1 - cy0)}}; vkCmdSetScissor(cb, 0, 1, &sc);
-    if (d.tex != curTex) { vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, h.layout, 0, 1, &ts->second, 0, nullptr); curTex = d.tex; }
-    vkCmdDraw(cb, d.count, 1, d.first, 0);
+    const bool newTexture = !previous || d.tex != previous->tex;
+    const auto ts = newTexture ? h.texSets.find(d.tex) : h.texSets.end();
+    if (newTexture && ts == h.texSets.end()) continue;
+    if (!previous || d.sx != previous->sx || d.sy != previous->sy || d.sw != previous->sw || d.sh != previous->sh) {
+      const int cx0 = std::max(0, (int)floorf(d.sx * kx)), cy0 = std::max(0, (int)floorf(d.sy * ky));
+      const int cx1 = std::min(W, (int)ceilf((d.sx + d.sw) * kx)), cy1 = std::min(H, (int)ceilf((d.sy + d.sh) * ky));
+      if (cx1 <= cx0 || cy1 <= cy0) continue;
+      VkRect2D sc = {{cx0, cy0}, {(uint32_t)(cx1 - cx0), (uint32_t)(cy1 - cy0)}};
+      vkCmdSetScissor(cb, 0, 1, &sc);
+    }
+    if (!previous || d.blend != previous->blend)
+      vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, h.pipes[std::min<uint32_t>(d.blend, 2)]);
+    if (newTexture)
+      vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, h.layout, 0, 1, &ts->second, 0, nullptr);
+    previous = &d;
+    vkCmdDrawIndexed(cb, d.count, 1, d.first, 0, 0);
   }
 }
 

@@ -250,9 +250,9 @@ def serve_updates(fd,profile,lock):
                 request=json.loads(line)
                 op,args=request['op'],request['args']
                 value=None if op=='reset' else run_update(profile,lock,op,args,channel)
+                result=dict(ok=True,data=value)
             except ConnectionError:
                 return
-                result=dict(ok=True,data=value)
             except Exception as e:
                 result=dict(ok=False,error=str(e)[:160] if isinstance(e,ValueError) else 'Update unavailable')
             write_all(channel,encoded(result)+b'\n')

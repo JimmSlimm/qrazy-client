@@ -3,6 +3,7 @@
 #include "nc_platform.h"
 // logf lives in nc_vk.cpp; declared here to keep Vulkan headers out of this file.
 namespace nc { void logf(const char* fmt, ...); }
+#include <atomic>
 #include <cstring>
 
 #if defined(NC_WINDOWS)
@@ -16,6 +17,8 @@ namespace nc {
 
 static constexpr char kCoreOrigin[] = "https://qrazy-game.onrender.com";
 static constexpr char kStagingOrigin[] = "http://localhost:5173";
+static std::atomic<size_t> g_received{0};
+size_t httpReceived() { return g_received; }
 
 #if defined(NC_WINDOWS)
 // One GET with redirects off. Filebase hops (external=true) are re-checked after cracking:
@@ -65,7 +68,7 @@ static bool fetchOnce(const std::string& url, bool staging, bool external, bool 
         if (!avail) break;
         if (body.size() + avail > maxBytes) { error = "too large"; ok = false; break; }
         const size_t at = body.size(); body.resize(at + avail); DWORD got = 0;
-        if (!WinHttpReadData(r, body.data() + at, avail, &got)) { error = "read failed"; ok = false; break; } body.resize(at + got);
+        if (!WinHttpReadData(r, body.data() + at, avail, &got)) { error = "read failed"; ok = false; break; } body.resize(at + got); g_received = body.size();
       }
     }
   } else error = "request failed";
@@ -83,6 +86,7 @@ static size_t onData(char* bytes, size_t size, size_t count, void* user) {
   try {
     const auto* start = reinterpret_cast<const uint8_t*>(bytes);
     download.body.insert(download.body.end(), start, start + length);
+    g_received = download.body.size();
   } catch (...) {
     return 0;
   }

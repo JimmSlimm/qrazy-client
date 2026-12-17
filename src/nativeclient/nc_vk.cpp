@@ -168,6 +168,9 @@ bool createContext(Context& c, void* nativeWindow, void* nativeInstance) {
   const char* const* iext = sdlExt; const uint32_t iextCount = sdlCount;
 #endif
   VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO}; app.apiVersion = VK_API_VERSION_1_0; app.pApplicationName = "qrazy-native";
+  uint32_t loaderVersion = VK_API_VERSION_1_0;
+  if (const auto version = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(pGIPA(nullptr, "vkEnumerateInstanceVersion"))) version(&loaderVersion);
+  if (loaderVersion >= VK_API_VERSION_1_2) app.apiVersion = VK_API_VERSION_1_2;
   VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; ici.pApplicationInfo = &app; ici.enabledExtensionCount = iextCount; ici.ppEnabledExtensionNames = iext;
 #if !defined(NC_WINDOWS)
   c.inst = g_keptInstance;
@@ -202,6 +205,7 @@ bool createContext(Context& c, void* nativeWindow, void* nativeInstance) {
   if (!c.pd) return false;
   logf("GPU: %s (Vulkan %u.%u.%u)", c.props.deviceName, VK_VERSION_MAJOR(c.props.apiVersion), VK_VERSION_MINOR(c.props.apiVersion), VK_VERSION_PATCH(c.props.apiVersion));
   c.timestampPeriod = c.props.limits.timestampPeriod;
+  c.depthResolve = app.apiVersion >= VK_API_VERSION_1_2 && c.props.apiVersion >= VK_API_VERSION_1_2 && vkCreateRenderPass2;
   vkGetPhysicalDeviceMemoryProperties(c.pd, &c.mem);
   VkPhysicalDeviceFeatures have = {}; vkGetPhysicalDeviceFeatures(c.pd, &have);
   VkPhysicalDeviceFeatures use = {}; use.samplerAnisotropy = have.samplerAnisotropy; use.fillModeNonSolid = have.fillModeNonSolid;
@@ -282,11 +286,18 @@ void imageBarrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImageLa
   vkCmdPipelineBarrier(cb, ss, ds, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 
-VkRenderPass makeScreenRenderPass(const Context& c, VkFormat colour, bool clearColour) {
+VkRenderPass makeScreenRenderPass(const Context& c, VkFormat colour, ScreenPass pass) {
+  const bool scene = pass == ScreenPass::Scene;
+  const bool overlay = pass == ScreenPass::Overlay;
+  // Post overwrites every pixel. Only the HUD overlay needs the resolved scene colour.
   VkAttachmentDescription at[2] = {};
-  at[0].format = colour; at[0].samples = VK_SAMPLE_COUNT_1_BIT; at[0].loadOp = clearColour ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD; at[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-  at[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; at[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; at[0].initialLayout = clearColour ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; at[0].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-  at[1].format = VK_FORMAT_D32_SFLOAT; at[1].samples = VK_SAMPLE_COUNT_1_BIT; at[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; at[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+  at[0].format = colour; at[0].samples = VK_SAMPLE_COUNT_1_BIT; at[0].loadOp = overlay ? VK_ATTACHMENT_LOAD_OP_LOAD : scene ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE; at[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+  at[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; at[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; at[0].initialLayout = overlay ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_UNDEFINED; at[0].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+  // The HUD and post shader ignore depth. The minimap clears its own rectangle.
+  // Scene depth must remain available for ambient occlusion.
+  at[1].format = VK_FORMAT_D32_SFLOAT; at[1].samples = VK_SAMPLE_COUNT_1_BIT;
+  at[1].loadOp = scene ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+  at[1].storeOp = scene ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
   at[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; at[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; at[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; at[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
   VkAttachmentReference cr = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}, dr = {1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
   VkSubpassDescription sp = {}; sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS; sp.colorAttachmentCount = 1; sp.pColorAttachments = &cr; sp.pDepthStencilAttachment = &dr;
@@ -312,23 +323,52 @@ VkRenderPass makeSceneRenderPass(const Context& c, VkFormat colour, VkSampleCoun
   for (auto& a : at) { a.samples = samples; a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; a.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; a.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; }
   at[0].format = colour; at[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
   at[1].format = VK_FORMAT_D32_SFLOAT; at[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-  if (keepDepth) at[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+  const bool resolveDepth = keepDepth && c.depthResolve;
+  if (keepDepth && !resolveDepth) at[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
   at[2].format = colour; at[2].samples = VK_SAMPLE_COUNT_1_BIT; at[2].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; at[2].storeOp = VK_ATTACHMENT_STORE_OP_STORE; at[2].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
   VkAttachmentReference cr = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}, dr = {1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL}, rr = {2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
   VkSubpassDescription sp = {}; sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS; sp.colorAttachmentCount = 1; sp.pColorAttachments = &cr; sp.pResolveAttachments = &rr; sp.pDepthStencilAttachment = &dr;
   const VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
   const VkAccessFlags writes = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-  VkSubpassDependency dep[2] = {{VK_SUBPASS_EXTERNAL, 0, stages, stages, writes, writes, 0},
-    {0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0}};   // the HUD pass loads the resolved image
-  VkRenderPassCreateInfo rpi = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO}; rpi.attachmentCount = 3; rpi.pAttachments = at; rpi.subpassCount = 1; rpi.pSubpasses = &sp; rpi.dependencyCount = 2; rpi.pDependencies = dep;
-  VkRenderPass rp; NC_CK(vkCreateRenderPass(c.dev, &rpi, nullptr, &rp)); return rp;
+  // Both variants need the same dependencies to stay compatible. The fragment shader stage covers the post pass reading the resolved depth.
+  VkSubpassDependency dep[2] = {{VK_SUBPASS_EXTERNAL, 0, stages | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, stages, writes, writes, 0},
+    {0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, 0}};   // the HUD pass loads the resolved image
+  if (!resolveDepth) {
+    VkRenderPassCreateInfo rpi = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO}; rpi.attachmentCount = 3; rpi.pAttachments = at; rpi.subpassCount = 1; rpi.pSubpasses = &sp; rpi.dependencyCount = 2; rpi.pDependencies = dep;
+    VkRenderPass rp; NC_CK(vkCreateRenderPass(c.dev, &rpi, nullptr, &rp)); return rp;
+  }
+  // The same pass plus a one-sample depth copy (sample 0), so the multisampled depth never leaves the pass.
+  // Compatible with the plain pass: with one subpass, resolve attachments are ignored for compatibility.
+  VkAttachmentDescription2 at2[4] = {};
+  for (auto& a : at2) a.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
+  for (int i = 0; i < 3; ++i) {
+    at2[i].format = at[i].format; at2[i].samples = at[i].samples; at2[i].loadOp = at[i].loadOp; at2[i].storeOp = at[i].storeOp;
+    at2[i].stencilLoadOp = at[i].stencilLoadOp; at2[i].stencilStoreOp = at[i].stencilStoreOp; at2[i].initialLayout = at[i].initialLayout; at2[i].finalLayout = at[i].finalLayout;
+  }
+  at2[3].format = VK_FORMAT_D32_SFLOAT; at2[3].samples = VK_SAMPLE_COUNT_1_BIT; at2[3].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; at2[3].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+  at2[3].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; at2[3].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; at2[3].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  const auto ref = [](uint32_t index, VkImageLayout layout, VkImageAspectFlags aspect) {
+    VkAttachmentReference2 r = {VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2}; r.attachment = index; r.layout = layout; r.aspectMask = aspect; return r;
+  };
+  const VkAttachmentReference2 cr2 = ref(0, cr.layout, VK_IMAGE_ASPECT_COLOR_BIT), dr2 = ref(1, dr.layout, VK_IMAGE_ASPECT_DEPTH_BIT), rr2 = ref(2, rr.layout, VK_IMAGE_ASPECT_COLOR_BIT),
+    zr2 = ref(3, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT);
+  VkSubpassDescriptionDepthStencilResolve zr = {VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE};
+  zr.depthResolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT; zr.stencilResolveMode = VK_RESOLVE_MODE_NONE; zr.pDepthStencilResolveAttachment = &zr2;
+  VkSubpassDescription2 sp2 = {VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2}; sp2.pNext = &zr; sp2.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS; sp2.colorAttachmentCount = 1; sp2.pColorAttachments = &cr2; sp2.pResolveAttachments = &rr2; sp2.pDepthStencilAttachment = &dr2;
+  VkSubpassDependency2 dep2[2] = {};
+  for (int i = 0; i < 2; ++i) {
+    dep2[i].sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2; dep2[i].srcSubpass = dep[i].srcSubpass; dep2[i].dstSubpass = dep[i].dstSubpass;
+    dep2[i].srcStageMask = dep[i].srcStageMask; dep2[i].dstStageMask = dep[i].dstStageMask; dep2[i].srcAccessMask = dep[i].srcAccessMask; dep2[i].dstAccessMask = dep[i].dstAccessMask;
+  }
+  VkRenderPassCreateInfo2 rpi2 = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2}; rpi2.attachmentCount = 4; rpi2.pAttachments = at2; rpi2.subpassCount = 1; rpi2.pSubpasses = &sp2; rpi2.dependencyCount = 2; rpi2.pDependencies = dep2;
+  VkRenderPass rp; NC_CK(vkCreateRenderPass2(c.dev, &rpi2, nullptr, &rp)); return rp;
 }
 
 static void freeImage(const Context& c, Image& im) { if (im.view) vkDestroyImageView(c.dev, im.view, nullptr); if (im.img) vkDestroyImage(c.dev, im.img, nullptr); if (im.mem) vkFreeMemory(c.dev, im.mem, nullptr); im = Image(); }
 
 void SceneTargets::destroy(const Context& c) {
   for (VkFramebuffer f : fbs) vkDestroyFramebuffer(c.dev, f, nullptr);
-  fbs.clear(); freeImage(c, colour); freeImage(c, depth); samples = VK_SAMPLE_COUNT_1_BIT; w = h = 0; key = 0;
+  fbs.clear(); freeImage(c, colour); freeImage(c, depth); freeImage(c, depthResolve); samples = VK_SAMPLE_COUNT_1_BIT; w = h = 0; key = 0;
 }
 
 void SceneTargets::update(const Context& c, VkRenderPass scenePass, VkSampleCountFlagBits n, int nw, int nh, const VkImageView* resolve, size_t count, uint64_t nkey, bool sampledDepth) {
@@ -337,10 +377,12 @@ void SceneTargets::update(const Context& c, VkRenderPass scenePass, VkSampleCoun
   if (n == VK_SAMPLE_COUNT_1_BIT) return;
   samples = n; w = nw; h = nh; key = nkey; ++generation;
   colour = makeImage(c, w, h, VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT, 1, VK_IMAGE_ASPECT_COLOR_BIT, n);
-  depth = makeImage(c, w, h, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | (sampledDepth ? VK_IMAGE_USAGE_SAMPLED_BIT : VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT), 1, VK_IMAGE_ASPECT_DEPTH_BIT, n);
+  const bool resolveDepth = sampledDepth && c.depthResolve;
+  if (resolveDepth) depthResolve = makeImage(c, w, h, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 1, VK_IMAGE_ASPECT_DEPTH_BIT);
+  depth = makeImage(c, w, h, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | (sampledDepth && !resolveDepth ? VK_IMAGE_USAGE_SAMPLED_BIT : VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT), 1, VK_IMAGE_ASPECT_DEPTH_BIT, n);
   fbs.assign(count, VK_NULL_HANDLE);
   for (size_t i = 0; i < count; ++i) {
-    VkImageView at[3] = {colour.view, depth.view, resolve[i]}; VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO}; fi.renderPass = scenePass; fi.attachmentCount = 3; fi.pAttachments = at; fi.width = (uint32_t)w; fi.height = (uint32_t)h; fi.layers = 1;
+    VkImageView at[4] = {colour.view, depth.view, resolve[i], depthResolve.view}; VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO}; fi.renderPass = scenePass; fi.attachmentCount = resolveDepth ? 4 : 3; fi.pAttachments = at; fi.width = (uint32_t)w; fi.height = (uint32_t)h; fi.layers = 1;
     NC_CK(vkCreateFramebuffer(c.dev, &fi, nullptr, &fbs[i]));
   }
 }
@@ -508,6 +550,7 @@ VkResult trackedCreateDescriptorSetLayout(VkDevice d, const VkDescriptorSetLayou
 VkResult trackedCreatePipelineLayout(VkDevice d, const VkPipelineLayoutCreateInfo* i, const VkAllocationCallbacks* a, VkPipelineLayout* o) { VkResult r = (vkCreatePipelineLayout)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].PipelineLayout.insert(*o); if (owner) owner->PipelineLayout.insert(*o); } return r; }
 VkResult trackedCreateDescriptorPool(VkDevice d, const VkDescriptorPoolCreateInfo* i, const VkAllocationCallbacks* a, VkDescriptorPool* o) { VkResult r = (vkCreateDescriptorPool)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].DescriptorPool.insert(*o); if (owner) owner->DescriptorPool.insert(*o); } return r; }
 VkResult trackedCreateRenderPass(VkDevice d, const VkRenderPassCreateInfo* i, const VkAllocationCallbacks* a, VkRenderPass* o) { VkResult r = (vkCreateRenderPass)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].RenderPass.insert(*o); if (owner) owner->RenderPass.insert(*o); } return r; }
+VkResult trackedCreateRenderPass2(VkDevice d, const VkRenderPassCreateInfo2* i, const VkAllocationCallbacks* a, VkRenderPass* o) { VkResult r = (vkCreateRenderPass2)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].RenderPass.insert(*o); if (owner) owner->RenderPass.insert(*o); } return r; }
 VkResult trackedCreateCommandPool(VkDevice d, const VkCommandPoolCreateInfo* i, const VkAllocationCallbacks* a, VkCommandPool* o) { VkResult r = (vkCreateCommandPool)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].CommandPool.insert(*o); if (owner) owner->CommandPool.insert(*o); } return r; }
 VkResult trackedCreateFence(VkDevice d, const VkFenceCreateInfo* i, const VkAllocationCallbacks* a, VkFence* o) { VkResult r = (vkCreateFence)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].Fence.insert(*o); if (owner) owner->Fence.insert(*o); } return r; }
 VkResult trackedCreateSemaphore(VkDevice d, const VkSemaphoreCreateInfo* i, const VkAllocationCallbacks* a, VkSemaphore* o) { VkResult r = (vkCreateSemaphore)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].Semaphore.insert(*o); if (owner) owner->Semaphore.insert(*o); } return r; }
