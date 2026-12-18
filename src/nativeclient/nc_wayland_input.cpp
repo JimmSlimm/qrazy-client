@@ -62,6 +62,8 @@ struct WaylandInput::State {
   wl_display* wrapper = nullptr;
   wl_event_queue* queue = nullptr;
   wl_registry* registry = nullptr;
+  uint32_t seatName = 0, seatVersion = 0;
+  bool capabilitiesReceived = false;
   wl_seat* seat = nullptr;
   wl_keyboard* keyboard = nullptr;
   wl_pointer* pointer = nullptr;
@@ -210,6 +212,7 @@ void destroyPointer(State* s) {
 // A keyboard or pointer may only be asked for while the seat has one (a compositor may crash otherwise), and comes back after a replug.
 void capabilities(void* d, wl_seat* seat, uint32_t have) {
   State* s = of(d);
+  s->capabilitiesReceived = true;
   if ((have & WL_SEAT_CAPABILITY_KEYBOARD) && !s->keyboard) {
     s->keyboard = wl_seat_get_keyboard(seat);
     wl_keyboard_add_listener(s->keyboard, &keyboardListener, s);
@@ -239,9 +242,10 @@ const wl_seat_listener seatListener = {capabilities, seatName};
 
 void global(void* d, wl_registry* registry, uint32_t name, const char* interface, uint32_t version) {
   State* s = of(d);
-  if (!std::strcmp(interface, wl_seat_interface.name) && !s->seat)
-    s->seat = static_cast<wl_seat*>(wl_registry_bind(registry, name, &wl_seat_interface, version < 9 ? version : 9));
-  else if (!std::strcmp(interface, relativeManagerInterface.name))
+  if (!std::strcmp(interface, wl_seat_interface.name) && !s->seatVersion) {
+    s->seatName = name;
+    s->seatVersion = version < 9 ? version : 9;
+  } else if (!std::strcmp(interface, relativeManagerInterface.name))
     s->relativeManager = static_cast<wl_proxy*>(wl_registry_bind(registry, name, &relativeManagerInterface, 1));
   else if (!std::strcmp(interface, timestampsManagerInterface.name))
     s->stampManager = static_cast<wl_proxy*>(wl_registry_bind(registry, name, &timestampsManagerInterface, 1));
@@ -278,10 +282,21 @@ bool WaylandInput::start(wl_display* display, wl_surface* surface, Sink sink) {
   wl_proxy_set_queue(reinterpret_cast<wl_proxy*>(s->wrapper), s->queue);
   s->registry = wl_display_get_registry(s->wrapper);
   wl_registry_add_listener(s->registry, &registryListener, s);
-  wl_display_roundtrip_queue(display, s->queue);
-  if (s->seat) wl_seat_add_listener(s->seat, &seatListener, s);
-  if (!s->seat || !s->relativeManager) { logf("input thread: Wayland seat or relative pointer missing"); release(s); return false; }
-  wl_display_roundtrip_queue(display, s->queue);
+  if (wl_display_roundtrip_queue(display, s->queue) < 0 || !s->seatVersion || !s->relativeManager) {
+    logf("input thread: Wayland seat or relative pointer missing");
+    release(s);
+    return false;
+  }
+  // Another display reader can queue capabilities during registry dispatch.
+  // Bind only now, with all managers known, and listen before dispatching again.
+  focused_ = false;
+  s->seat = static_cast<wl_seat*>(wl_registry_bind(s->registry, s->seatName, &wl_seat_interface, s->seatVersion));
+  if (!s->seat || wl_seat_add_listener(s->seat, &seatListener, s) < 0 ||
+      wl_display_roundtrip_queue(display, s->queue) < 0 || !s->capabilitiesReceived) {
+    logf("input thread: missing initial Wayland seat capabilities");
+    release(s);
+    return false;
+  }
   s_ = s;
   stop_ = false;
   running_ = true;
