@@ -129,8 +129,10 @@ static bool native_replay_view = false;
 static int native_replay_id = 0;
 static std::vector<std::pair<nc::ReplayClock::Clock::time_point, std::string>> native_replay_requests;
 static bool native_drag=false;   /* a log selection drag is running (the view also holds the mouse capture while the mouse is free, so GetCapture alone no longer says it) */
+static std::atomic<bool> native_fullscreen_request{false};   /* Alt+Enter pressed in the native view (it holds the keyboard focus in a match and a replay); the main loop toggles fullscreen */
 static LRESULT CALLBACK NativeViewProc(HWND h,UINT m,WPARAM w,LPARAM l){
   if(m==WM_ERASEBKGND)return 1;
+  if(m==WM_SYSKEYDOWN&&w==VK_RETURN){if(!(l&(1L<<30)))native_fullscreen_request=true;return 0;}
   const int x=(short)LOWORD(l),y=(short)HIWORD(l);const bool shift=(w&MK_SHIFT)!=0;
   if (native_replay_view) {
     if (m == WM_SETCURSOR) {
@@ -1435,6 +1437,7 @@ int Run(HINSTANCE instance,void* sandbox) {
            if(native_match_state==1)native_state("refused",tc_error_code(),reason);else if(native_match_state==2)native_state("ended","","crash");native_match_state=0;
            {const std::string full=text+"\n\nReload the game now (RELOAD)? Choose No to stay in the menu.";const int wn=MultiByteToWideChar(CP_UTF8,0,full.c_str(),-1,nullptr,0);std::wstring wide(static_cast<size_t>(std::max(wn,1)),L'\0');MultiByteToWideChar(CP_UTF8,0,full.c_str(),-1,&wide[0],wn);
             if(MessageBoxW(hwnd,wide.c_str(),L"Qrazy",MB_YESNO|MB_ICONERROR|MB_SETFOREGROUND)==IDYES){tc_log("native view failed: RELOAD chosen");client->Host([](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->ReloadIgnoreCache();});}}}}
+        if(native_fullscreen_request.exchange(false))client->ToggleFullscreen();
         {std::vector<std::pair<int,int>> clicks;{std::lock_guard<std::mutex> click_lock(native_click_mutex);clicks.swap(native_clicks);}if(!clicks.empty()&&tc_on)client->Host([clicks=std::move(clicks)](CefRefPtr<CefBrowserHost> host){for(const auto& c:clicks){if(c.first==1000){SendNativeShortcut(host,false,true);SendNativeShortcut(host,false,false);}else host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(NativeClickScript(c.first,c.second),"qrazy-native-click",0);}});}
         {std::vector<std::string> scripts;{std::lock_guard<std::mutex> js_lock(native_js_mutex);scripts.swap(native_js);}if(!scripts.empty())client->Host([scripts=std::move(scripts)](CefRefPtr<CefBrowserHost> host){for(const auto& js:scripts){if(js=="\x01tab-down"||js=="\x01tab-up"){const bool down=js=="\x01tab-down";static bool tab_is_down=false;if(down&&tab_is_down)continue;/* a held Tab repeats as fresh downs: each one re-focused the page and the game closed the board on that focus change */tab_is_down=down;if(down)host->SetFocus(true);SendNativeShortcut(host,true,down);}else host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(js,"qrazy-native-text",0);}});}
         if(native_child&&(tc_on||native_replay_view)){static bool was_typing=false;const bool typing_now=tc_typing();   /* the native view holds the keyboard focus the whole time it is shown (WM_CHAR and the IME go to it, so fast typing right after the opener is not lost) */

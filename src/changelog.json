@@ -1,6 +1,18 @@
 {
   "releases": [
     {
+      "version": "0.9.4",
+      "date": "2026-12-19",
+      "added": [
+        "Windows and Linux: Web links in chat and the console open in your default browser when clicked.",
+        "Windows and Linux: The cg_drawgun_opacity setting now fades your weapon, including the ghost gun."
+      ],
+      "changed": [],
+      "fixed": [
+        "Windows: Alt+Enter now toggles fullscreen during a match and a replay, not only in the menu."
+      ]
+    },
+    {
       "version": "0.9.3",
       "date": "2026-12-19",
       "added": [

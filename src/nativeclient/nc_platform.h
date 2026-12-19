@@ -15,5 +15,6 @@ int64_t qpcNow();
 int64_t qpcFrequency();   // ticks per second
 void sleepMs(int ms);
 void setClipboardText(const std::string& utf8);   // plain UTF-8 text to the OS clipboard
+void openUrl(const std::string& url);               // open an http(s) address in the default browser
 std::string getClipboardText();                   // the OS clipboard's text as UTF-8 (empty when it holds none)
 }

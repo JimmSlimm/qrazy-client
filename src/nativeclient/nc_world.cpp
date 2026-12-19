@@ -123,6 +123,8 @@ struct DrawState {
   uint32_t depthFunc, colorMask, pipelineKey;
   double polygonFactor, polygonUnits;
 
+  bool gunFade = false;
+  uint32_t sampleKey(uint32_t samples) const { return samples | (gunFade ? 0x100u : 0u); }
   DrawState() = default;
   DrawState(const ObjectState& s)
       : flags(s.flags), cull(s.cull), frontFace(s.frontFace), topology(s.topology), blendMode(s.blendMode),
@@ -207,6 +209,7 @@ struct World::Impl {
   Grabbed lists[MAX_PASS_SLOTS], objectList;
   std::vector<const PlanPass*> portalPasses;
   GunPass gun;
+  float gunOpacity = 1.f;
 
   Context c; const FileSource* fs = nullptr; VkRenderPass rpScreen = VK_NULL_HANDLE, rpTarget = VK_NULL_HANDLE; std::shared_ptr<void> fxp;   // the weapon effects (nc_world_fx.inl)
   WorldStats st; int picmip = 0; bool mapFx = true, volumeFog = true, fastSky = false; bool mirrors = true; bool worldless = false; bool vql = true; bool gunShown = false; int fogMode = 0; float fogColor[3] = {0, 0, 0}, fogDensity = 0, clearColor[3] = {0, 0, 0};   // worldless: no map, objects only (the runway)
@@ -302,7 +305,7 @@ struct World::Impl {
   VkPipeline lookupPipeline(uint32_t progId, const DrawState& s);
   VkPipeline pipelineFor(uint32_t progId, const DrawState& s) {
     auto& last = progs[progId].lastPipeline;
-    const uint32_t key = uint32_t(s.pipelineKey), samples = uint32_t(passSamples);
+    const uint32_t key = uint32_t(s.pipelineKey), samples = s.sampleKey(passSamples);
     if (last.pipe && last.key == key && last.samples == samples) return last.pipe;
     last = {key, samples, lookupPipeline(progId, s)};
     return last.pipe;
@@ -455,7 +458,7 @@ void World::Impl::fillMaterial(uint32_t id, const double* stageFrames, const Pla
 }
 
 VkPipeline World::Impl::lookupPipeline(uint32_t progId, const DrawState& s) {
-  const auto key = std::make_tuple(progId, (uint32_t)s.pipelineKey, (uint32_t)passSamples); auto it = pipes.find(key); if (it != pipes.end()) return it->second.pipe;
+  const auto key = std::make_tuple(progId, (uint32_t)s.pipelineKey, s.sampleKey(passSamples)); auto it = pipes.find(key); if (it != pipes.end()) return it->second.pipe;
   const Prog& P = progs[progId];
   if (getenv("QRAZY_NC_DUMPGLSL")) logf("pipeline: program %u flags 0x%x blendMode %u blend %s src %u dst %u eq %u | alpha src %u dst %u | depth test %d write %d func %u | cull %u mask 0x%x", progId, (unsigned)s.flags, s.blendMode, (s.flags & rc::os::OS_BLEND_ENABLED) ? "on" : "off", s.blendSrc, s.blendDst, s.blendEq, s.blendSrcAlpha, s.blendDstAlpha, (s.flags & rc::os::OS_DEPTH_TEST) != 0, (s.flags & rc::os::OS_DEPTH_WRITE) != 0, s.depthFunc, s.cull, s.colorMask);
   VkPipelineShaderStageCreateInfo st2[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
@@ -475,6 +478,14 @@ VkPipeline World::Impl::lookupPipeline(uint32_t progId, const DrawState& s) {
   VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO}; ds.depthTestEnable = (s.flags & rc::os::OS_DEPTH_TEST) != 0; ds.depthWriteEnable = (s.flags & rc::os::OS_DEPTH_WRITE) != 0; ds.depthCompareOp = (VkCompareOp)s.depthFunc;
   VkPipelineColorBlendAttachmentState ba = {}; ba.blendEnable = (s.flags & rc::os::OS_BLEND_ENABLED) != 0; ba.srcColorBlendFactor = (VkBlendFactor)s.blendSrc; ba.dstColorBlendFactor = (VkBlendFactor)s.blendDst; ba.colorBlendOp = (VkBlendOp)s.blendEq;
   ba.srcAlphaBlendFactor = (VkBlendFactor)s.blendSrcAlpha; ba.dstAlphaBlendFactor = (VkBlendFactor)s.blendDstAlpha; ba.alphaBlendOp = (VkBlendOp)s.blendEqAlpha; ba.colorWriteMask = s.colorMask;
+  if (s.gunFade) {
+    ba.blendEnable = VK_TRUE;
+    ba.colorBlendOp = ba.alphaBlendOp = VK_BLEND_OP_ADD;
+    ba.srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA;
+    ba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+    ba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+  }
   VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO}; cb.attachmentCount = 1; cb.pAttachments = &ba;
   VkDynamicState dyn[4] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_BLEND_CONSTANTS}; VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO}; dy.dynamicStateCount = 4; dy.pDynamicStates = dyn;
   VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO}; gi.stageCount = 2; gi.pStages = st2; gi.pVertexInputState = &vi; gi.pInputAssemblyState = &ia; gi.pViewportState = &vp; gi.pRasterizationState = &rs;
@@ -646,8 +657,19 @@ void World::warmPipelines() { ResourceScope own(&m->owned);
       if (!materialState) continue;
       memcpy(&state, materialState, sizeof state);
       const auto& model = w.obj->models[inst.model];
-      for (const auto& part : model.parts)
-        w.pipelineFor((uint32_t)(part.prog < 0 ? model.prog : part.prog), state);
+      const auto gun = std::find_if(w.obj->gunNodes.begin(), w.obj->gunNodes.end(),
+          [&](const auto& entry) { return entry.first == inst.node; });
+      if (gun != w.obj->gunNodes.end()) {
+        if (const auto* original = rc_scene_material_state(gun->second)) memcpy(&state, original, sizeof state);
+      }
+      for (const auto& part : model.parts) {
+        const auto program = (uint32_t)(part.prog < 0 ? model.prog : part.prog);
+        w.pipelineFor(program, state);
+        if (gun != w.obj->gunNodes.end()) {
+          DrawState faded(state); faded.gunFade = true;
+          w.pipelineFor(program, faded);
+        }
+      }
     }
   }
   if (w.obj && w.obj->ghostClass >= 0 && w.obj->ghostProg >= 0) {   // the view weapon look's pipeline: compiled with the others, not on the first frame it shows
@@ -937,13 +959,14 @@ bool World::load(const Context& ctx, const FileSource& fsrc, const std::string& 
 // One object entry of a frame list: its pipeline, vertex / index buffers, the pass's set 0, the entry's draw block (dynamic offset into the draw buffer) and each part's material set.
 // ---- the view weapon: a second scene with its own camera (the gun camera: identity view, the main camera's fov and aspect, the core's weapon clips), drawn after the world with the depth cleared
 static void prepareGun(World::Impl& w, const CameraIn& cam, int slot, uint32_t drawBase, double time, GunPass& g) {
-  g.on = false; if (!w.obj || !w.gunShown) return;
+  g.on = false; if (!w.obj || !w.gunShown || w.gunOpacity == 0.f) return;
   const double aspect = cam.proj[0] != 0 ? cam.proj[5] / cam.proj[0] : 16.0 / 9.0, t = 1.0 / tan(cam.fovY * M_PI / 360.0), nz = rc_camera_clips()[2], fz = rc_camera_clips()[3];
   Camera c = {}; for (int i = 0; i < 4; ++i) c.view[i * 5] = 1.0;
   c.proj[0] = t / aspect; c.proj[5] = t; c.proj[10] = (fz + nz) / (nz - fz); c.proj[11] = -1; c.proj[14] = 2 * fz * nz / (nz - fz); c.nearZ = nz; c.farZ = fz; c.fovY = cam.fovY; c.flags = PASS_VIEWMODEL | (1u << 8);   // bit 8: clear depth
   uint8_t* cp = (uint8_t*)rc_alloc(sizeof c); memcpy(cp, &c, sizeof c);
   if (rc_scene_frame(cp, 2, -1) < 0) return;
   w.grab(g.list, false, int(drawBase)); if (g.list.ent.empty()) return;
+  if (w.gunOpacity < 1.f) for (auto& state : g.list.states) state.gunFade = true;
   uint8_t* sl = writePass(w, slot, cp);
   *(float*)(sl + 140) = 1.f; *(float*)(sl + 184) = (float)time; *(float*)(sl + 188) = (float)time;
   const auto& obj = *w.obj;
@@ -1024,6 +1047,10 @@ static void recordObject(World::Impl& w, VkCommandBuffer cb, ObjectBindings& bin
 
 static void recordGun(World::Impl& w, VkCommandBuffer cb, int sw, int sh, int slot, const GunPass& g) {
   if (!g.on) return; VkClearAttachment ca = {}; ca.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT; ca.clearValue.depthStencil = {1.0f, 0}; VkClearRect cr = {{{0, 0}, {(uint32_t)sw, (uint32_t)sh}}, 0, 1}; if(frameOcclusion){VkViewport v={0,0,(float)sw,(float)sh,0,0.001f};vkCmdSetViewport(cb,0,1,&v);}else vkCmdClearAttachments(cb, 1, &ca, 1, &cr);
+  if (w.gunOpacity < 1.f) {
+    const float blend[4] = {0, 0, 0, w.gunOpacity};
+    vkCmdSetBlendConstants(cb, blend);
+  }
   ObjectBindings bindings;
   uint32_t skipped = 0; for (size_t k = 0; k < g.list.ent.size(); ++k) if (g.list.ent[k].kind != 0) recordObject(w, cb, bindings, slot, g.drawBase + (uint32_t)k, g.list.ent[k], g.list.states[k], skipped);
 }
@@ -1436,8 +1463,12 @@ void World::hookOrigin(const CameraIn& cam, const double* gunPose, double out[3]
 }
 // Each frame, with the settings' cg_drawGun: the core's look for it (cached by value, it only changes with the setting). Override on: every view weapon object switches to the look's class and colour / opacity; off: back to its own.
 void World::setViewGunLook(double drawGun) { ResourceScope own(&m->owned);
-  Impl& w = *m; if (!w.obj || w.obj->ghostClass < 0 || w.obj->ghostProg < 0) return; auto& o = *w.obj; if (drawGun == o.ghostLookFor) return; o.ghostLookFor = drawGun;
+  Impl& w = *m; if (!w.obj || w.obj->ghostClass < 0 || w.obj->ghostProg < 0) return; auto& o = *w.obj;
   const double* look = viewGunLook(drawGun); const bool on = look && look[0] != 0;
+  // The core can change opacity without changing the model mode. Ghost alpha is in its material.
+  w.gunOpacity = look && !on && look[6] ? float(look[5]) : 1.f;
+  if (drawGun == o.ghostLookFor && (!on || o.ghostLook[5] == look[5])) return;
+  o.ghostLookFor = drawGun;
   if (on) { memcpy(o.ghostLook, look, sizeof o.ghostLook);
     if (o.ghostDiffuse) for (int k = 0; k < 3; ++k) o.ghostDiffuse[k] = (float)look[2 + k];
     if (o.ghostOpacity) *o.ghostOpacity = (float)look[5];
