@@ -14,7 +14,7 @@ namespace QrazyNativeMatch {
 
 inline constexpr std::size_t AssetHeader = 4096;
 
-struct NativeMatch{bool start=false;const char* code="unsupported";bool stop=false;bool resume=false;bool simop=false;bool soundfact=false;std::string forward;std::string cmdline;std::string error;};
+struct NativeMatch{bool start=false;const char* code="unsupported";bool stop=false;bool resume=false;bool menu=false;bool simop=false;bool soundfact=false;std::string forward;std::string cmdline;std::string error;};
 inline bool NativeText(const std::string& s,size_t max){if(s.empty()||s.size()>max)return false;for(unsigned char c:s)if(c<32||c==127||c=='"')return false;return true;}
 inline CefRefPtr<CefDictionaryValue> NativeAssetHeader(const std::filesystem::path& path){   /* QAS1 header: "QAS1", u32 json length, json with kind, key, size */
   std::ifstream in(path,std::ios::binary);unsigned char header[AssetHeader];if(!in.read(reinterpret_cast<char*>(header),sizeof(header))||memcmp(header,"QAS1",4))return nullptr;
@@ -58,6 +58,7 @@ bool ParseNativeMatch(const std::string& json,AssetPath assetPath,const std::fil
     auto in=d->GetType("in")==VTYPE_LIST?d->GetList("in"):nullptr;bool ok=d->HasKey("cmd")&&in&&in->GetSize()==16&&d->GetType("text")==VTYPE_STRING;
     for(size_t i=0;ok&&i<16;++i)ok=in->GetType(i)==VTYPE_INT||in->GetType(i)==VTYPE_DOUBLE;
     if(!ok){out.error="bad cmd";return false;}out.simop=true;return true;}
+  if(op=="menu"){out.menu=true;return true;}   /* the page asks for the Esc menu: the same path as the player pressing Esc */
   if(op=="resume"){out.resume=true;return true;}   /* back from the menu into the same match */
   if(op!="start"){out.error="unknown op";return false;}out.start=true;
   const bool runway=d->GetType("runway")==VTYPE_BOOL&&d->GetBool("runway");   /* the built-in runway has no BSP: the core builds it */

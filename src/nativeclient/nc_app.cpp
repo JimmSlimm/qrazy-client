@@ -84,6 +84,8 @@ static std::vector<std::pair<std::string, int>> optPk3;
 static std::vector<std::string> optFiles2;   // optFiles2: --file virtual/path=file@offset+size
 static std::string g_assetsDir;
 void appSetAssetsDir(const std::string& dir) { g_assetsDir = dir; }
+static std::string g_programDir;
+void appSetProgramDir(const std::string& dir) { g_programDir = dir; }
  static std::string optRoot, optBsp, optScripts, optFiles, optFixes; static double optYaw = 0, optPos[3]; static bool optHasYaw = false, optHasPos = false, optOrbit = false, optSim = false, optPql = false; static bool optWeaponS = false, optHook = false; static std::string optHub, optName = "native", optMapName;   // the account token comes from the environment (QRAZY_TOKEN), never the command line
 static std::string optVoice; static std::string optSound; static double optVolume = -1, optSens = 0; static bool optNoHud = false, optNoSound = false;   // --voice / --volume / --sens / --fov: only what was given goes into the settings (capture runs)
 struct FakePeer { double x = 0, y = 0, z = 0, yawDeg = 0; int weapon = 0; std::string name, color; };
@@ -101,7 +103,6 @@ static bool g_showTriggers = false, optShowTriggers = false;   // the page's hos
 static double optFov = 0; static std::vector<std::pair<std::string, std::vector<std::string>>> optBinds;
 struct PageMessage { std::string json; int64_t receivedAt; };
 static std::mutex g_opMu; static std::vector<PageMessage> g_ops; void appSimOp(const std::string& json) { std::lock_guard<std::mutex> g(g_opMu); if (g_ops.size() < 256) g_ops.push_back({json, nc::qpcNow()}); }   // the page's ops for the running sim (respawn, mode, cmd ...), any thread; applied before the next tick
-static bool g_pagePaused = false;   // the page's real pause (the /pause hold, "paused" in the hud message): the sim stops and HUD element 13 shows; a text box open alone is not this
 // One timestamped log line per stall the player may have felt, at most 5 a second.
 static void hitchLog(const char* what, double ms) {
   static time_t second = 0; static int lines = 0;
@@ -188,7 +189,7 @@ static bool optHidden = false, optFacePickup = false;   // --hidden (Windows): t
 static void resetMatchOptions() {   // appRun runs once per match in the same process: every option of the previous match must go (a stale --runway made every later map the runway)
   optPk3.clear(); optFiles2.clear(); optRoot.clear(); optBsp.clear(); optScripts.clear(); optFiles.clear(); optFixes.clear(); optYaw = 0; optPos[0] = optPos[1] = optPos[2] = 0; optHasYaw = optHasPos = optOrbit = optSim = optPql = optWeaponS = optHook = false;
   optHub.clear(); optName = "native"; optMapName.clear(); optVoice.clear(); optSound.clear(); optVolume = -1; optSens = 0; optNoHud = optNoSound = false; optFakePeers.clear(); optLookPitch = -1000; optFxTest = false;
-  optAttack = false; optWeapon = 0; optRunway = false; optShowTriggers = false; optOp.clear(); optFov = 0; optBinds.clear(); optHidden = optFacePickup = false; g_pagePaused = false; optBench = false; optShot.clear(); optShotFrame = 30;
+  optAttack = false; optWeapon = 0; optRunway = false; optShowTriggers = false; optOp.clear(); optFov = 0; optBinds.clear(); optHidden = optFacePickup = false; optBench = false; optShot.clear(); optShotFrame = 30;
 }
 // After any call into the core's text field: the input side follows its state (typing = the state is non-zero: the mouse is free, every key goes to the field); the game keys held when a box opens do not stay down.
 static void textSync(uint32_t before);
@@ -348,6 +349,17 @@ static void hitchMouse(const SDL_Event& e) {
 struct FrameRecord { int64_t wallMs; float frameMs, yaw, pitch, x, y, z; int dx, dy, events; };
 static FrameRecord frameRing[32768];
 static uint32_t frameCount = 0;
+// F10 (standalone dev builds): the core's text report of the world as the frame just planned saw it, written next to the executable. Reads core state only.
+static void writeWorldReport() {
+  if (!std::exchange(g_input.worldReportEdge, false) || g_programDir.empty()) return;
+  const int n = rc_world_report(); const char* text = n > 0 ? rc_world_report_ptr() : nullptr;
+  const std::string path = g_programDir + "/world-report.txt";
+  FILE* f = text ? fopen(path.c_str(), "wb") : nullptr;
+  if (!f) { nc::logf("world report: rc_world_report returned %d, nothing written to %s", n, path.c_str()); return; }
+  fputs("client native\n", f); fwrite(text, 1, (size_t)n, f); fclose(f);
+  nc::logf("world report: %d bytes written to %s", n, path.c_str());
+}
+
 static void recordFrame(double frameMs, const double* eye, double yaw, double pitch) {
   FrameRecord& r = frameRing[frameCount++ % std::size(frameRing)];
   r = {std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(),
@@ -646,7 +658,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   }
 #endif
   g_input.cacheCodes();
-  g_input.typing = false; g_input.cursor = false; g_input.paused = false; g_input.followingPov = false; g_input.tabEdge = 0; g_input.releaseAllKeys(); g_input.menuRequested = false; g_input.quitRequested = false; { std::lock_guard<std::mutex> pg(g_poseMu); g_poseValid = false; g_poseMovers.clear(); }   // process-wide input state does not carry over from the previous match
+  g_input.typing = false; g_input.cursor = false; g_input.followingPov = false; g_input.tabEdge = 0; g_input.releaseAllKeys(); g_input.menuRequested = false; g_input.quitRequested = false; { std::lock_guard<std::mutex> pg(g_poseMu); g_poseValid = false; g_poseMovers.clear(); }   // process-wide input state does not carry over from the previous match
   {   // before the sim loads (the spawn takes the start weapon): the page's latest settings message, else the defaults plus the command line's options (captures)
     std::string j; { std::lock_guard<std::mutex> g(g_pageMu); j = g_settingsJson; }
     if (!j.empty()) { g_settingsDirty = true; if (!coreSettings(j) && !g_settingsOk) coreSettings(std::string()); }   // dirty: the first frame applies the host part to this match's objects
@@ -1097,6 +1109,10 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       int skip = std::max(0, shots - 16);
       if (haveAudio) for (int i = 0; i < count; ++i) {
         const QcCue& cue = cueBuf[i];
+        const int64_t cueStart = nc::qpcNow();
+        struct CueGuard { int64_t t0, f; const QcCue& c; ~CueGuard() {   // cue handling must stay well under 1 ms on the main thread
+          const double ms = double(nc::qpcNow() - t0) * 1000.0 / double(f);
+          if (ms > 1.0) nc::logf("QRAZY cue-slow: %.2f ms flags=%d name=%s", ms, c.flags, c.name ? c.name : ""); } } cueGuard{cueStart, nc::qpcFrequency(), cue};
         if (skip > 0 && !(cue.flags & (2 | 4 | 8 | 64 | QC_CUE_WORLD_MUTE | QC_CUE_STOP_FUNNY | QC_CUE_WR_CLIP | QC_CUE_UI))) { --skip; continue; }
         audio.cue(cue.name, cue.pos, cue.gain, cue.flags, cue.emitter,
           cue.group == 1 ? nc::SoundGroup::Footstep : cue.group == 2 ? nc::SoundGroup::Ambient : nc::SoundGroup::Effects);
@@ -1249,7 +1265,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           if (!got) { if (sessionAudio) nc::soundEvent(QC_SOUND_FOLLOW_END); haveFollow = false; }
         } else followLostSent = false;
       }
-      if (!host) hub.fact(QC_NET_PAUSE, g_pagePaused || suspended);
+      
     } else if (host) {
       hub.service();
     }
@@ -1271,10 +1287,12 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         const int kind = nc::soundInt(j.num("kind"));
         if (kind == QC_SOUND_FUNNY || kind == QC_SOUND_WR_CLIP) {
           // Funny packs may finish downloading after the match starts.
+          int64_t mountT0 = 0; bool mounted = false;
           for (auto pack = funnyPacks.begin(); pack != funnyPacks.end();) {
             std::error_code ec;
             if (soundPacks.count(pack->first)) pack = funnyPacks.erase(pack);   // {op:'soundpack'} has it
-            else if (std::filesystem::is_regular_file(pack->first, ec) && fs.mountZip(pack->first, nullptr, pack->second)) {
+            else if (std::filesystem::is_regular_file(pack->first, ec) && (mountT0 = nc::qpcNow(), mounted = fs.mountZip(pack->first, nullptr, pack->second),
+                       (double(nc::qpcNow() - mountT0) * 1000.0 / double(nc::qpcFrequency()) > 1.0 ? nc::logf("QRAZY funny-pack mount %s: %.2f ms (main thread)", pack->first.c_str(), double(nc::qpcNow() - mountT0) * 1000.0 / double(nc::qpcFrequency())) : (void)0), mounted)) {
               soundPacks.insert(pack->first);
               pack = funnyPacks.erase(pack);
             } else ++pack;
@@ -1487,7 +1505,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       nc::J r; const nc::J* chat = nullptr;
       if (!nc::parseJson(msg.json, r) || r.t != nc::J::Obj || (r.num("feed") == 1) != sharedMatch) continue;
       if (const nc::J* cu = r.get("cursor"); cu && cu->t == nc::J::Bool) g_input.cursor = cu->b;
-      if (const nc::J* pu = r.get("paused"); pu && pu->t == nc::J::Bool) g_pagePaused = pu->b;
+
       if (sharedMatch) {
         if (const nc::J* reset = r.get("chatReset"); reset && reset->t == nc::J::Bool && reset->b) {
           nc::matchOp(QC_MATCH_CHAT_RESET);
@@ -1507,7 +1525,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           nc::logf("chat: %u of %u lines from the page, view %.0f", added, (unsigned)append->a.size(), pageChatView);
         }
         if (const nc::J* view = r.get("chatView"); view && view->t == nc::J::Num)
-        { pageChatView = view->n; nc::logf("chat: view %.0f", pageChatView); nc::matchOp(QC_MATCH_CHAT_VIEW, (host && tabHeld) ? (double)QC_HUD_CHAT_HISTORY : pageChatView); }
+        { pageChatView = view->n; nc::logf("chat: view %.0f", pageChatView); nc::matchOp(QC_MATCH_CHAT_VIEW, pageChatView); }
         if (const nc::J* loading = r.get("loading")) {
           const bool on = loading->t == nc::J::Obj;
           setLoading(on, on ? std::clamp(loading->num("fraction", -1), -1.0, 1.0) : -1, loading->str("text"));
@@ -1818,7 +1836,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     }
     markStep(__LINE__);
     if (latency.active()) latency.begin(ticksRun);
-    if (host && g_input.tabEdge) { const int edge = g_input.tabEdge; g_input.tabEdge = 0; for (int step = 0, steps = edge == 3 ? 2 : 1; step < steps; ++step) { const bool down = edge == 3 ? step == 0 : edge == 1; tabHeld = down; if (sharedMatch) nc::matchOp(QC_MATCH_CHAT_VIEW, down ? (double)QC_HUD_CHAT_HISTORY : pageChatView); nc::logf("Tab %s (page paused %d)", down ? "down" : "up", (int)g_pagePaused); if (!down && haveHud) hud.tabSetHeld(false); if (g_tabCb) g_tabCb(down); } }   // a Tab tapped between two looks (edge 3 = down then up) still shows the board for a moment; embedded: the page owns the information data, ask it
+    if (host && g_input.tabEdge) { const int edge = g_input.tabEdge; g_input.tabEdge = 0; for (int step = 0, steps = edge == 3 ? 2 : 1; step < steps; ++step) { const bool down = edge == 3 ? step == 0 : edge == 1; tabHeld = down; nc::logf("Tab %s", down ? "down" : "up"); if (!down && haveHud) hud.tabSetHeld(false); if (g_tabCb) g_tabCb(down); } }   // a Tab tapped between two looks (edge 3 = down then up) still shows the board for a moment; embedded: the page owns the information data, ask it
     if (g_boardDirty.exchange(false)) { std::string j; { std::lock_guard<std::mutex> g(g_boardMu); j = g_boardJson; } if (haveHud) { hud.tabSetJson(j, host && tabHeld); if (host && !tabHeld) hud.tabSetHeld(false); } }   // the page's JSON goes straight to the core; a late "held" after Tab-up stays hidden
     markStep(__LINE__);
     if (g_settingsDirty.exchange(false)) {   // the player's settings from the page (qrazyNativeSettings): look, view, audio, binds
@@ -1841,16 +1859,6 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         if (const nc::J* os = part("ownShadow")) { g_ownShadow[0] = os->num("scaleX", 0); g_ownShadow[1] = os->num("scaleZ", 0); }
         if (const nc::J* cg = part("cgaz")) { g_cgazOn = flag(cg, "on"); g_cgazY = cg->num("ypos", -1); }
         if (ho) if (const nc::J* tr = ho->get("showTriggers")) if (tr->t == nc::J::Bool) { if (tr->b != g_showTriggers) nc::logf("settings from the page: trigger overlay %s", tr->b ? "on" : "off"); g_showTriggers = tr->b; if (haveWorld) world.showTriggerOverlay(optShowTriggers || g_showTriggers); }
-        if (haveHud) if (const nc::J* b = r.get("binds")) if (b->t == nc::J::Obj) {   // the page's "Unpause with "P" key" line (main.js updatePausedNotice, bindings.js keyName)
-          std::string hint = "Unpause with \"/pause\"";
-          for (const auto& bd : b->o) if (bd.first == "softPause" && bd.second.t == nc::J::Arr && !bd.second.a.empty() && bd.second.a[0].t == nc::J::Str) {
-            std::string k = bd.second.a[0].s; auto rep = [&](const char* from, const char* to) { size_t p = k.find(from); if (p != std::string::npos) k.replace(p, strlen(from), to); };
-            if (k.rfind("Key", 0) == 0) k.erase(0, 3); else if (k.rfind("Digit", 0) == 0) k.erase(0, 5);
-            if (k == "Mouse0") k = "Mouse 1"; else if (k == "Mouse2") k = "Mouse 2"; else if (k == "Mouse1") k = "Mouse 3";
-            rep("Control", "Ctrl "); rep("Arrow", "Arrow "); rep("WheelUp", "Wheel \xE2\x86\x91"); rep("WheelDown", "Wheel \xE2\x86\x93");
-            hint = "Unpause with \"" + k + "\" key"; break; }
-          hud.setPausedHint(hint);
-        }
         peerOptions(followN); applyValues();
         nc::logf("settings from the page applied");
       } else nc::logf("settings from the page unreadable");
@@ -1859,7 +1867,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     applyPageHud();
     { static int64_t tfLast = 0; const int64_t tn = nc::qpcNow(); const double tdt = tfLast ? (double)(tn - tfLast) * 1000.0 / (double)nc::qpcFrequency() : 0.0; tfLast = tn;
       const uint32_t tb = nc::tf::state(); nc::tf::frame(tdt); textSync(tb); chatOpen = (nc::tf::state() & (TF_STATE_CHAT | TF_STATE_TEAM)) != 0; consoleOpen = (nc::tf::state() & TF_STATE_CONSOLE) != 0; }   // queued characters / IME text, the drag tick, the field's events
-    g_input.paused = optSim && g_pagePaused;
+
     { const bool tp = g_input.typing.load(), free = g_input.mouseFree(); static bool prevFree = false; if (free != prevFree) { prevFree = free; syncCapture(); nc::logf("mouse %s (typing %d [chat %d, console %d], page cursor flag %d, captured %d)", free ? "free" : "taken", (int)tp, (int)chatOpen, (int)consoleOpen, (int)g_input.cursor.load(), (int)g_input.captured()); }   // a text box open: the mouse is free; closed: the view takes it back
       if (tp) g_input.typingRepeat(nc::qpcNow() * 1000000 / nc::qpcFrequency()); }
     markStep(__LINE__);
@@ -1886,7 +1894,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         pump();
         split.setActive(false);
         if (sharedMatch) {
-          split.setPause(QC_MATCH_MENU | (g_pagePaused ? QC_MATCH_HOLD : 0));
+          split.setPause(QC_MATCH_MENU);
           nc::matchOp(QC_MATCH_CLOCK, nc::inputSeconds(nc::qpcNow()));
         }
         viewService();
@@ -1999,7 +2007,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       for (const PageMessage& message : ops) {
         const std::string& opJson = message.json;
         nc::J j; if (!nc::parseJson(opJson, j) || j.t != nc::J::Obj) continue; const std::string op = j.str("op"); if (reportOp(j, op)) continue; nc::logf("op %s: %.80s", op.c_str(), opJson.c_str()); 
-        if (op == "respawn") restartSim("respawn (page)");
+        if (op == "menu") { if (host && !g_input.menuRequested) { g_input.menuRequested = true; g_input.quitRequested = true; } }   // the page asks for the Esc menu: exactly the Esc key
+        else if (op == "respawn") restartSim("respawn (page)");
         else if (op == "cmd") {   // a command that acts on the game: the core decides everything, the answer goes back to the page
           double in[16] = {}; if (const nc::J* a = j.get("in")) if (a->t == nc::J::Arr) for (size_t i = 0; i < 16 && i < a->a.size(); ++i) in[i] = a->a[i].n;
           const int cmd = (int)j.num("cmd", -1);
@@ -2111,7 +2120,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       for (size_t i = 0; i < actions.size(); ++i) {
         const QcAction& action = actions[i];
         const std::string_view name = qc_ses_action_name(int(action.action));
-        if (name.empty() || (g_pagePaused && name != "softPause" && name != "menu" && !(sharedMatch && name == "restart"))) continue;
+        if (name.empty() || false) continue;   // a /pause hold still opens the chat / team chat / console boxes
         if (name == "restart") {
           if (followN <= 0) restartSim("respawn (key)", true);
           else if (g_simOut) {   // spectator POV: the page owns the follow, so it leaves for free fly (jump) and then does its own restart (spawn, practice aids off)
@@ -2160,21 +2169,21 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       g_input.pollFocus();
       if (sharedMatch) {
         split.setPause((g_input.menuRequested ? QC_MATCH_MENU : 0) |
-                       (g_pagePaused ? QC_MATCH_HOLD : 0) |
+
                        (g_input.typing.load() ? QC_MATCH_BOX : 0));
         nc::matchOp(QC_MATCH_CLOCK, nc::inputSeconds(nc::qpcNow()));
       }
       const bool active = g_input.focused() && !g_input.menuRequested &&
-        (sharedMatch || (!g_pagePaused && (haveNet || !g_input.typing.load())));
+        (sharedMatch || (haveNet || !g_input.typing.load()));
       nc::statPlaying.store(active, std::memory_order_relaxed);
       split.setActive(active);
-      soundMute(!g_input.menuRequested && !g_pagePaused);
+      soundMute(!g_input.menuRequested);
       if (captureAttack && frames == 5) g_input.testHold(captureAttack);
       if (newSnapshot) {
         newSnapshot = false;
         const int64_t ran = view.sim_tick - ticksRun;
         ticksRun = view.sim_tick;
-        if (ran > 0 && awaitingMovement && active && !g_pagePaused && !g_input.typing.load() && followN < 0 &&
+        if (ran > 0 && awaitingMovement && active && !g_input.typing.load() && followN < 0 &&
             !(view.flags & QC_VIEW_FROZEN) && (qc_view_held_mask() & 15)) {
           markLoad("first-active-tick-with-direction-held");
           awaitingMovement = false;
@@ -2330,7 +2339,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         matchChat.join(sessionHud, joined);
         hud.setChat(joined);
       }
-      hud.setChatHistory(sessionHud.chatView == QC_HUD_CHAT_HISTORY || (host && tabHeld));   // Tab held: the history view
+      hud.setChatHistory(sessionHud.chatView == QC_HUD_CHAT_HISTORY);   // Tab held: the history view
     }
     const int held = !optSim ? -1 : following ? followPose.weapon :
       gunState.weaponInHand > 0 ? gunState.weaponInHand : sim.weaponHeld();
@@ -2427,7 +2436,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       } else cam = nc::makeCamera(eye, yaw0 + (optOrbit ? t * 20.0 : 0.0), pitch, (double)sc.w / sc.h, fov, world.farPlane());
       if (optSim) {
         if (haveHud && !sharedMatch) {
-          const bool showHistory = chatHistory || (camera.inputFlags & 1u) || (host && tabHeld);   // Tab held shows the history too
+          const bool showHistory = chatHistory || (camera.inputFlags & 1u);   // Tab held shows the history too
           const size_t shownMax = showHistory && !chatOpen ? 14 : 6;
           size_t first = chatLog.size() > shownMax ? chatLog.size() - shownMax : 0;
           if (!showHistory) {
@@ -2468,7 +2477,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
             slickBelow = qc_dry_slick_below(feet) == 1;
             slickCheckAt = ta + 0.1;
           }
-          hud.setLive(g_input.pitch * 180.0 / M_PI, slickBelow, hudKeys, g_pagePaused, sim.liquid());
+          hud.setLive(g_input.pitch * 180.0 / M_PI, slickBelow, hudKeys, sim.liquid());
           if (traceFollowHud && followN > 0) {
             const int hasTemplate = hud.hasInputCmdsTemplate();
             if (coreKeys != tracedCoreKeys || int(hudKeys) != tracedHudKeys || hasTemplate != tracedTemplate) {
@@ -2556,6 +2565,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
                                         : followN < 0 && (heldMask & (1u << 7));
           const auto it = gunHandle.find(held);
           world.placeViewGun(it == gunHandle.end() ? -1 : it->second, camera.gun);
+          world.setViewGunLook(followN == 0 ? 0 : g_set->drawGun);
           if (following) {   // every weapon: each new shot of the followed player plays the gun's fire animation (their shots are not our sim events)
             const int key = followN * 64 + held;
             const double shot = followPose.reserved[0];
@@ -2573,6 +2583,9 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         world.record(cb, target.fb, target.rw, target.rh, cam, t, poseBytes.data(), nPoses, target.usePost || target.useAa ? nullptr : overlay);
       }
       else world.record(cb, target.fb, target.rw, target.rh, cam, t);
+#if !defined(NC_WINDOWS)
+      writeWorldReport();
+#endif
       endScene(target, *g_set, idx, overlay);
     } else {
       const float k = optRunway ? 0.12f : 0.15f + 0.1f * (float)((frames / 30) & 1);   // no world: a steady dark colour for the runway (not drawn yet), the diagnostic flash otherwise

@@ -124,6 +124,8 @@ class World {
   void viewGunEmptied(int handle);   // the trigger pulled with no ammo
   // Each frame: which weapon node is held (-1 none) and the rig numbers for rc_viewgun_place (cg_drawGun, cg_gunX/Y/Z, the walk bob scale, the switch drop 0..1, the bob 0..1, the recoil 0..1).
   void placeViewGun(int heldHandle, const double* p);
+  // Each frame with cg_drawGun: the core's view weapon look (rc_viewgun_look). Nothing with a core without it.
+  void setViewGunLook(double drawGun);
   void setGunGlow(uint32_t mask, double time);   // the view weapons' powerup bands: 1 quad, 2 battle suit, 4 haste
   // A flat text board facing -z at (0, yCentre, z), 2 halfW x 2 halfH, textured with an RGBA bitmap, unlit and transparent (the runway's START / FINISH / checkpoint boards). Needs the objects-only scene.
   int addBoard(const uint8_t* rgba, int w, int h, double z, double yCentre, double halfW, double halfH, double yaw);

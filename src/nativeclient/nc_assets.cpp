@@ -118,6 +118,13 @@ std::vector<std::string> FileSource::listArchives() const {
   return out;
 }
 
+std::vector<std::string> FileSource::listArchiveEntries(int archive) const {
+  std::vector<std::string> out;
+  if (archive < 0 || (size_t)archive >= zips_.size()) return out;
+  for (const auto& entry : zips_[(size_t)archive]->entries) out.push_back(entry.first);
+  return out;
+}
+
 std::vector<std::string> FileSource::funnyClips(const std::string& clip) const {
   const std::string prefix = "sound/funny-sounds-", wanted = normName(clip);
   std::vector<std::string> out;

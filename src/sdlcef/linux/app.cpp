@@ -35,6 +35,9 @@
 #include "../demo_download.h"
 #include "../freeze_log.h"
 #include "include/cef_dialog_handler.h"
+#ifdef NC_PRIVATE_ROOM
+#include "include/cef_jsdialog_handler.h"
+#endif
 #include "include/cef_context_menu_handler.h"
 #include "desktop_worker.h"
 #include "server_retry.h"
@@ -52,6 +55,7 @@
 #include "menu_presenter.h"
 #ifdef QRAZY_NATIVE_VULKAN
 #include "native_view.h"
+#include "loopback_page.h"
 #ifdef QRAZY_NATIVE_VULKAN
 #include "nc_splitstats.h"
 #endif
@@ -70,7 +74,7 @@ bool Localhost() {
   auto line = CefCommandLine::GetGlobalCommandLine();
   return line && line->HasSwitch("qrazy-localhost");
 }
-const char* Origin() { return Localhost() ? "http://localhost:5173/" : "https://qrazy-game.onrender.com/"; }
+const char* Origin() { return Localhost() ? "https://qrazy.localhost:5173/" : "https://qrazy-game.onrender.com/"; }
 const char* ProfileName() { return Localhost() ? "profile-sdlcef-linux-dev" : "profile-sdlcef-linux"; }
 SDL_Window* window = nullptr;
 MenuPresenter menu_presenter; /* draws the menu into the window whenever no match does */
@@ -169,7 +173,7 @@ bool Trusted(const CefString& url) {
   if (!CefParseURL(url, parts) || !CefString(&parts.username).empty() ||
       !CefString(&parts.password).empty()) return false;
   if (Localhost())
-    return CefString(&parts.scheme) == "http" && CefString(&parts.host) == "localhost" &&
+    return CefString(&parts.scheme) == "https" && CefString(&parts.host) == "qrazy.localhost" &&
       CefString(&parts.port) == "5173";
   return CefString(&parts.scheme) == "https" &&
     CefString(&parts.host) == "qrazy-game.onrender.com" &&
@@ -282,6 +286,10 @@ class App final : public CefApp, public CefRenderProcessHandler, public CefBrows
     // Deliberately no user-controlled switches in the browser process launch path.
     // Extensions are outside this game's trust boundary, including distro auto-installed ones.
     line->AppendSwitch("disable-extensions");
+    if (process_type.empty() && localhost_launch) {
+      line->AppendSwitchWithValue("host-resolver-rules", "MAP qrazy.localhost 127.0.0.1");
+      line->AppendSwitch("no-proxy-server");
+    }
     line->AppendSwitchWithValue("ozone-platform", "wayland");
     // Select in the browser after SDL identifies the driver. GPU children must
     // retain the inherited selection rather than overwrite it with their default.
@@ -327,6 +335,10 @@ class App final : public CefApp, public CefRenderProcessHandler, public CefBrows
     if (replay_track_browsers_.count(browser->GetIdentifier()))
       context->GetGlobal()->SetValue("qrazyNativeReplayTracks", CefV8Value::CreateBool(true), V8_PROPERTY_ATTRIBUTE_READONLY);
     context->GetGlobal()->SetValue("qrazyNativeSplit", CefV8Value::CreateBool(true), V8_PROPERTY_ATTRIBUTE_READONLY);
+#ifdef NC_PRIVATE_ROOM
+    if (Localhost())
+      context->GetGlobal()->SetValue("qrazyPrivateRoomVersion", CefV8Value::CreateInt(1), V8_PROPERTY_ATTRIBUTE_READONLY);
+#endif
     context->GetGlobal()->SetValue("qrazyNativeHubVersion", CefV8Value::CreateInt(1), V8_PROPERTY_ATTRIBUTE_READONLY);
 #endif
     auto native = CefV8Value::CreateFunction("qrazyNative", new Native);
@@ -444,7 +456,11 @@ class SteamClaim final : public CefURLRequestClient {
   static inline std::string current_;
   IMPLEMENT_REFCOUNTING(SteamClaim);
 };
-class Client final : public DesktopPolicy::RecoveryState, public CefClient, public CefRenderHandler, public CefLifeSpanHandler,
+class Client final :
+#ifdef NC_PRIVATE_ROOM
+                     public CefJSDialogHandler,
+#endif
+                     public DesktopPolicy::RecoveryState, public CefClient, public CefRenderHandler, public CefLifeSpanHandler,
                      public CefRequestHandler, public CefDisplayHandler, public CefLoadHandler, public CefDownloadHandler, public CefDialogHandler,public CefPermissionHandler,public CefContextMenuHandler {
  public:
   CefRefPtr<CefBrowser> browser;
@@ -482,6 +498,30 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     if(requested!=CEF_PERMISSION_TYPE_MULTIPLE_DOWNLOADS||closing||!value||!Trusted(origin)||!Trusted(value->GetMainFrame()->GetURL()))return false;
     callback->Continue(CEF_PERMISSION_RESULT_ACCEPT);return true;
   }
+#ifdef NC_PRIVATE_ROOM
+  // Windowless CEF cancels its default dialogs. Keep the fixture's consent
+  // synchronous and fail closed on dismissal or a missing dialog backend.
+  CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override { return this; }
+  bool OnJSDialog(CefRefPtr<CefBrowser> value, const CefString& origin, JSDialogType type,
+                  const CefString& message, const CefString&, CefRefPtr<CefJSDialogCallback> callback,
+                  bool& suppress) override {
+    if (type != JSDIALOGTYPE_CONFIRM || closing || !value || !window || !Localhost() ||
+        !Trusted(origin) || !Trusted(value->GetMainFrame()->GetURL())) return false;
+    const auto text = message.ToString();
+    if (text.rfind("Community server \xC2\xB7 room.fixture.test\n", 0) != 0 ||
+        text.size() > 1024 || text.find('\0') != std::string::npos) return false;
+    const SDL_MessageBoxButtonData buttons[] = {
+      {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 0, "Cancel"},
+      {0, 1, "Join"}
+    };
+    const SDL_MessageBoxData dialog{SDL_MESSAGEBOX_INFORMATION, window, "Community server privacy",
+                                    text.c_str(), 2, buttons, nullptr};
+    int choice = 0;
+    const bool shown = SDL_ShowMessageBox(&dialog, &choice);
+    callback->Continue(shown && choice == 1, CefString());
+    return true;
+  }
+#endif
   CefRefPtr<CefDialogHandler> GetDialogHandler() override { return this; }
   bool CanDownload(CefRefPtr<CefBrowser> value,const CefString& url,const CefString& method) override {return !closing && value && Trusted(value->GetMainFrame()->GetURL()) && method=="GET" && DemoDownload::TrustedBlob(url.ToString(),Origin());}
   bool OnBeforeDownload(CefRefPtr<CefBrowser> value,CefRefPtr<CefDownloadItem> item,const CefString& name,CefRefPtr<CefBeforeDownloadCallback> callback) override {if(!closing && !dialog_active && value && Trusted(value->GetMainFrame()->GetURL()) && DemoDownload::TrustedBlob(item->GetOriginalUrl().ToString(),Origin()) && DemoDownload::ExportName(name.ToString())) {Release("export-save");DemoDownload::Save(window,name.ToString(),callback);}return true;}
@@ -640,6 +680,16 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
   CefRefPtr<CefRenderHandler> GetRenderHandler() override { return this; }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
+#ifdef QRAZY_NATIVE_VULKAN
+  CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(
+      CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request,
+      bool navigation, bool download, const CefString&, bool& disableDefault) override {
+    if (!localhost_launch || !navigation || download || !frame || !frame->IsMain() ||
+        request->GetMethod() != "GET" || request->GetURL() != nc::privateServer::home) return nullptr;
+    disableDefault = true;
+    return new PrivatePage::Handler;
+  }
+#endif
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
   // Website console payloads can contain user data. Keep them out of native
   // production diagnostics; loading/rendering failures have separate handlers.
@@ -718,7 +768,6 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
   void Release(const char* reason) {
     // Must be safe even if SDL's compositor constraint disappeared first.
     if (!MatchShown()) SDL_SetWindowRelativeMouseMode(window, false);
-    if(!hidden_check&&!SDL_ScreenSaverEnabled()&&!SDL_EnableScreenSaver())std::fprintf(stderr,"QRAZY native idle inhibition release failed: %s\n",SDL_GetError());
     if (!captured) return;
     captured = false; ++generation;
     if(!hidden_check&&PageFocused())SDL_StartTextInput(window);
@@ -867,7 +916,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
       if (operation < 0 || operation >= static_cast<int>(std::size(QrazyLinuxNative::bindings)) ||
           args->GetString(1).length() > QrazyLinuxNative::bindings[operation].limit) return true;
       if (SlowCall::On()) call.detail = "native op " + std::to_string(operation);
-      native_view.Message(window, frame, prototype_profile, operation, args->GetString(1).ToString(), pacing.vsync, pacing.max_fps);
+      native_view.Message(window, frame, prototype_profile, operation, args->GetString(1).ToString(), pacing.vsync, pacing.max_fps, Localhost());
       if (native_view.Shown() && captured) Release("native-match");
       return true;
     }
@@ -969,7 +1018,7 @@ class Client final : public DesktopPolicy::RecoveryState, public CefClient, publ
     else if (op == "capture") {
       bool ok = !hidden_check && !closing && !recovering && !loading && !dialog_active && PageFocused() && SDL_GetMouseFocus() == window && SDL_SetWindowRelativeMouseMode(window, true);
       captured = ok;
-      if(ok){SDL_StopTextInput(window);if(!SDL_DisableScreenSaver())std::fprintf(stderr,"QRAZY native idle inhibition request failed: %s\n",SDL_GetError());}
+      if(ok)SDL_StopTextInput(window);
       result->SetBool("ok", ok); result->SetInt("generation", ++generation);
       std::fprintf(stderr, "QRAZY capture-request accepted=%d%s\n", ok, ok ? " (compositor acknowledgement not exposed by SDL)" : SDL_GetError());
     } else if (op == "quit") { Release("quit"); closing = true; browser->GetHost()->CloseBrowser(true); }
@@ -1318,11 +1367,11 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
         RateForRefresh(std::numeric_limits<double>::quiet_NaN())) return 24;
     std::vector<const char*> good, bad;
     if (Localhost()) {
-      good={Origin(),"http://localhost:5173/path?query=1"};
-      bad={"https://qrazy-game.onrender.com/","http://localhost/","http://localhost:5174/","http://localhost.evil.example:5173/","http://user@localhost:5173/","http://127.0.0.1:5173/"};
+      good={Origin(),"https://qrazy.localhost:5173/path?query=1"};
+      bad={"http://localhost:5173/","https://qrazy.localhost:5174/","https://qrazy-game.onrender.com/","http://localhost/","http://localhost:5174/","http://localhost.evil.example:5173/","http://user@localhost:5173/","http://127.0.0.1:5173/"};
     } else {
       good={Origin(),"https://qrazy-game.onrender.com/path?query=1","https://qrazy-game.onrender.com:443/"};
-      bad={"http://qrazy-game.onrender.com/","https://qrazy-game.onrender.com.evil.example/","https://evil.example/?q=https://qrazy-game.onrender.com/","https://user@qrazy-game.onrender.com/","https://qrazy-game.onrender.com:444/","blob:https://qrazy-game.onrender.com/test","http://localhost:5173/","file:///tmp/test.html","https://qrazy-game.onrender.com./"};
+      bad={"http://qrazy-game.onrender.com/","https://qrazy-game.onrender.com.evil.example/","https://evil.example/?q=https://qrazy-game.onrender.com/","https://user@qrazy-game.onrender.com/","https://qrazy-game.onrender.com:444/","blob:https://qrazy-game.onrender.com/test","https://qrazy.localhost:5173/","file:///tmp/test.html","https://qrazy-game.onrender.com./"};
     }
     for(auto url:good) if(!Trusted(url)) return 20;
     for(auto url:bad) if(Trusted(url)) return 21;
@@ -1332,6 +1381,26 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
     if (std::string(argv[i]) == "--background-check") hidden_check = true;
     else if (std::string(argv[i]) == "--localhost") continue;
     else { std::fprintf(stderr, "QRAZY unknown browser-process argument rejected: %s\n", argv[i]); return 3; }
+  }
+  if (localhost_launch) {
+#ifdef QRAZY_NATIVE_VULKAN
+    if (!nc::privateServer::identity().ready()) {
+      std::fprintf(stderr, "QRAZY private server identity unavailable\n");
+      return 4;
+    }
+    const auto home = std::filesystem::path(getenv("HOME"))/".config/qrazy/private-v1/browser";
+    const auto data = home/".local/share";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(data/"pki/nssdb/cert9.db", ec) ||
+        setenv("HOME", home.c_str(), 1) || setenv("XDG_DATA_HOME", data.c_str(), 1) ||
+        setenv("XDG_CONFIG_HOME", (home/".config").c_str(), 1) ||
+        setenv("XDG_CACHE_HOME", (home/".cache").c_str(), 1)) {
+      std::fprintf(stderr, "QRAZY isolated private browser profile unavailable\n");
+      return 4;
+    }
+#else
+    return 4;
+#endif
   }
   auto profile_root=executable;
   const char* version=getenv("QRAZY_INSTALLED_VERSION");
@@ -1352,7 +1421,7 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
 #ifdef QRAZY_NATIVE_VULKAN
   struct CoreUpdateWait { ~CoreUpdateWait() { tc_core_wait(); } } core_update_wait;
   const bool core_staging = Localhost();
-  tc_core_prepare((prototype_profile/"core-updates-v11").string().c_str(), !hidden_check, core_staging);
+  tc_core_prepare((prototype_profile/(core_staging ? "core-private-v1" : "core-updates-v11")).string().c_str(), !hidden_check, core_staging);
   if (!tc_prepare_core()) {
     char reason[512] = "Verified native core unavailable";
     tc_take_error(reason, sizeof(reason));
@@ -1478,6 +1547,11 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
         auto data=Dict();data->SetString("type","inspect");client->Send(data);inspected=true;
       }
       if (hidden_check && std::chrono::steady_clock::now() > end) closing = true;
+      if (!hidden_check) { // no screen sleep while the game window is active
+        static bool awake = false;
+        const bool want = (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) && !(SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED);
+        if (want != awake) { awake = want; if (want) { if (!SDL_DisableScreenSaver()) std::fprintf(stderr, "QRAZY idle inhibition request failed: %s\n", SDL_GetError()); } else SDL_EnableScreenSaver(); }
+      }
       SDL_Event event;
       while (SDL_PollEvent(&event)) {
         if (hidden_check) continue; // Never act on input, focus or cursor during background checks.

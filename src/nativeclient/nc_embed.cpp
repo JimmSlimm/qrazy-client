@@ -95,6 +95,7 @@ static std::atomic<int> g_backgroundFrameCap{0};
 void tc_start(NativeWindow hwnd, const char* cmdline) {
   nc::g_throwOnFatal = true; appClearOps(); appTakeStarted(); { std::lock_guard<std::mutex> g(g_errMu); g_error.clear(); g_errorCode.clear(); }
   if (!tc_prepare_core()) return;
+  if (getenv("QRAZY_WORLD_REPORT")) appSetProgramDir(moduleDir());   // dev action: F10 writes world-report.txt next to the program
   { const std::string dir = moduleDir() + "/native-assets"; FILE* f = fopen((dir + "/hud/hud-quads.table.bin").c_str(), "rb"); if (f) { fclose(f); appSetAssetsDir(dir); } }   // shipped next to the program; absent in a dev tree: the dev paths apply
   std::vector<std::string> args; args.push_back("qrazy"); std::string cur; bool inq = false, any = false;
   for (const char* p = cmdline;; ++p) {

@@ -650,6 +650,9 @@ void World::warmPipelines() { ResourceScope own(&m->owned);
         w.pipelineFor((uint32_t)(part.prog < 0 ? model.prog : part.prog), state);
     }
   }
+  if (w.obj && w.obj->ghostClass >= 0 && w.obj->ghostProg >= 0) {   // the view weapon look's pipeline: compiled with the others, not on the first frame it shows
+    if (const auto* materialState = rc_scene_material_state(w.obj->ghostClass)) { ObjectState state; memcpy(&state, materialState, sizeof state); w.pipelineFor((uint32_t)w.obj->ghostProg, state); }
+  }
   lap("object-pipelines");
   Camera cam{};
   cam.view[0] = cam.view[5] = cam.view[10] = cam.view[15] = 1;
@@ -777,7 +780,8 @@ bool World::load(const Context& ctx, const FileSource& fsrc, const std::string& 
     if (!fsrc.readShaderSources(selectedArchive, shaderSources)) {
       logf("could not read the map's shader scripts"); return false;
     }
-    for (const std::string& name : fsrc.listArchives()) {
+    // Like the browser: only the entry names of the map's own pk3 (the one holding the BSP), never other packs or the filesystem.
+    for (const std::string& name : fsrc.listArchiveEntries(selectedArchive)) {
       // The core's file index expects lowercase paths, like the browser's archive index.
       const std::string key = lower(name);
       files.insert(files.end(), key.begin(), key.end());
@@ -975,6 +979,15 @@ static void recordObject(World::Impl& w, VkCommandBuffer cb, ObjectBindings& bin
   const int h = bindings.ids[e.index] - 100;
   if (!w.obj || h < 0 || h >= (int)w.obj->modelOfObjectId.size() || w.obj->modelOfObjectId[h] < 0) { ++objSkipped; return; }
   const ObjModel& om = w.obj->models[w.obj->modelOfObjectId[h]];
+  if (w.obj->ghostOn && passSlot == GUN_SLOT && om.ghostVb.buf && w.obj->ghostProg >= 0) {   // the view weapon look override (rc_viewgun_look): every object of the pass with the core's material, all parts in one draw
+    if (bindings.index != om.ib.buf) { bindings.index = om.ib.buf; vkCmdBindIndexBuffer(cb, bindings.index, 0, VK_INDEX_TYPE_UINT32); }
+    if (s.flags & rc::os::OS_POLYGON_OFFSET) vkCmdSetDepthBias(cb, (float)s.polygonUnits, 0.f, (float)s.polygonFactor);
+    const Prog& G = w.progs[w.obj->ghostProg]; const VkDeviceSize zero = 0; const uint32_t dyn = drawSlot * DRAW_STRIDE;
+    if (bindings.vertex != om.ghostVb.buf) { bindings.vertex = om.ghostVb.buf; vkCmdBindVertexBuffers(cb, 0, 1, &bindings.vertex, &zero); }
+    const VkPipeline pipeline = w.pipelineFor((uint32_t)w.obj->ghostProg, s); if (bindings.pipeline != pipeline) { bindings.pipeline = pipeline; vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline); }
+    const VkDescriptorSet sets[] = {w.set0[passSlot], w.set1, w.obj->ghostSet}; vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, G.layout, 0, 3, sets, 1, &dyn);
+    vkCmdDrawIndexed(cb, om.ghostCount, 1, 0, 0, 0); ++w.st.objectDraws; return;
+  }
   if (bindings.index != om.ib.buf) {
     bindings.index = om.ib.buf;
     vkCmdBindIndexBuffer(cb, bindings.index, 0, VK_INDEX_TYPE_UINT32);
@@ -1421,6 +1434,16 @@ void World::hookOrigin(const CameraIn& cam, const double* gunPose, double out[3]
   double* b = rc_hook_origin_buffer(); invertRigid(cam.view, b);   // the camera's world matrix
   rc_hook_origin_rig(gunPose); for (int k = 0; k < 3; ++k) out[k] = b[32 + k];
 }
+// Each frame, with the settings' cg_drawGun: the core's look for it (cached by value, it only changes with the setting). Override on: every view weapon object switches to the look's class and colour / opacity; off: back to its own.
+void World::setViewGunLook(double drawGun) { ResourceScope own(&m->owned);
+  Impl& w = *m; if (!w.obj || w.obj->ghostClass < 0 || w.obj->ghostProg < 0) return; auto& o = *w.obj; if (drawGun == o.ghostLookFor) return; o.ghostLookFor = drawGun;
+  const double* look = viewGunLook(drawGun); const bool on = look && look[0] != 0;
+  if (on) { memcpy(o.ghostLook, look, sizeof o.ghostLook);
+    if (o.ghostDiffuse) for (int k = 0; k < 3; ++k) o.ghostDiffuse[k] = (float)look[2 + k];
+    if (o.ghostOpacity) *o.ghostOpacity = (float)look[5];
+    if (look[1] != 1) logf("view weapon look: shading %g is not lambert; drawn lambert", look[1]); }
+  if (on != o.ghostOn) { o.ghostOn = on; int32_t* material = (int32_t*)rc_scene_array(A_MATERIAL); for (const auto& [node, orig] : o.gunNodes) material[node] = on ? o.ghostClass : orig; }
+}
 void World::placeViewGun(int heldHandle, const double* p) { ResourceScope own(&m->owned);
   Impl& w = *m; if (!w.obj) return; const bool visible = p[0] != 0 && heldHandle >= 0;
   double q[4]; eulerXYZToQuat(p[4], p[5], p[6], q); w.gunShown = visible;
@@ -1501,6 +1524,28 @@ void World::record(VkCommandBuffer cb, VkFramebuffer mainFb, int sw, int sh, con
   const uint8_t* corePoses = nullptr; if (poses && nPoses > 0) { uint8_t* p = (uint8_t*)rc_alloc(nPoses * 64); memcpy(p, poses, (size_t)nPoses * 64); corePoses = p; rc_plan_poses(corePoses, nPoses); }
   const int nPass = rc_plan_run(nullptr, nullptr); w.st.passes = nPass; if (nPass < 0) fatal("rc_plan_run -> %d", nPass);
   const PlanPass* passes = (const PlanPass*)rc_plan_passes(); const uint8_t* drawn = rc_plan_drawn();
+  static const bool visDiag = getenv("QRAZY_NC_VISDIAG") != nullptr;
+  if (visDiag) {   // diagnostic: per pass cluster + visible instance count, about once a second
+    static int frameNo = 0;
+    if (++frameNo % 60 == 1) {
+      const int nInst = rc_world_instance_count(); const uint8_t* vis = rc_plan_vis();
+      logf("visdiag: cam %.3f %.3f %.3f rc_point_cluster=%d farZ=%.0f nearZ=%.2f instances=%d passes=%d", cam.pos[0], cam.pos[1], cam.pos[2], rc_point_cluster(cam.pos[0], cam.pos[1], cam.pos[2]), cam.farZ, cam.nearZ, nInst, nPass);
+      if (const char* pr = getenv("QRAZY_NC_PROBE")) { double px, py, pz; if (sscanf(pr, "%lf %lf %lf", &px, &py, &pz) == 3) {   // a point the user sees but should not: its cluster, whether the core says it is visible from the camera's, and the PVS cluster list
+        const int pc = rc_point_cluster(px, py, pz), cc = rc_point_cluster(cam.pos[0], cam.pos[1], cam.pos[2]);
+        logf("visdiag: probe %.1f %.1f %.1f cluster %d, camera cluster %d, rc_cluster_visible(camera->probe) = %d, (probe->camera) = %d, clusters %d", px, py, pz, pc, cc, pc >= 0 ? rc_cluster_visible(cc, pc) : -9, pc >= 0 ? rc_cluster_visible(pc, cc) : -9, rc_vis_clusters());
+        { const float* vb = (const float*)w.vbuf.ptr; const uint32_t* ib = (const uint32_t*)w.ibuf.ptr; const Grabbed& L0 = w.lists[0]; double best = 1e30; size_t bk = 0; unsigned bmat = 0, bbatch = 0, bidx = 0; float mn[3] = {1e30f,1e30f,1e30f}, mx[3] = {-1e30f,-1e30f,-1e30f};
+          for (size_t k = 0; k < L0.ent.size(); ++k) { const auto& e = L0.ent[k]; if (e.kind != 0) continue; const auto& dd = L0.draws[e.index]; const auto& bt = w.batches[dd.bufferId];
+            for (uint32_t t = 0; t < dd.indexCount; ++t) { const uint32_t vi = (uint32_t)bt.vertexOffset + ib[bt.firstIndex + dd.firstIndex + t]; const float* v = vb + (size_t)vi * 14; const double d = std::hypot(v[0] - px, v[1] - py, v[2] - pz); if (d < best) { best = d; bk = k; bmat = dd.materialId; bbatch = dd.bufferId; bidx = dd.indexCount; } } }
+          logf("visdiag: probe nearest drawn vertex %.1f units away: draw %zu mat %u batch %u tris %u", best, bk, bmat, bbatch, bidx / 3); (void)mn; (void)mx;
+          for (size_t k = 0; k < L0.ent.size(); ++k) { const auto& e = L0.ent[k]; if (e.kind != 0) continue; const auto& dd = L0.draws[e.index]; const auto& bt = w.batches[dd.bufferId]; float lo[3] = {1e30f,1e30f,1e30f}, hi[3] = {-1e30f,-1e30f,-1e30f};
+            for (uint32_t t = 0; t < dd.indexCount; ++t) { const float* v = vb + ((size_t)bt.vertexOffset + ib[bt.firstIndex + dd.firstIndex + t]) * 14; for (int a = 0; a < 3; ++a) { lo[a] = std::min(lo[a], v[a]); hi[a] = std::max(hi[a], v[a]); } }
+            const bool in = px >= lo[0] - 8 && px <= hi[0] + 8 && py >= lo[1] - 8 && py <= hi[1] + 8 && pz >= lo[2] - 8 && pz <= hi[2] + 8;
+            if (in || k == 31) logf("visdiag: probe draw %zu mat %u batch %u instance %d tris %u box %.0f %.0f %.0f .. %.0f %.0f %.0f %s", k, (unsigned)dd.materialId, (unsigned)dd.bufferId, rc_world_batch_instance((int)dd.bufferId), (unsigned)dd.indexCount / 3, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], in ? "CONTAINS PROBE" : ""); } }
+        } }
+      for (int i = 0; i < nPass; ++i) { int n = 0; if (vis && (passes[i].flags & PF_WORLD)) for (int k = 0; k < nInst; ++k) n += vis[passes[i].visOffset + k] != 0;
+        logf("visdiag: pass %d kind %u surface %d flags 0x%x pvsCluster %d skip %d visOffset %u visible %d", i, passes[i].kind, passes[i].surface, passes[i].flags, passes[i].pvsCluster, passes[i].skipInstance, passes[i].visOffset, n); }
+    }
+  }
 
   // ---- every pass's list and draw blocks are written first (the core's buffers are overwritten by the next pass), then all passes are recorded
   auto& pp = w.passes; pp.assign(passes, passes + (w.replayScratch ? std::min(nPass, GUN_SLOT) : nPass));
@@ -1516,6 +1561,7 @@ void World::record(VkCommandBuffer cb, VkFramebuffer mainFb, int sw, int sh, con
     passSwitches(w, slot);
     objPackLights(pp[i].camera.view); memcpy(w.lightBuf.ptr + (size_t)i * LIGHT_SLOT, rc_lights_block(), 480);   // the lit objects' LIGHT block for this pass's view
     drawBase[i] = drawNext;
+    if (visDiag) { static int fn = 0; if (i == 0 && ++fn % 60 == 1) { size_t wd = 0; for (auto& e : lists[i].ent) wd += e.kind == 0; uint64_t idx = 0; for (auto& e : lists[i].ent) if (e.kind == 0) idx += lists[i].draws[e.index].indexCount; logf("visdiag: pass %d draw list entries %zu world draws %zu triangles %llu", i, lists[i].ent.size(), wd, (unsigned long long)(idx / 3));  for (size_t k = 0; k < lists[i].ent.size(); ++k) { const auto& e = lists[i].ent[k]; if (e.kind != 0) continue; const auto& st = lists[i].states[k]; { const auto& dd = lists[i].draws[e.index]; const int inst = rc_world_batch_instance((int)dd.bufferId); const uint8_t* vv = rc_plan_vis(); logf("visdiag: draw %zu batch %u instance %d visible %d tris %u", k, (unsigned)dd.bufferId, inst, inst < 0 ? -1 : (int)(vv[pp[i].visOffset + inst] != 0), (unsigned)dd.indexCount / 3); } logf("visdiag: draw %zu mat %u tris %u depthTest %d write %d func %u flags 0x%x", k, (unsigned)lists[i].draws[e.index].materialId, (unsigned)lists[i].draws[e.index].indexCount / 3, (st.flags & rc::os::OS_DEPTH_TEST) != 0, (st.flags & rc::os::OS_DEPTH_WRITE) != 0, (unsigned)st.depthFunc, (unsigned)st.flags); }} }
     drawNext += (uint32_t)lists[i].ent.size();
   }
   GunPass& gun = w.gun; gun.on = false; prepareGun(w, cam, GUN_SLOT, drawNext, time, gun);

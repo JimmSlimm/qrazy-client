@@ -305,12 +305,13 @@ void Input::hostKey(const SDL_Event& e) {
 // VIEW: what the key does outside the game (the text field, the scoreboard, Esc).
 void Input::viewKey(const ViewEvent& event) {
 #if defined(NC_WINDOWS)
-  const int ESC = 0x01, BACKQUOTE = 0x29;
+  const int ESC = 0x01, BACKQUOTE = 0x29, F10 = 0x44;
 #else
-  const int ESC = SDL_SCANCODE_ESCAPE, BACKQUOTE = SDL_SCANCODE_GRAVE;
+  const int ESC = SDL_SCANCODE_ESCAPE, BACKQUOTE = SDL_SCANCODE_GRAVE, F10 = SDL_SCANCODE_F10;
 #endif
   const int scan = event.scan;
   const bool down = event.down != 0, repeat = event.repeat != 0;
+  if (down && !repeat && scan == F10) worldReportEdge = true;   // dev action: the standalone program writes world-report.txt after the next frame
   { const uint32_t bit = modBitOf(scan); if (bit) modBits_ = down ? (modBits_ | bit) : (modBits_ & ~bit); }
   if (down && !repeat && !modBitOf(scan)) tf::noteKeyDown(scan, charOfKey(scan, modBits_));
   if (down && scan == BACKQUOTE) tf::noteConsoleKey(charOfKey(scan, 0), charOfKey(scan, 0x11));

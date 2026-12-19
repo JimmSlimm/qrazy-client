@@ -774,7 +774,7 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
   void Reply(int id,CefRefPtr<CefDictionaryValue> value){Send(QrazyWindows::ReplyEnvelope(id,value));}
   void Release(const char* reason) {
     if(ToMain([self=CefRefPtr<Client>(this),why=std::string(reason)]{self->Release(why.c_str());}))return;
-    SDL_SetWindowRelativeMouseMode(window,false);SDL_EnableScreenSaver();
+    SDL_SetWindowRelativeMouseMode(window,false);
     if(captured)ClipCursor(nullptr);
     if(!captured)return;captured=false;++generation;
     if(Focused())SDL_StartTextInput(window);
@@ -1045,7 +1045,7 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
       if(!why&&!ok)why="relative-mode-failed";
       if(ok&&!ConfineCapturedCursor()){ok=false;why="cursor-confinement-failed";SDL_SetWindowRelativeMouseMode(window,false);}
       if(why)result->SetString("reason",why);
-      captured=ok;if(ok){SDL_StopTextInput(window);if(!SDL_DisableScreenSaver())std::fprintf(stderr,"PROTOTYPE idle inhibition failed\n");}
+      captured=ok;if(ok)SDL_StopTextInput(window);
       result->SetBool("ok",ok);result->SetInt("generation",++generation);
     }else if(op=="core-state"){
 #ifdef QRAZY_NATIVE_CLIENT
@@ -1313,6 +1313,7 @@ int Run(HINSTANCE instance,void* sandbox) {
         if(!asset_worker.Submit(choice.id,choice.model?"model-read":choice.save?"config-write":"config-read",list))client->Reply(choice.id,QrazyWindows::Error("File worker unavailable or busy"));
       }
       if(std::chrono::steady_clock::now()>=refresh){EnsureNormalPriority();update_display();client->ResizeChild();refresh=std::chrono::steady_clock::now()+std::chrono::seconds(1);}
+      {static bool awake=false;const bool want=Focused()&&!(SDL_GetWindowFlags(window)&SDL_WINDOW_MINIMIZED);if(want!=awake){awake=want;if(want){if(!SDL_DisableScreenSaver())std::fprintf(stderr,"QRAZY idle inhibition request failed: %s\n",SDL_GetError());}else SDL_EnableScreenSaver();}} /* no screen sleep while the game window is active */
       SDL_Event e;auto move_batch=CefListValue::Create(); /* captured-mouse samples from this pass go out as one message */
       while(SDL_PollEvent(&e)) {
         if(e.type==SDL_EVENT_WINDOW_DISPLAY_CHANGED||e.type==SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED||e.type==SDL_EVENT_DISPLAY_ADDED||e.type==SDL_EVENT_DISPLAY_REMOVED)update_display();
@@ -1457,13 +1458,14 @@ int Run(HINSTANCE instance,void* sandbox) {
         {std::vector<std::string> requests;{std::lock_guard<std::mutex> native_lock(native_mutex);requests.swap(native_requests);}
          static std::vector<std::string> held_sim_ops;   /* sim ops (mode, respawn, taint...) the page sent while the menu had the match suspended: applied on resume, in order */
          for(const std::string& request:requests)if(!request.empty()){
-           if(QrazyNativeMatch::HandleHub(request))continue;
+           if(QrazyNativeMatch::HandleHub(request,localhost_mode))continue;
            NativeMatch match;
            const bool parsed = QrazyNativeMatch::ParseNativeMatch(request,[](const std::string& kind,const std::string& key){return asset_worker.PathOf(kind,key);},nativeFixDir,asset_worker.Directory(),match);
            if (match.start || match.resume || match.stop) end_replay();
            if(!parsed){std::fprintf(stderr,"native match request refused: %s\n",match.error.c_str());tc_log(("request refused: "+match.error).c_str());
              if(match.start){if(tc_started){tc_set_visible(false);tc_stop();tc_started=false;}tc_on=false;tc_view_on=false;held_sim_ops.clear();native_match_state=0;native_state("refused",match.code,match.error);client->Host([](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(NativeMenuScript(),"qrazy-tc-view",0);});}}   /* no half-started match */
            else if(match.simop){if(tc_started&&(tc_on||match.soundfact||NativeReportOp(request))){tc_sim_op(match.forward.empty()?request.c_str():match.forward.c_str());}else if(tc_started&&(request.find("\"openText\"")!=std::string::npos||request.find("\"closeText\"")!=std::string::npos)){tc_log("text box op from the page while the menu is open: dropped");}else if(tc_started){if(held_sim_ops.size()<256)held_sim_ops.push_back(request);tc_log("sim op from the page while the menu is open: held until resume");}else tc_log("sim op from the page: no native match is running, ignored");}
+           else if(match.menu){if(tc_started&&tc_on){tc_log("page: menu");tc_sim_op(request.c_str());}}   /* the Esc path; ignored while suspended or not started */
            else if(match.resume){tc_log("page: resume");if(tc_started&&!tc_on){for(const std::string& held:held_sim_ops)tc_sim_op(held.c_str());held_sim_ops.clear();tc_on=true;tc_view_on=true;tc_set_visible(true);client->Host([](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->GetMainFrame()->ExecuteJavaScript("window.__qtcOn=true","qrazy-tc-view",0);});}}
            else if(match.stop){held_sim_ops.clear();if(tc_started&&(tc_hud_feed()||(native_match_state==1&&native_running_cmd.find(" --hud-feed")!=std::string::npos))){tc_set_visible(false);tc_stop();tc_started=false;}native_match_state=0;tc_log("page: stop");/* no ended reply: the page asked for the stop, and a late reply would end the match it starts next */if(tc_on){tc_on=false;tc_view_on=false;tc_set_visible(false);client->Host([](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->GetMainFrame()->ExecuteJavaScript("window.__qtcOn=false","qrazy-tc-view",0);});}}
            else if(tc_started&&tc_on&&match.cmdline==native_running_cmd){tc_log("start for the match that is already running: ignored");if(native_match_state==2)native_state("started","","");else if(native_match_state==0)native_match_state=1;}

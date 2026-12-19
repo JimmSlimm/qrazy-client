@@ -16,6 +16,7 @@ bool appCaptureWanted();                  // the native view wants relative mous
 bool appTextInputWanted();                // a text box is open: the host runs SDL_StartTextInput (else SDL_StopTextInput) on its main thread
 #endif
 
+void appSetProgramDir(const std::string& dir);   // dev action only: the standalone program's folder, where F10 writes world-report.txt (the embedded client never sets it)
 void appSetAssetsDir(const std::string& dir);   // the folder with fonts/ and hud/ (the client's own files); standalone uses the dev paths
 void appSetMenuFrame(void (*callback)(const uint8_t*, int, int));
 void appSetMenuRequest(void (*f)());                                // embedded: called (on the render thread) when the player presses Esc; the host shows the page's menu

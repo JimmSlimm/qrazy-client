@@ -66,17 +66,17 @@ class Input : public SplitInput {
   bool quitRequested = false;
   std::atomic<bool> typing{false};   // a text box (the core's text field) is open: every key goes to it
   std::atomic<bool> cursor{false};   // the page wants a free mouse (chat / console open, or a clickable element on screen): no capture, no look, no clicks into the game. Keyboard routing stays `typing`.
-  std::atomic<bool> paused{false};   // the page's /pause: the mouse is free and nothing reaches the game (the app sets it each frame)
   std::atomic<bool> followingPov{false};
   std::atomic<bool> textHint{false};         // INPUT saw a chat bind: keys already belong to the box VIEW is about to open
   std::atomic<bool> textKeys{false};         // there is a text field: the console key goes to it
-  bool uiWantsMouse() const { return typing.load() || cursor.load() || paused.load(); }
+  bool uiWantsMouse() const { return typing.load() || cursor.load(); }
   bool mouseFree() const { return uiWantsMouse() || followingPov.load(); }
   // The core text field (chat / team chat / console): while its state is non-zero (or for the console key, always) every key goes to `textKey` on the render thread instead of the game or the page:
   // (TF_KEY_*, TF_MOD_* bits, down, host key id) -> TF_R_* bits (bit 0 = consumed). The app keeps `textState` (TF_STATE_* bits) current after each call; `typing` is the app's "the state is non-zero".
   std::function<uint32_t(uint32_t, uint32_t, bool, uint32_t)> textKey;
   std::atomic<uint32_t> textState{0};
   void typingRepeat(int64_t nowUs);
+  bool worldReportEdge = false;               // F10 went down: the standalone program writes world-report.txt after the next drawn frame
   int tabEdge = 0;                            // Tab went down (1), up (2) or down and up between two looks (3) since the app last looked: the host asks the page for the information board
   bool menuRequested = false;                 // Esc: the host owns it (show the menu); standalone ends the program
   void releaseAllKeys();                       // VIEW asks, INPUT releases: no key stays stuck

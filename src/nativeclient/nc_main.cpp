@@ -22,7 +22,7 @@ static std::string programDir() {
 }
 
 int main(int argc, char** argv) {
-  const std::string dir = programDir();
+  const std::string dir = programDir(); appSetProgramDir(dir);
 #ifndef NC_WINDOWS
   // Linux: the game core is a library opened here, before anything calls it: <program dir>/core/qrazy_core-<build>-<sha256>.so, else a plain <program dir>/libqrazy_core.so (dev builds).
   { std::string used, why; if (!nc::loadCore({dir + "/core"}, dir + "/libqrazy_core.so", QC_INTERFACE_VERSION, used, why)) { fprintf(stderr, "Qrazy cannot start: %s\n", why.c_str()); return 1; } }

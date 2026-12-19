@@ -1,6 +1,7 @@
 #pragma once
 #include "nc_coreload.h"
 #include "nc_net.h"
+#include "nc_loopback_room.h"
 #include <deque>
 #include <functional>
 #include <future>
@@ -9,10 +10,18 @@
 namespace nc {
 
 struct HubRequest {
-  enum Op { Open, Text, Fact, Close } op;
+  enum Op { Open, Text, Fact, Close
+#if defined(NC_PRIVATE_ROOM) && !defined(NC_WINDOWS)
+    , RoomText, RoomInput
+#endif
+  } op;
   int sid, kind = 0, a = 0, b = 0;
   double value = 0;
   std::string text;
+  bool localLaunch = false;
+#if defined(NC_PRIVATE_ROOM) && !defined(NC_WINDOWS)
+  bool room = false;
+#endif
 };
 
 struct HubEvent {
@@ -50,6 +59,9 @@ class Hub {
   void reset();
   void closed(const NetClose& info);
   double now() const;
+#if defined(NC_PRIVATE_ROOM) && !defined(NC_WINDOWS)
+  std::unique_ptr<PrivateRoom> room_;
+#endif
   Net socket_;
   std::future<bool> opening_;
   void (*sink_)(const HubEvent&) = nullptr;

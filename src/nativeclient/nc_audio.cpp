@@ -1,4 +1,5 @@
 #define _USE_MATH_DEFINES
+#include <chrono>
 #include "nc_audio.h"
 #include "nc_weapon_audio.gen.h"
 #include "qrazy_core_api.h"
@@ -484,7 +485,10 @@ void Audio::Impl::decodeLoop() {
       std::shared_ptr<Sound> sound = have != funnyCache.end() ? have->second : nullptr;
       if (!sound) {
         lock.unlock();
+        const auto t0 = std::chrono::steady_clock::now();
         sound = decodeSound(&job.files, -1, job.name, rate);
+        const double decodeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (decodeMs > 50.0) logf("QRAZY funny decode %s: %.1f ms (worker thread)", job.name.c_str(), decodeMs);
         if (!sound) noteMissing(job.name);
         lock.lock();
         if (sound) funnyCache[job.name] = sound;   // a miss is not cached: the pack can appear later

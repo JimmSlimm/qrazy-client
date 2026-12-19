@@ -12,6 +12,16 @@
 
 namespace nc {
 
+static constexpr size_t maxMessage = 4 * 1024 * 1024;
+static const char* originHeader(bool localLaunch) {
+  if (!localLaunch) return "Origin: https://qrazy-game.onrender.com";
+#if defined(NC_WINDOWS)
+  return "Origin: http://localhost:5173";
+#else
+  return "Origin: https://qrazy.localhost:5173";
+#endif
+}
+
 #if defined(NC_WINDOWS)
 static std::wstring widen(const std::string& s) { if (s.empty()) return {}; const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0); std::wstring w((size_t)n, L'\0'); MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n); return w; }
 #endif
@@ -19,9 +29,9 @@ static std::wstring widen(const std::string& s) { if (s.empty()) return {}; cons
 Net::~Net() { close(); }
 
 #if defined(NC_WINDOWS)
-bool Net::connect(const std::string& url) {
+bool Net::connect(const std::string& url, bool localLaunch) {
   close(); error_.clear(); close_ = {}; stop_ = false;
-  if (url.rfind("ws://", 0) != 0 && url.rfind("wss://", 0) != 0) {
+  if (!approvedHub(url, localLaunch)) {
     error_ = "invalid WebSocket URL";
     return false;
   }
@@ -33,14 +43,21 @@ bool Net::connect(const std::string& url) {
   const std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
   std::wstring path = uc.dwUrlPathLength ? std::wstring(uc.lpszUrlPath, uc.dwUrlPathLength) : L"/";
   if (uc.dwExtraInfoLength) path.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
-  HINTERNET ses = WinHttpOpen(L"Qrazy-native", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0); if (!ses) { error_ = "WinHttpOpen failed"; return false; }
+  const DWORD access = uc.nScheme == INTERNET_SCHEME_HTTP ? WINHTTP_ACCESS_TYPE_NO_PROXY
+                                                         : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+  HINTERNET ses = WinHttpOpen(L"Qrazy-native", access, nullptr, nullptr, 0); if (!ses) { error_ = "WinHttpOpen failed"; return false; }
   WinHttpSetTimeouts(ses, 5000, 5000, 5000, 5000);
   HINTERNET con = WinHttpConnect(ses, host.c_str(), uc.nPort, 0); if (!con) { error_ = "connect failed"; WinHttpCloseHandle(ses); return false; }
   HINTERNET req = WinHttpOpenRequest(con, L"GET", path.c_str(), nullptr, nullptr, nullptr, uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
   if (!req) { error_ = "request failed"; WinHttpCloseHandle(con); WinHttpCloseHandle(ses); return false; }
-  const std::wstring origin = std::wstring(L"Origin: ") + (uc.nScheme == INTERNET_SCHEME_HTTPS ? L"https://" : L"http://") + host;   // the hub may check that the socket comes from the game's own origin
-  WinHttpAddRequestHeaders(req, origin.c_str(), (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD);
-  if (!WinHttpSetOption(req, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0) || !WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0) || !WinHttpReceiveResponse(req, nullptr)) {
+  const auto origin = widen(originHeader(localLaunch));
+  DWORD disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+  DWORD status = 0, length = sizeof status;
+  if (!WinHttpSetOption(req, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof disabled) ||
+      !WinHttpAddRequestHeaders(req, origin.c_str(), (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD) ||
+      !WinHttpSetOption(req, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0) || !WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0) || !WinHttpReceiveResponse(req, nullptr) ||
+      !WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                           nullptr, &status, &length, nullptr) || status != 101) {
     error_ = "upgrade failed (" + std::to_string(GetLastError()) + ")"; WinHttpCloseHandle(req); WinHttpCloseHandle(con); WinHttpCloseHandle(ses); return false; }
   HINTERNET ws = WinHttpWebSocketCompleteUpgrade(req, 0); WinHttpCloseHandle(req); if (!ws) { error_ = "websocket upgrade refused"; WinHttpCloseHandle(con); WinHttpCloseHandle(ses); return false; }
   DWORD receiveTimeout = 0;
@@ -67,7 +84,7 @@ void Net::close() {
   }
   if (th_.joinable()) th_.join();
   ws_ = nullptr;
-  rawCount_ = 0;
+  rawCount_ = queuedBytes_ = 0;
   if (conn_) { WinHttpCloseHandle((HINTERNET)conn_); conn_ = nullptr; } if (session_) { WinHttpCloseHandle((HINTERNET)session_); session_ = nullptr; }
 }
 
@@ -122,7 +139,8 @@ bool Net::send(bool binary, const uint8_t* data, size_t size, bool mapState) {
 
 void Net::receive(bool binary, std::string& message) {
   std::lock_guard<std::mutex> lock(mu_);
-  if (rawCount_ < 4096) {
+  if (rawCount_ < 4096 && message.size() <= 16 * 1024 * 1024 - queuedBytes_) {
+    queuedBytes_ += message.size();
     if (rawCount_ == raw_.size()) raw_.emplace_back();
     auto& slot = raw_[rawCount_++];
     slot.binary = binary;
@@ -138,7 +156,7 @@ size_t Net::poll(std::vector<NetRaw>& out) {
   std::lock_guard<std::mutex> lock(mu_);
   out.swap(raw_);
   const size_t count = rawCount_;
-  rawCount_ = 0;
+  rawCount_ = queuedBytes_ = 0;
   return count;
 }
 
@@ -170,6 +188,11 @@ void Net::run() {
       }
       break;
     }
+    if (got > maxMessage - message.size()) {
+      std::lock_guard<std::mutex> lock(mu_);
+      close_.reason = "message too large";
+      break;
+    }
     message.append(buffer.data(), got);
     if (type == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE ||
         type == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE)
@@ -180,20 +203,37 @@ void Net::run() {
 
 #else
 // ---- Linux transport: libcurl's WebSocket API (CURLOPT_CONNECT_ONLY 2). One worker thread owns the easy handle: it sends what the other threads queued and receives in between.
-bool Net::connect(const std::string& url) {
+bool Net::connect(const std::string& url, bool localLaunch) {
   close(); error_.clear(); close_ = {}; stop_ = false;
-  if (url.rfind("ws://", 0) != 0 && url.rfind("wss://", 0) != 0) {
+  if (!approvedHub(url, localLaunch)) {
     error_ = "invalid WebSocket URL";
     return false;
   }
-  static const bool globalInit = (curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK); (void)globalInit;
+  static const bool globalInit = (curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
+  if (!globalInit) { error_ = "curl initialization failed"; return false; }
   CURL* e = curl_easy_init(); if (!e) { error_ = "curl_easy_init failed"; return false; }
-  std::string origin = url; if (origin.compare(0, 6, "wss://") == 0) origin = "https://" + origin.substr(6); else if (origin.compare(0, 5, "ws://") == 0) origin = "http://" + origin.substr(5);
-  const size_t slash = origin.find('/', origin.find("://") + 3); if (slash != std::string::npos) origin.resize(slash);   // the hub may check that the socket comes from the game's own origin
-  struct curl_slist* hdr = curl_slist_append(nullptr, ("Origin: " + origin).c_str());
-  curl_easy_setopt(e, CURLOPT_URL, url.c_str()); curl_easy_setopt(e, CURLOPT_CONNECT_ONLY, 2L); curl_easy_setopt(e, CURLOPT_HTTPHEADER, hdr); curl_easy_setopt(e, CURLOPT_USERAGENT, "Qrazy-native");
-  curl_easy_setopt(e, CURLOPT_CONNECTTIMEOUT_MS, 5000L);
-  const CURLcode rc = curl_easy_perform(e); curl_slist_free_all(hdr);
+  privateServer::Request request;
+  const bool localTarget = url.rfind("wss://qrazy.localhost:5173/", 0) == 0;
+  if (!request.add(originHeader(localLaunch)) ||
+      (localTarget && !request.apply(e, url)) ||
+      curl_easy_setopt(e, CURLOPT_FOLLOWLOCATION, 0L) ||
+      curl_easy_setopt(e, CURLOPT_MAXREDIRS, 0L) ||
+      curl_easy_setopt(e, CURLOPT_URL, url.c_str()) ||
+      curl_easy_setopt(e, CURLOPT_CONNECT_ONLY, 2L) ||
+      curl_easy_setopt(e, CURLOPT_HTTPHEADER, request.headers) ||
+      curl_easy_setopt(e, CURLOPT_USERAGENT, "Qrazy-native") ||
+      curl_easy_setopt(e, CURLOPT_CONNECTTIMEOUT_MS, 5000L)) {
+    curl_easy_cleanup(e);
+    error_ = "websocket setup failed";
+    return false;
+  }
+  const CURLcode rc = curl_easy_perform(e);
+  long status = 0;
+  if (rc == CURLE_OK && (curl_easy_getinfo(e, CURLINFO_RESPONSE_CODE, &status) || status != 101)) {
+    error_ = "websocket upgrade refused";
+    curl_easy_cleanup(e);
+    return false;
+  }
   if (rc != CURLE_OK) { error_ = std::string("websocket upgrade failed: ") + curl_easy_strerror(rc); curl_easy_cleanup(e); return false; }
   ws_ = e; up_ = true;
   th_ = std::thread([this] { run(); });
@@ -211,7 +251,7 @@ void Net::close() {
   stop_ = true; up_ = false; if (th_.joinable()) th_.join();
   if (ws_) { size_t sent = 0; curl_ws_send((CURL*)ws_, "", 0, &sent, 0, CURLWS_CLOSE); curl_easy_cleanup((CURL*)ws_); ws_ = nullptr; }
   pendingReady_ = false;
-  rawCount_ = 0;
+  rawCount_ = queuedBytes_ = 0;
 }
 
 void Net::run() {
@@ -266,6 +306,11 @@ void Net::run() {
       if (!(meta->flags & (CURLWS_TEXT | CURLWS_BINARY))) continue;
       binary = (meta->flags & CURLWS_BINARY) != 0;
       assembling = true;
+    }
+    if (got > maxMessage - message.size()) {
+      std::lock_guard<std::mutex> lock(mu_);
+      close_.reason = "message too large";
+      break;
     }
     message.append(buffer.data(), got);
     if (meta->bytesleft == 0 && !(meta->flags & CURLWS_CONT)) {

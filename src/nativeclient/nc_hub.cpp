@@ -27,6 +27,9 @@ void Hub::post(HubRequest request) {
 }
 
 void Hub::reset() {
+#if defined(NC_PRIVATE_ROOM) && !defined(NC_WINDOWS)
+  room_.reset();
+#endif
   ++generation_;
   helloSent_ = loadedSent_ = spectating_ = orderedFacts_ = false;
   inputCount_ = inputOffset_ = outputOffset_ = outputSize_ = 0;
@@ -39,11 +42,17 @@ void Hub::reset() {
 }
 
 void Hub::closed(const NetClose& info) {
+  bool emitError = !info.clean;
+#if defined(NC_PRIVATE_ROOM) && !defined(NC_WINDOWS)
+  // The private channel handles one terminal close. An earlier error event
+  // would be rejected as an unexpected frame before it sees the retry code.
+  if (room_) emitError = false;
+#endif
   socket_.close();
   live_ = false;
   reset();
   if (sink_ && sid_) {
-    if (!info.clean) sink_({sid_, "error", info.reason});
+    if (emitError) sink_({sid_, "error", info.reason});
     sink_({sid_, "close", info.reason, info.code, info.clean});
   }
   sid_ = 0;
@@ -87,6 +96,11 @@ bool Hub::sendPending() {
     const uint32_t header = frameHeader(p);
     const size_t size = header & 0x7fffffffU;
     const bool binary = (header >> 31) != 0;
+#if defined(NC_PRIVATE_ROOM) && !defined(NC_WINDOWS)
+    if (room_) {
+      if (!room_->forward(p + 4, size, binary)) return false;
+    } else
+#endif
     if (!socket_.send(binary, p + 4, size, mapStateFrame(binary, p + 4, size))) return false;
     outputOffset_ += 4 + size;
   }
@@ -216,12 +230,41 @@ void Hub::service(const std::function<void(int, const std::string&, double)>& fo
         closed({1000, {}, true});
       } else reset();
       sid_ = r.sid;
-      opening_ = std::async(std::launch::async, [this, url = std::move(r.text)] {
-        return socket_.connect(url);
+#if defined(NC_PRIVATE_ROOM) && !defined(NC_WINDOWS)
+      if (r.room && r.localLaunch && r.sid > 0) {
+        room_ = std::make_unique<PrivateRoom>(socket_);
+        opening_ = std::async(std::launch::async, [this] {
+          const char* port = std::getenv("QRAZY_FIXTURE_PORT");
+          return port && room_->open(std::strtoul(port, nullptr, 10), std::getenv("QRAZY_FIXTURE_CA"));
+        });
+        work_.pop_front();
+        return;
+      }
+#endif
+      if (!approvedHub(r.text, r.localLaunch)) {
+        work_.pop_front();
+        closed({1006, "unapproved hub", false});
+        continue;
+      }
+      opening_ = std::async(std::launch::async, [this, url = std::move(r.text), local = r.localLaunch] {
+        return socket_.connect(url, local);
       });
       work_.pop_front();
       return;
     } else if (r.sid == sid_ && live_) {
+#if defined(NC_PRIVATE_ROOM) && !defined(NC_WINDOWS)
+      if (room_) {
+        if (r.op == HubRequest::Text) { work_.pop_front(); continue; }
+        if (r.op == HubRequest::RoomText) {
+          if (socket_.connected() && !socket_.sendable()) break;
+          if (!room_->sendText(r.text)) closed({1008, {}, false});
+          else helloSent_ = true;
+        } else if (r.op == HubRequest::RoomInput && helloSent_) {
+          if (room_->projected.size() >= 256) closed({1008, {}, false});
+          else room_->projected.push_back({r.a != 0, std::move(r.text)});
+        }
+      }
+#endif
       if (r.op == HubRequest::Close) closed({1000, {}, true});
       if (r.op == HubRequest::Text && socket_.connected() &&
           ((helloSent_ && orderedFacts_ && (!drain() || !retryFacts_.empty())) ||
@@ -261,6 +304,23 @@ void Hub::service(const std::function<void(int, const std::string&, double)>& fo
     retryEffects_.pop_front();
   }
   if (inputOffset_ == inputCount_) {
+#if defined(NC_PRIVATE_ROOM) && !defined(NC_WINDOWS)
+    if (room_) {
+      // Only the trusted page's projected messages enter the native peer table.
+      incoming_.clear();
+      incoming_.swap(room_->projected);
+      inputCount_ = incoming_.size();
+      const auto count = socket_.poll(room_->wire);
+      for (size_t i = 0; i < count; ++i) {
+        const auto& frame = room_->wire[i];
+        if (!sink_ || count > 256 || !room_->acceptFrame(frame)) {
+          closed({1008, {}, false});
+          return;
+        }
+        sink_({sid_, frame.binary ? "roombinary" : "roomframe", frame.data});
+      }
+    } else
+#endif
     inputCount_ = socket_.poll(incoming_);
     inputOffset_ = 0;
   }
@@ -304,6 +364,10 @@ void Hub::service(const std::function<void(int, const std::string&, double)>& fo
     }
     ++inputOffset_;
   }
+#if defined(NC_PRIVATE_ROOM) && !defined(NC_WINDOWS)
+  if (room_ && live_ && !socket_.connected()) closed({1006, {}, false});
+  else
+#endif
   if (live_ && !socket_.connected()) closed(socket_.closeInfo());
   else drain();
 }

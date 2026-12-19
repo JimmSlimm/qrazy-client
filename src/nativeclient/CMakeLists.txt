@@ -13,6 +13,7 @@ set(QRAZY_GLSLANG_PREFIX "" CACHE PATH "glslang install prefix")
 set(QRAZY_THIRD_PARTY "" CACHE PATH "miniz and stb")
 find_package(SDL3 CONFIG REQUIRED)
 find_package(CURL REQUIRED)
+find_package(OpenSSL REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(MPG123 REQUIRED IMPORTED_TARGET libmpg123)
 find_package(Vulkan REQUIRED)   # headers only: the loader is opened through SDL
@@ -39,4 +40,4 @@ target_include_directories(qrazy-native-runtime
 target_link_libraries(qrazy-native-runtime
   PUBLIC SDL3::SDL3 Vulkan::Headers
   PRIVATE "${QRAZY_GLSLANG_PREFIX}/lib/libglslang.a" "${QRAZY_GLSLANG_PREFIX}/lib/libglslang-default-resource-limits.a"
-  CURL::libcurl PkgConfig::MPG123 pthread dl m)
+  CURL::libcurl OpenSSL::SSL OpenSSL::Crypto PkgConfig::MPG123 pthread dl m)

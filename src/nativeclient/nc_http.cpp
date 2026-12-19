@@ -10,13 +10,17 @@ namespace nc { void logf(const char* fmt, ...); }
 #include <windows.h>
 #include <winhttp.h>
 #else
-#include <curl/curl.h>
+#include "nc_loopback_tls.h"
 #endif
 
 namespace nc {
 
 static constexpr char kCoreOrigin[] = "https://qrazy-game.onrender.com";
+#if defined(NC_WINDOWS)
 static constexpr char kStagingOrigin[] = "http://localhost:5173";
+#else
+static constexpr auto kStagingOrigin = privateServer::origin;
+#endif
 static std::atomic<size_t> g_received{0};
 size_t httpReceived() { return g_received; }
 
@@ -106,10 +110,16 @@ static bool fetchOnce(const std::string& url, bool staging, bool external, bool 
   curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
   curl_easy_setopt(c, CURLOPT_URL, url.c_str()); curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L); curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, (long)timeoutMs); curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, (long)timeoutMs);
   curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, onData); curl_easy_setopt(c, CURLOPT_WRITEDATA, &download); curl_easy_setopt(c, CURLOPT_USERAGENT, "Qrazy");
-  curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, staging && !external ? "http" : "https");
+  curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "https");
   curl_easy_setopt(c, CURLOPT_NETRC, (long)CURL_NETRC_IGNORED);
   if (headers) curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
-  if (staging && !external) curl_easy_setopt(c, CURLOPT_PROXY, "");
+  privateServer::Request request;
+  if (staging && (external || !request.apply(c, url))) {
+    curl_easy_cleanup(c);
+    curl_slist_free_all(headers);
+    error = "private core transport unavailable";
+    return false;
+  }
   const CURLcode rc = curl_easy_perform(c); curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
   if (rc == CURLE_OK && isRedirectStatus(status)) { char* next = nullptr; if (curl_easy_getinfo(c, CURLINFO_REDIRECT_URL, &next) == CURLE_OK && next) location = next; }
   curl_easy_cleanup(c); curl_slist_free_all(headers);

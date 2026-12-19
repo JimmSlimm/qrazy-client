@@ -71,9 +71,8 @@ struct Hud::Impl {
   uint32_t speedoMode = 0; double speedoMax = 1200;
   bool playerHudVisible = true, playerHudFollowing = false;
   float rasterScale = 1.f;
-  std::map<int, Element> liveTpl; double livePitch = 0; bool liveSlick = false, livePaused = false; uint32_t liveKeys = 0; int liveLiquid = 0, liquidSent = -1;   // templates of the live elements and the state they show
+  std::map<int, Element> liveTpl; double livePitch = 0; bool liveSlick = false; uint32_t liveKeys = 0; int liveLiquid = 0, liquidSent = -1;   // templates of the live elements and the state they show
   const QcMinimapOut* mmView = nullptr; TextMinimapState mm = {}; const float* mmTrail = nullptr; const float* mmGhost = nullptr;
-  std::string pausedHint;
   std::string timerStatus; double conHeight = 0.5, conOpacity = 0.9, conScale = 1.0; uint32_t chatSpacing = 150, chatFont = 16, tfCfgFont = 0; double chatX = -1, chatY = -1, tfCfgX = -1, tfCfgY = -1; uint32_t chatW = 0, chatH = 0; bool chatHidden = false, chatOled = false;
   TextHudLayout hudLayout;
   int devW = 0, devH = 0;   // the target's size in device px (set by record)
@@ -113,7 +112,7 @@ void Hud::setUiScale(float scale) {
   h.uiScale = s; logf("HUD ui scale %.2f", s);
 }
 double Hud::nowMs() { return (double)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 1000.0; }
-static bool isLiveEl(int e) { return e == 5 || e == 6 || e == 12 || e == 13; }
+static bool isLiveEl(int e) { return e == 5 || e == 6 || e == 12; }
 static void elSet(const Hud::Element& e, uint32_t flags, const std::string& text) {
   TextRecipeIn in; memset(&in, 0, sizeof in); in.elX = e.elX; in.elY = e.elY; in.elScale = e.elScale; in.num = e.num; in.d0 = e.d0; in.d1 = e.d1; in.d2 = e.d2; in.color = e.color; in.color2 = e.color2; in.flags = flags; in.aux = e.aux; in.textLen = (uint32_t)text.size();
   text_hud_el_set((uint32_t)e.element, e.kind, &in, (const uint8_t*)text.data(), e.until);
@@ -129,9 +128,8 @@ bool Hud::hitClickable(double px, double py, Click* out) {
     if (out) *out = c; return true; }
   return false;
 }
-void Hud::setPausedHint(const std::string& t) { m->pausedHint = t; }
 bool Hud::hasInputCmdsTemplate() const { return m->liveTpl.count(12) != 0; }
-void Hud::setLive(double pitchDeg, bool slickOn, uint32_t keyMask, bool paused, int liquid) { Impl& h = *m; h.liveLiquid = liquid; h.livePitch = pitchDeg; h.liveSlick = slickOn; h.liveKeys = keyMask & 63u; h.livePaused = paused; }
+void Hud::setLive(double pitchDeg, bool slickOn, uint32_t keyMask, int liquid) { Impl& h = *m; h.liveLiquid = liquid; h.livePitch = pitchDeg; h.liveSlick = slickOn; h.liveKeys = keyMask & 63u; }
 float Hud::uiScale() const { return m->uiScale; }
 bool Hud::minimapBox(int width, int height, float out[4]) const {
   if (!m->mmView || !m->cur || !text_hud_box(HUD_BOX_MINIMAP, out)) return false;
@@ -655,10 +653,8 @@ void Hud::prepare(VkCommandBuffer cb, int W, int H, const HudNumbers& n) {
     const Element& e = kv.second; char b[32];
     if (!h.playerHudVisible && (e.element == 5 || e.element == 12)) continue;
     if (e.element == 6 && !h.liveSlick) { text_hud_el_clear(6); continue; }
-    if (e.element == 13 && !h.livePaused) { text_hud_el_clear(13); continue; }
     if (e.element == 5) { snprintf(b, sizeof b, "%.1f\xC2\xB0", h.livePitch); elSet(e, e.flags, b); }
     else if (e.element == 12) elSet(e, (e.flags & ~63u) | h.liveKeys, e.text);
-    else if (e.element == 13 && e.text.empty()) elSet(e, e.flags, h.pausedHint);   // the page sends the template with an empty hint; the bound key is the client's (Unpause with "P" key)
     else elSet(e, e.flags, e.text);
   }
   if (h.liveLiquid != h.liquidSent) { h.liquidSent = h.liveLiquid; if (h.liveLiquid) { TextRecipeIn in; memset(&in, 0, sizeof in); in.elX = in.elY = -1; in.flags = (uint32_t)h.liveLiquid; text_hud_el_set(19, 19, &in, nullptr, 0); } else text_hud_el_clear(19); }

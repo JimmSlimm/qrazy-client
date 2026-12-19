@@ -252,13 +252,13 @@ class View {
   }
 
   void Message(SDL_Window* window, CefRefPtr<CefFrame> frame, const std::filesystem::path& profile,
-      int operation, const std::string& payload, bool vsync, int cap) {
+      int operation, const std::string& payload, bool vsync, int cap, bool localLaunch) {
     if (operation == 1) { appSetBoard(payload); return; }
     if (operation == 2) { appSetSettings(payload); return; }
     if (operation == 3) { appSetPageHud(payload); return; }
     if (operation == 5) { qrazySetCommandContext(payload); return; }
     if (operation == 4) { ReplayMessage(window, frame, profile, payload, vsync, cap); return; }
-    if (QrazyNativeMatch::HandleHub(payload)) return;
+    if (QrazyNativeMatch::HandleHub(payload, localLaunch)) return;
     QrazyNativeMatch::NativeMatch request;
     if (!QrazyNativeMatch::ParseNativeMatch(payload,
         [&profile](const std::string& kind, const std::string& key) { return Asset(profile, kind, key); },
@@ -268,6 +268,7 @@ class View {
     }
     if (request.start || request.resume || request.stop) EndReplay(window, frame);
     if (request.stop) { Stop(window, frame); return; }
+    if (request.menu) { if (started_ && shown_) appSimOp(payload); return; }   // the Esc path, only while the match is shown
     if (request.resume) {
       if (started_ && !shown_) {
         for (const auto& pending : held_) appSimOp(pending);

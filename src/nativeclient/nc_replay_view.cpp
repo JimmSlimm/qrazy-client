@@ -217,6 +217,7 @@ bool ReplayView::update(VkCommandBuffer command, uint32_t width, uint32_t height
                                      double(width) / viewPixels_, apply_.fovY, world_.farPlane());
   const int gun = frame.weapon >= 0 && size_t(frame.weapon) < guns_.size() ? guns_[frame.weapon] : -1;
   world_.placeViewGun(gun, apply_.gun);
+  world_.setViewGunLook(settings_ ? settings_->drawGun : 0);
   world_.setViewRotors(apply_.mgAngle, apply_.gauntletAngle);
   world_.setGunGlow(frame.glow, frame.t);
   if (gun >= 0) {

@@ -39,7 +39,7 @@ function generate(dir) {
   // These interface-12 additions are optional in older cores. The client does
   // not call the weapon selectors; race flags are resolved in nc_coreload.
   fns.splice(0, fns.length, ...fns.filter((f) => !['qc_sim_set_weapon_physics', 'qc_dry_weapon_physics', 'qc_ses_race_flags',
-    'rc_set_physics_mode', 'rc_set_physics_visible', 'rc_minimap_live_scratch', 'text_chat_line_spacing'].includes(f.name)));
+    'rc_set_physics_mode', 'rc_set_physics_visible', 'rc_minimap_live_scratch', 'text_chat_line_spacing', 'rc_viewgun_look'].includes(f.name)));
   // The split (INPUT / OWNER / VIEW) is required of the live core only: old replay cores are bound without it.
   const isSplit = (f) => /^qc_(split|in|own|view|cmd)_/.test(f.name) && !/^qc_view_(movers|items)$/.test(f.name);
   const split = fns.filter(isSplit);

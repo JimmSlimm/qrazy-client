@@ -89,6 +89,7 @@ const float* rc_hook_cable_links(void);
 const double* rc_hook_cable_head(void);
 const double* rc_webhand_pose(double kick);   /* the dev-only web hand for a shot strength: 8 doubles = wrist rotation x, index rotation x, pinky rotation x, index rotation y, pinky rotation y, thumb rotation y, strands visible (0/1), strands scale z */
 const double* rc_viewgun_place(double drawGun, double gunX, double gunY, double gunZ, double walkBob, double lower, double bob, double kick);   /* the view weapon rig for the cg_gun settings, the switch drop (lower 0..1), the bob and the recoil (kick 0..1): 7 doubles = visible (0/1), position xyz, rotation xyz (Euler XYZ); allocation-free */
+const double* rc_viewgun_look(double drawGun);   /* how the whole view weapon pass is drawn for cg_drawGun (the ghost gun is 3): 8 doubles = override (0 none, 1 draw every object of the pass with this material), shading (1 lambert), linear colour rgb, opacity, transparent (0/1), depthWrite (0/1); a host applies it and never tests drawGun itself; allocation-free */
 double* rc_fit_bounds(void);   /* 6 doubles the host fills with a contributed weapon file's box (min xyz, max xyz after turning the file by rc_fit_turn() about y) before rc_fit_weapon */
 const double* rc_fit_weapon(int kind);   /* fits that file (+x = barrel) to the built-in shape of `kind` (3 plasma gun, 4 rocket launcher) in length and centre: returns 5 doubles = scale, position xyz, rotation y (the turn) */
 double rc_fit_turn(void);   /* the turn about y (pi/2) a contributed weapon file gets before its box is measured for rc_fit_weapon */
@@ -157,6 +158,8 @@ void rc_world_set_sorted(int on);
 int rc_world_split_instance(int split);   /* the culling instance of a translucent surface (rc_batch_splits index; -1: never culled) */
 int rc_world_instance_count(void);        /* the culling instances of the loaded world: a visibility answer (rc_world_cull, rc_plan_vis) has one byte each */
 int rc_world_batch_instance(int batch);   /* the culling instance of a prepared world batch (-1: never culled): SurfaceIn.instance of a mirror surface that is a world batch */
+int rc_world_report(void);                /* a text report of the world as the last planned frame saw it (the host's entities and sweeps, the batches, the camera's cluster, every visible batch with its box): its byte length; the bytes at rc_world_report_ptr(), valid until the next call. Reads state only. */
+const char* rc_world_report_ptr(void);
 /* BSP surfaces (cl_wasmrender phase C2a): rc_bsp_load first. See surfaces.hpp for the record / vertex layout. */
 int rc_tessellate(void);
 int rc_surf_count(void);

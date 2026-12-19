@@ -3,7 +3,7 @@
 // Models come from the core's GLB reader (rc_model_parse_glb); programs are the core's LIT variants in the Vulkan dialect.
 
 struct GeoPart { uint32_t first = 0, count = 0; Image tex; bool hasTex = false, flat = false, clamp = false; /* flat: sampled with repeat wrapping, level 0 only (Material.wrapS 10497) */ double color[3] = {1, 1, 1}; double rough = 1, metal = 0, opacity = 1; int prog = -1; uint32_t vb = 0; /* a record material of another shading than the model's first: its own program and vertex layout (vb: 0 the model's, k > 0 altVb[k - 1]); prog -1 = the model's */ };
-struct ObjModel { std::array<double, 3> rotorAxis{}; bool transparent = false, hasEmission = false; float* opacityPtr = nullptr; std::vector<float*> opacityPtrs; float* diffusePtr = nullptr; int prog = -1; Buf vb, ib; std::vector<Buf> altVb; std::vector<GeoPart> parts; std::vector<VkDescriptorSet> sets; std::vector<size_t> matOffs; double size = 1; };   // matOffs: each part's material block (768 bytes: 512 material + 256 stage)
+struct ObjModel { std::array<double, 3> rotorAxis{}; bool transparent = false, hasEmission = false; float* opacityPtr = nullptr; std::vector<float*> opacityPtrs; float* diffusePtr = nullptr; int prog = -1; Buf vb, ib; std::vector<Buf> altVb; std::vector<GeoPart> parts; Buf ghostVb; uint32_t ghostCount = 0; /* a view weapon's second vertex buffer in the ghost program's layout (all parts, one draw) */ std::vector<VkDescriptorSet> sets; std::vector<size_t> matOffs; double size = 1; };   // matOffs: each part's material block (768 bytes: 512 material + 256 stage)
 enum { NODE_MESH = 16, NODE_SPRITE = 32, NODE_CLAIMED = 256, NODE_LINES = 4096 };   // NODE_LINES: the mesh is line segments (scene_store.hpp F_LINES -> the state's topology)
 constexpr int PICKUP_GLOW_MATERIAL = 9;
 enum { A_POS = 0, A_QUAT = 1, A_SCALE = 2, A_SPHERE = 5, A_PARENT = 16, A_RENDER_ORDER = 17, A_MATERIAL = 18, A_OBJECT_ID = 19, A_FLAGS = 20, A_LAYERS = 21, A_CLAIM_MASK = 23, A_MAT_FLAGS = 32, A_MAT_ID = 33 };
@@ -20,6 +20,11 @@ struct World::Impl::Obj {
   std::vector<Inst> insts; std::vector<int> modelOfObjectId;   // objectId = 100 + handle -> model
   int nDir = 0, nHemi = 0; std::vector<int> gunHandles; std::map<int, std::array<double, 3>> gunLocal;   /* gunLocal: a weapon's own offset inside the rig (the page's hook choice group sits at z -5) */ struct Rotor { int node; bool machinegun; std::array<double, 3> axis; }; std::vector<Rotor> rotors; bool ready = false; std::map<uint32_t, int> litByKey; Image checker;   // litByKey: variant key -> program
   uint32_t objDraws = 0;
+  // The view weapon look the core asks for (rc_viewgun_look): one lit lambert class + program + material block built at load; per frame only the colour / opacity change and the gun nodes switch class.
+  static constexpr int GHOST_GUN_CLASS = 12;
+  int ghostClass = -1, ghostProg = -1; VkDescriptorSet ghostSet = VK_NULL_HANDLE; float* ghostDiffuse = nullptr; float* ghostOpacity = nullptr;
+  bool ghostOn = false; double ghostLookFor = -1e300; double ghostLook[8] = {};
+  std::vector<std::pair<int, int>> gunNodes;   // every view weapon scene node (layer 2) and the material class it was made with
   std::map<int, std::vector<std::pair<VkDescriptorSet, size_t>>> freeSlots;   // program -> (descriptor set, material block) of released models, used again by the next model of that program
   struct Shadow { int node = -1; float* u[6] = {}; } shadows[World::SHADOWS];   // the players' ground shadows; u points into the slot's material block
   struct PathLine { int node = -1, model = -1; float *res = nullptr, *width = nullptr, *px = nullptr, *edge = nullptr, *diffuse = nullptr, *opacity = nullptr; } path[2];   // the ghost path: passed, ahead
@@ -46,6 +51,7 @@ static void objPackLights(const double view[16]) {
 static void objInitShadows(World::Impl& w);
 static void objInitGhostPath(World::Impl& w);
 static int objAddNode(World::Impl& w, int model, double radius, int materialClass = 1, uint32_t layer = 1);
+static void objInitGhostGun(World::Impl& w);
 static void objInit(World::Impl& w) {
   if (activeRouteTrace) activeRouteTrace->add("objInit", 1, "dynamic object initialization");
   auto o = std::make_unique<World::Impl::Obj>();
@@ -57,9 +63,9 @@ static void objInit(World::Impl& w) {
   // the pipeline state of class 1: three.js's MeshBasicMaterial defaults (an opaque, depth-tested, depth-writing, front-face material); the core derives the record
   std::map<std::string, int> factIndex; for (int i = 0, n = rc_object_state_fact_count(); i < n; ++i) factIndex[rc_object_state_fact_name(i)] = i;
   const char* defaults = "transparent=0 blending=1 blendEquation=100 blendSrc=204 blendDst=205 blendEquationAlpha=-1 blendSrcAlpha=-1 blendDstAlpha=-1 blendColorR=0 blendColorG=0 blendColorB=0 blendAlpha=0 premultipliedAlpha=0 depthTest=1 depthWrite=1 depthFunc=3 colorWrite=1 polygonOffset=0 polygonOffsetFactor=0 polygonOffsetUnits=0 side=0 allowTwoPass=1 alphaTest=0 spriteRotation=0 lineWidth=1 dashSize=1 gapSize=1 dashScale=1 dashOffset=0 dashed=0 worldUnits=0";
-  { double* fa = rc_object_state_facts(); const std::string all(defaults); size_t a = 0;
+  { double* fa = rc_object_state_facts(); const auto parseFacts = [&](const char* text) { const std::string all(text); size_t a = 0;
     while (a < all.size()) { size_t b = all.find(' ', a); if (b == std::string::npos) b = all.size(); const std::string tok = all.substr(a, b - a); a = b + 1; if (tok.empty()) continue; const size_t e = tok.find('=');
-      auto it = factIndex.find(tok.substr(0, e)); if (it == factIndex.end()) fatal("unknown object state fact %s", tok.c_str()); fa[it->second] = atof(tok.c_str() + e + 1); }
+      auto it = factIndex.find(tok.substr(0, e)); if (it == factIndex.end()) fatal("unknown object state fact %s", tok.c_str()); fa[it->second] = atof(tok.c_str() + e + 1); } }; parseFacts(defaults);
     if (rc_scene_material_set(1) != 0) fatal("rc_scene_material_set(1) failed");
     // class 2: a transparent, depth-tested, non-depth-writing, double-sided material (MeshBasicMaterial transparent + side double): text boards
     fa[factIndex["transparent"]] = 1; fa[factIndex["depthWrite"]] = 0; fa[factIndex["side"]] = 2;
@@ -84,11 +90,18 @@ static void objInit(World::Impl& w) {
     fa[factIndex["blending"]] = 1; fa[factIndex["side"]] = 2;
     fa[factIndex["depthWrite"]] = 1; if (rc_scene_material_set(10) != 0) fatal("race flag material failed");
     fa[factIndex["depthTest"]] = 0; fa[factIndex["depthWrite"]] = 0; if (rc_scene_material_set(11) != 0) fatal("race waypoint material failed");
+    // the view weapon look (rc_viewgun_look(3), the ghost gun): its class is the core's record (transparent, depth write), sorted into the transparent list by matFlags; nothing with a core without the export
+    if (const double* look = viewGunLook(3); look && look[0] != 0) {
+      parseFacts(defaults); fa[factIndex["transparent"]] = look[5] != 0 ? 1 : 0; fa[factIndex["depthWrite"]] = look[6] != 0 ? 1 : 0;
+      matFlags[World::Impl::Obj::GHOST_GUN_CLASS] = look[5] != 0 ? 1u : 0u; matId[World::Impl::Obj::GHOST_GUN_CLASS] = 10 + World::Impl::Obj::GHOST_GUN_CLASS;
+      if (rc_scene_material_set(World::Impl::Obj::GHOST_GUN_CLASS) == 0) o->ghostClass = World::Impl::Obj::GHOST_GUN_CLASS; else logf("the view weapon look class was refused");
+    }
   }
   const double ident[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}; objPackLights(ident); o->nDir = rc_lights_info(1); o->nHemi = rc_lights_info(2);
   if (rc_lights_info(0) == 0) logf("note: the placeholder light rig does not fit the core's light packing; lit objects would be left out");
   const uint8_t px[4] = {255, 255, 255, 255}; o->checker = makeTexture(w.c, px, 1, 1, false);
   o->ready = true; w.obj = std::move(o);
+  objInitGhostGun(w);
   objInitShadows(w);
   objInitGhostPath(w);
   logf("objects ready: %d directional, %d hemisphere lights", w.obj->nDir, w.obj->nHemi);
@@ -281,6 +294,13 @@ static int objModelFromRecord(World::Impl& w, const std::string& id, const std::
     Buf b = makeBuf(w.c, vb.size() * 4, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT); memcpy(b.ptr, vb.data(), vb.size() * 4);
     if (program == m.prog) m.vb = b; else m.altVb.push_back(b);
   }
+  if (gun && !line && o.ghostProg >= 0) {   // the same triangles in the ghost program's layout, for the view weapon look override: positions and normals as the model has them
+    const Prog& G = w.progs[o.ghostProg]; const size_t floats = G.stride / 4; std::vector<float> vb(nv * floats);
+    for (size_t v = 0; v < nv; ++v) { size_t at = v * floats; for (auto& a : G.inputs) { for (int c = 0; c < a.second; ++c) { float x = 0;
+      if (a.first == "position") x = pos[v * 3 + c]; else if (a.first == "normal") x = nrm[v * 3 + c]; else if (a.first == "uv") x = uv[v * 2 + c]; else if (a.first == "color") x = c < 3 ? col[v * 3 + c] : 1.f;
+      vb[at + c] = x; } at += (size_t)a.second; } }
+    m.ghostVb = makeBuf(w.c, vb.size() * 4, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT); memcpy(m.ghostVb.ptr, vb.data(), vb.size() * 4); m.ghostCount = (uint32_t)idx.size();
+  }
   m.ib = makeBuf(w.c, idx.size() * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT); memcpy(m.ib.ptr, idx.data(), idx.size() * 4);
   for (auto& r : raws) { GeoPart g; g.first = r.first; g.count = r.count; memcpy(g.color, r.color, 24); g.rough = r.rough; g.metal = r.metal; g.opacity = r.opacity; if (tint) for (int c = 0; c < 3; ++c) g.color[c] = replaceTint ? tint[c] : g.color[c] * tint[c]; if (!r.rgba.empty()) { { const LoadTimer timer("texture", id); g.tex = makeTexture(w.c, r.rgba.data(), r.iw, r.ih, false, true, id.c_str()); }   /* a record's images are sRGB colour, raw or decoded (model-loader.js colorSpace 'srgb') */ g.hasTex = true; g.flat = r.flat; g.clamp = r.icon; }
     const int p = progOf[m.parts.size()]; if (p != m.prog) { g.prog = p; g.vb = (uint32_t)(std::find(variants.begin(), variants.end(), p) - variants.begin()); } m.parts.push_back(std::move(g)); }
@@ -309,10 +329,33 @@ static int objModelFromRecord(World::Impl& w, const std::string& id, const std::
   const int handle = (int)o.models.size(); o.models.push_back(std::move(m)); o.modelByFile[id] = handle; return handle;
 }
 
+// The view weapon look program: lit lambert (one directional light, no hemisphere lights, no fog, as every view weapon program), no map, not opaque; one descriptor set and one material block shared by every gun object.
+// Built at load so nothing compiles in play; the colour and opacity are written in place when the look changes.
+static void objInitGhostGun(World::Impl& w) {
+  World::Impl::Obj& o = *w.obj; if (o.ghostClass < 0) return;
+  const int program = objProgram(w, "FAMILY_LIT", 0u, 1, 0, 0); const Prog& P = w.progs[program];
+  const size_t stageBytes = 256, matOff = w.matBump; w.matBump += 512 + stageBytes; if (w.matBump > w.matBuf.size) fatal("material buffer full for the view weapon look");
+  VkDescriptorSet set; VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; ai.descriptorPool = w.pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &P.set2; NC_CK(vkAllocateDescriptorSets(w.c.dev, &ai, &set));
+  const size_t stageOff = matOff + 512; std::vector<VkWriteDescriptorSet> ws; VkDescriptorBufferInfo bi[2] = {{w.matBuf.buf, matOff, 512}, {w.matBuf.buf, stageOff, 256}}; std::vector<VkDescriptorImageInfo> ii; ii.reserve(16);
+  for (uint32_t b = 0; b < 2; ++b) { VkWriteDescriptorSet wr = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; wr.dstSet = set; wr.dstBinding = b; wr.descriptorCount = 1; wr.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; wr.pBufferInfo = &bi[b]; ws.push_back(wr); }
+  for (auto& u : P.slots) { if (u.block != BLK_SAMPLER) continue; const size_t first = ii.size(); for (uint32_t k = 0; k < (u.count ? u.count : 1); ++k) ii.push_back({w.samp, o.checker.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+    VkWriteDescriptorSet wr = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; wr.dstSet = set; wr.dstBinding = u.binding; wr.descriptorCount = u.count ? u.count : 1; wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; wr.pImageInfo = &ii[first]; ws.push_back(wr); }
+  vkUpdateDescriptorSets(w.c.dev, (uint32_t)ws.size(), ws.data(), 0, nullptr);
+  uint8_t* mb = w.matBuf.ptr + matOff; memset(mb, 0, 512); memset(w.matBuf.ptr + stageOff, 0, stageBytes);
+  const double white[3] = {1, 1, 1}, one[1] = {1}, zero3[3] = {0, 0, 0}, rough[1] = {1}, metal[1] = {0}, at0[1] = {0}, mt[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+  for (auto& u : P.slots) { if (u.block != BLK_MATERIAL) continue; const std::string n(P.names + u.nameOffset, u.nameLen);
+    if (n == "diffuse") { putSlot(mb, u, white, 3); o.ghostDiffuse = (float*)(mb + u.offset); } else if (n == "emissive") putSlot(mb, u, zero3, 3); else if (n == "opacity") { putSlot(mb, u, one, 1); o.ghostOpacity = (float*)(mb + u.offset); }
+    else if (n == "roughness") putSlot(mb, u, rough, 1); else if (n == "metalness") putSlot(mb, u, metal, 1); else if (n == "alphaTest") putSlot(mb, u, at0, 1);
+    else if (n == "mapTransform" || n == "emissiveMapTransform") putSlot(mb, u, mt, 9); }
+  o.ghostProg = program; o.ghostSet = set;
+  logf("view weapon look ready: class %d, program %d", o.ghostClass, program);
+}
+
 // A model that is no longer drawn (its nodes are gone and the device is idle): buffers and images are freed, its descriptor sets and material blocks go to the spare list. The slot in `models` stays (indices are handles).
 static void objReleaseModel(World::Impl& w, int model) {
   World::Impl::Obj& o = *w.obj; if (model < 0 || model >= (int)o.models.size()) return; ObjModel& m = o.models[(size_t)model]; const VkDevice dev = w.c.dev;
   for (Buf& b : m.altVb) { vkDestroyBuffer(dev, b.buf, nullptr); vkFreeMemory(dev, b.mem, nullptr); }
+  if (m.ghostVb.buf) { vkDestroyBuffer(dev, m.ghostVb.buf, nullptr); vkFreeMemory(dev, m.ghostVb.mem, nullptr); }
   for (Buf* b : {&m.vb, &m.ib}) if (b->buf) { vkDestroyBuffer(dev, b->buf, nullptr); vkFreeMemory(dev, b->mem, nullptr); }
   for (GeoPart& g : m.parts) if (g.hasTex) { vkDestroyImageView(dev, g.tex.view, nullptr); vkDestroyImage(dev, g.tex.img, nullptr); vkFreeMemory(dev, g.tex.mem, nullptr); }
   for (size_t i = 0; i < m.sets.size() && i < m.matOffs.size(); ++i) o.freeSlots[i < m.parts.size() && m.parts[i].prog >= 0 ? m.parts[i].prog : m.prog].push_back({m.sets[i], m.matOffs[i]});
@@ -426,6 +469,7 @@ static int objAddNode(World::Impl& w, int model, double radius, int materialClas
   uint32_t* flags = (uint32_t*)rc_scene_array(A_FLAGS); uint32_t* layers = (uint32_t*)rc_scene_array(A_LAYERS); uint32_t* claim = (uint32_t*)rc_scene_array(A_CLAIM_MASK);
   parent[node] = -1; for (int k = 0; k < 3; ++k) scale[node * 3 + k] = 1; quat[node * 4] = quat[node * 4 + 1] = quat[node * 4 + 2] = 0; quat[node * 4 + 3] = 1;
   sphere[node * 4] = sphere[node * 4 + 1] = sphere[node * 4 + 2] = 0; sphere[node * 4 + 3] = radius; flags[node] |= NODE_MESH | NODE_CLAIMED; layers[node] = layer; claim[node] = layer; material[node] = materialClass;
+  if (layer == 2u) { o.gunNodes.push_back({node, materialClass}); if (o.ghostOn && o.ghostClass >= 0) material[node] = o.ghostClass; }   // a view weapon node: follows the look switch
   const int handle = (int)o.insts.size(); objectId[node] = 100 + handle; o.insts.push_back({node, model}); if ((int)o.modelOfObjectId.size() <= handle) o.modelOfObjectId.resize((size_t)handle + 1, -1); o.modelOfObjectId[handle] = model;
   return handle;
 }
