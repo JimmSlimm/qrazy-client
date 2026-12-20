@@ -198,8 +198,10 @@ def main():
         raise ValueError('A native Wayland desktop session is required; Xorg is not supported')
     environment=dict(os.environ,QRAZY_ROOT=str(ROOT),QRAZY_LOCK_FD=str(host_lock),QRAZY_INSTALLED_VERSION=version,SDL_VIDEO_DRIVER='wayland',LD_LIBRARY_PATH=str(ROOT/'runtime'))
     for key in ('LD_PRELOAD','NODE_OPTIONS','NODE_PATH','QRAZY_PROTOTYPE_ROOT','QRAZY_PROTOTYPE_LOCK_FD'):environment.pop(key,None)
-    # Parent retains locks through child CEF shutdown and installation. No relaunch.
-    code=run_logged([str(ROOT/'runtime/qrazy-sdl-cef')],profile,cwd=ROOT/'runtime',env=environment,pass_fds=(host_lock,))
+    # Keep both locks while replacing the exited runtime. Installation stays a separate action.
+    while True:
+        code=run_logged([str(ROOT/'runtime/qrazy-sdl-cef')],profile,cwd=ROOT/'runtime',env=environment,pass_fds=(host_lock,))
+        if code!=43:break
     outcome=None
     if code==42:
         outcome=install_update(profile,version)

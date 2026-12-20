@@ -1,6 +1,21 @@
 {
   "releases": [
     {
+      "version": "0.9.5",
+      "date": "2026-12-20",
+      "added": [
+        "Windows and Linux: Restart Qrazy from the game update popup to load a new core."
+      ],
+      "changed": [
+        "Windows and Linux: Downloaded maps now use regular PK3 files; cached maps convert locally without downloading again.",
+        "Windows and Linux: Game core updates download directly from Cloudflare R2."
+      ],
+      "fixed": [
+        "Your character's death sound plays when you hit a death trigger.",
+        "Linux: Retry and restart instructions show when the menu process disappears."
+      ]
+    },
+    {
       "version": "0.9.4",
       "date": "2026-12-19",
       "added": [

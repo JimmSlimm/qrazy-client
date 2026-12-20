@@ -21,6 +21,29 @@ inline CefRefPtr<CefDictionaryValue> NativeAssetHeader(const std::filesystem::pa
   uint32_t len=0;memcpy(&len,header+4,4);if(len==0||len>AssetHeader-8)return nullptr;
   auto v=CefParseJSON(std::string(reinterpret_cast<char*>(header+8),len),JSON_PARSER_RFC);if(!v||v->GetType()!=VTYPE_DICTIONARY)return nullptr;return v->GetDictionary();
 }
+// A migrated map keeps the original key's QAS1 header as its index.
+inline bool MapLeaf(const std::string& name){
+  if(name.size()<5||name.size()>240||name.find_first_of("/\\:\"<>|?*")!=std::string::npos)return false;
+  for(unsigned char c:name)if(c<32||c==127)return false;
+  auto ext=name.substr(name.size()-4);
+  for(char& c:ext)c=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return ext==".pk3";
+}
+inline std::filesystem::path MapPayload(const std::filesystem::path& index,const std::string& key){
+  auto d=NativeAssetHeader(index);
+  if(!d||d->GetString("kind")!="map"||d->GetString("key")!=key||d->GetInt("size")<=0)return {};
+  std::error_code ec;
+  const auto size=static_cast<uint64_t>(d->GetInt("size"));
+  const auto stored=std::filesystem::file_size(index,ec);
+  if(ec)return {};
+  if(stored==AssetHeader+size)return index;
+  const std::string name=d->GetString("pk3");
+  if(stored!=AssetHeader||!MapLeaf(name))return {};
+  auto path=index.parent_path()/std::filesystem::u8path(name);
+  if(!std::filesystem::is_regular_file(std::filesystem::symlink_status(path,ec))||
+     std::filesystem::file_size(path,ec)!=size||ec)return {};
+  return path;
+}
 inline uint64_t NativePayloadSize(const std::filesystem::path& path){
   auto d=NativeAssetHeader(path);return d&&d->GetType("size")==VTYPE_INT?static_cast<uint64_t>(d->GetInt("size")):0;
 }
@@ -88,12 +111,12 @@ bool ParseNativeMatch(const std::string& json,AssetPath assetPath,const std::fil
       continue;
     }
     if(kind!="map"&&kind!="shader"&&kind!="texture"&&kind!="sound")continue;
-    auto path=assetPath(kind,key);std::error_code ec;if(path.empty()||!std::filesystem::is_regular_file(path,ec)){out.error="asset not stored: "+kind;out.code="asset";return false;}   /* a QAS1 file: the archive starts after the header */
+    auto path=assetPath(kind,key);std::error_code ec;if(path.empty()||!std::filesystem::is_regular_file(path,ec)){out.error="asset not stored: "+kind;out.code="asset";return false;}
     const std::string p=path.string();if(!NativeText(p,1024)){out.error="asset path unusable";out.code="asset";return false;}
     const std::string oaShaders="https://qrazy-oa-cache.invalid/oa-shaders.pk3";
     const bool openArena=kind=="shader"&&(key==oaShaders||key.rfind(oaShaders+"?",0)==0);
     const bool pooled=kind=="shader"&&a->GetType("shaderTier")==VTYPE_INT&&a->GetInt("shaderTier")==0;
-    cmd+=std::string(openArena?" --oa-pk3 ":pooled?" --pooled-pk3 ":" --pk3 ")+"\""+p+"@"+std::to_string(AssetHeader)+"\"";++mounted;
+    cmd+=std::string(openArena?" --oa-pk3 ":pooled?" --pooled-pk3 ":" --pk3 ")+"\""+p+"@"+std::to_string(kind=="map"&&path.extension()!=".asset"?0:AssetHeader)+"\"";++mounted;
   }
   if(cmd.find(" --audio-feed")!=std::string::npos){
     for(const std::string& p:NativeFunnyPacks(store))

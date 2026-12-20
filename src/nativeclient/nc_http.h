@@ -1,6 +1,6 @@
 // One blocking GET from the hosted HTTPS origin, or localhost HTTP in staging mode.
 // Bodies larger than maxBytes are rejected. Redirects are refused, except for core library files
-// from the release origin (coreFile): one manual hop to https://s3.filebase.io/ only.
+// from the release origin (coreFile): one manual hop to the pinned R2 or legacy Filebase destination.
 #pragma once
 #include <cstddef>
 #include <cstdint>

@@ -171,7 +171,8 @@ bool Mount(const Request& request, AssetPath assetPath, nc::FileSource& files, s
     const size_t offset = path.rfind('@');
     if (tier >= 0) {
       if (offset == std::string::npos ||
-          !files.mountZip(path.substr(0, offset), &reason, QrazyNativeMatch::AssetHeader, tier))
+          !files.mountZip(path.substr(0, offset), &reason,
+                          path.substr(offset) == "@0" ? 0 : QrazyNativeMatch::AssetHeader, tier))
         return false;
     } else {
       const size_t eq = path.find('='), plus = path.rfind('+');

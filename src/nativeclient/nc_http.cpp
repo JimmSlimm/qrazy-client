@@ -25,8 +25,8 @@ static std::atomic<size_t> g_received{0};
 size_t httpReceived() { return g_received; }
 
 #if defined(NC_WINDOWS)
-// One GET with redirects off. Filebase hops (external=true) are re-checked after cracking:
-// https, host s3.filebase.io, port 443; cookies are disabled and only the presigned URL is sent.
+// One GET with redirects off. Storage hops (external=true) are re-checked after cracking:
+// https, pinned host, port 443; cookies are disabled and only the presigned URL is sent.
 static bool fetchOnce(const std::string& url, bool staging, bool external, bool sendCoreHeader, std::vector<uint8_t>& body,
                       size_t maxBytes, long& status, std::string& location, std::string& error, int timeoutMs) {
   body.clear(); status = 0; location.clear();
@@ -35,7 +35,8 @@ static bool fetchOnce(const std::string& url, bool staging, bool external, bool 
   if (!WinHttpCrackUrl(w.c_str(), 0, 0, &uc) || !uc.lpszHostName || !uc.dwHostNameLength) { error = "bad address"; return false; }
   const std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
   if (uc.dwUserNameLength || uc.dwPasswordLength) { error = "bad address"; return false; }
-  if (external && (uc.nScheme != INTERNET_SCHEME_HTTPS || uc.nPort != INTERNET_DEFAULT_HTTPS_PORT || host != L"s3.filebase.io")) {
+  if (external && (uc.nScheme != INTERNET_SCHEME_HTTPS || uc.nPort != INTERNET_DEFAULT_HTTPS_PORT || !isAllowedCoreRedirect(url) ||
+                   w.compare(8, w.find(L'/', 8) - 8, host) != 0)) {
     error = "redirect refused (host " + redirectHostForLog(url) + ")"; return false;
   }
   std::wstring requestPath = uc.lpszUrlPath ? std::wstring(uc.lpszUrlPath, uc.dwUrlPathLength) : L"/";
@@ -96,7 +97,7 @@ static size_t onData(char* bytes, size_t size, size_t count, void* user) {
   }
   return length;
 }
-// One GET with redirects off. Filebase hops (external=true) are https only; curl's cookie engine
+// One GET with redirects off. Storage hops (external=true) are https only; curl's cookie engine
 // stays off and no auth or custom headers are set, so only the presigned URL is sent.
 static bool fetchOnce(const std::string& url, bool staging, bool external, bool sendCoreHeader, std::vector<uint8_t>& body,
                       size_t maxBytes, long& status, std::string& location, std::string& error, int timeoutMs) {

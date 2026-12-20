@@ -87,6 +87,7 @@ unsigned copied_this_pass = 0, dropped_this_pass = 0;
 double copy_ms = 0, swap_ms = 0, pump_ms = 0, import_ms = 0, wait_ms = 0;unsigned passes = 0;
 std::string bridge_source;
 std::string close_action;
+int CloseCode(int result){return result||close_action.empty()?result:close_action=="restart"?43:42;}
 std::string installed_title="Qrazy";
 bool amd_mesa_renderer = false;
 /* NVIDIA cannot render into the linear DMA-BUFs CEF asks for in shared-texture OSR (chromiumembedded/cef#4237), so no frame
@@ -199,7 +200,7 @@ class Native final : public CefV8Handler {
     if (!frame || !frame->IsMain() || !Trusted(frame->GetURL()) || args.size() != 3 || !args[2]->IsString() || args[2]->GetStringValue().length()>1500000 ||
         !args[0]->IsString() || !args[1]->IsInt()) { exception = "Unauthorized native bridge call"; return true; }
     const auto op = args[0]->GetStringValue().ToString();
-    if (op != "model-import" && op != "capture" && op != "release" && op != "clock" && op != "quit" && op != "core-state" && op != "fullscreen-state" && op != "fullscreen-toggle" && op != "assets" && op != "status" && op != "refresh-game" && op != "retry" && op != "diagnostics" && op != "clipboard-write" && op != "config-import" && op != "config-export" && op != "update-notice" && op != "update-state" && op != "update-check" && op != "update-install" && op != "changelog" && op != "open-folder" && op != "menu-entry-get" && op != "menu-entry-set" && op != "vsync-get" && op != "vsync-set" && op != "max-fps-get" && op != "max-fps-set" && op != "background-max-fps-get" && op != "background-max-fps-set" && op != "steam-start" && op != "steam-cancel") {
+    if (op != "model-import" && op != "capture" && op != "release" && op != "clock" && op != "quit" && op != "core-state" && op != "fullscreen-state" && op != "fullscreen-toggle" && op != "assets" && op != "status" && op != "restart-game" && op != "refresh-game" && op != "retry" && op != "diagnostics" && op != "clipboard-write" && op != "config-import" && op != "config-export" && op != "update-notice" && op != "update-state" && op != "update-check" && op != "update-install" && op != "changelog" && op != "open-folder" && op != "menu-entry-get" && op != "menu-entry-set" && op != "vsync-get" && op != "vsync-set" && op != "max-fps-get" && op != "max-fps-set" && op != "background-max-fps-get" && op != "background-max-fps-set" && op != "steam-start" && op != "steam-cancel") {
       exception = "Unknown native operation"; return true;
     }
     auto message = CefProcessMessage::Create("qrazy-command-v1");
@@ -460,7 +461,7 @@ class Client final :
 #ifdef NC_PRIVATE_ROOM
                      public CefJSDialogHandler,
 #endif
-                     public DesktopPolicy::RecoveryState, public CefClient, public CefRenderHandler, public CefLifeSpanHandler,
+                     public DesktopPolicy::RecoveryState, public CefClient, public CefFrameHandler, public CefRenderHandler, public CefLifeSpanHandler,
                      public CefRequestHandler, public CefDisplayHandler, public CefLoadHandler, public CefDownloadHandler, public CefDialogHandler,public CefPermissionHandler,public CefContextMenuHandler {
  public:
   CefRefPtr<CefBrowser> browser;
@@ -602,6 +603,7 @@ class Client final :
   }
   void OnLoadEnd(CefRefPtr<CefBrowser>,CefRefPtr<CefFrame> frame,int code) override {
     if(!frame->IsMain()||!loading||recovering||!Trusted(frame->GetURL()))return;
+    renderer_failed=false; detached_until=0;
     if(code>=400){Fail("GAME SERVER UNAVAILABLE",code==502||code==503||code==504);return;}
     if(!FinishLoad(Trusted(frame->GetURL()),code))return;
     frame->ExecuteJavaScript(kFreezeLogJs,kFreezeLogUrl,0);
@@ -638,9 +640,28 @@ class Client final :
     browser->GetHost()->SetAudioMuted(true);
     browser->GetMainFrame()->LoadURL(Origin());
   }
+  // A killed Linux zygote can leave a detached page without a termination callback.
+  uint64_t detached_until = 0;
+  bool renderer_failed = false;
+  CefRefPtr<CefFrameHandler> GetFrameHandler() override { return this; }
+  void OnFrameDetached(CefRefPtr<CefBrowser> owner,CefRefPtr<CefFrame> frame) override {
+    if(closing || !browser || !frame->IsMain())return;
+    auto main=owner->GetMainFrame();
+    if(main && main->GetIdentifier()==frame->GetIdentifier())
+      detached_until=SDL_GetTicks()+1000;
+  }
+  void OnFrameAttached(CefRefPtr<CefBrowser>,CefRefPtr<CefFrame> frame,bool) override {
+    if(frame->IsMain())detached_until=0;
+  }
   void PumpRetry() {
     if(closing||!browser)return;
     auto now=SDL_GetTicks();
+    if(detached_until && now>=detached_until && !MatchShown() && !loading && !recovering){
+      detached_until=0;
+      renderer_failed=true;
+      Fail("MENU DISCONNECTED");
+      return;
+    }
     if(server_retry.Expire(now)){browser->StopLoad();Fail("RETRY WINDOW EXPIRED");server_retry.expired=true;return;}
     if(loading&&server_retry.pending&&now-connect_started>=QrazyWindows::ServerConnectTimeoutMs){browser->StopLoad();Fail("CONNECTION TIMED OUT",true);}
     if(server_retry.Due(now))Retry(true);
@@ -742,6 +763,7 @@ class Client final :
     return false;
   }
   void OnRenderProcessTerminated(CefRefPtr<CefBrowser>, TerminationStatus, int code, const CefString&) override {
+    renderer_failed=true; detached_until=0;
     Fail("RENDERER FAILED"); ++errors; if(hidden_check)closing=true;
     std::fprintf(stderr, "QRAZY renderer terminated code=%d\n",code);
   }
@@ -966,6 +988,10 @@ class Client final :
 #else
       result->SetBool("ok",false);
 #endif
+    } else if(op=="restart-game") {
+      const bool ok=browser&&!install_confirmation&&DesktopPolicy::AllowCloseAction(closing,recovering,loading,captured,PageFocused(),hidden_check);
+      result->SetBool("ok",ok);
+      if(ok){close_action="restart";Release("restart");closing=true;browser->GetHost()->CloseBrowser(true);}
     } else if(op=="refresh-game") {
       bool ok=browser&&!closing&&!loading&&!hidden_check&&PageFocused();result->SetBool("ok",ok);
       if(ok){Release("refresh");ResetWorkers();BeginLoad();connect_started=SDL_GetTicks();server_retry.Start(connect_started);server_retry.Attempt(connect_started);popup_visible=false;selection.clear();CancelPreedit();browser->GetHost()->SetAudioMuted(true);browser->ReloadIgnoreCache();}
@@ -1684,6 +1710,8 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
       auto begin = std::chrono::steady_clock::now();
       if (window_free && !hidden_check && background_due) {
         if (client->install_confirmation) shown = client->DrawCard("INSTALL VERIFIED UPDATE","QRAZY WILL CLOSE. REOPEN MANUALLY",true);
+        else if (client->recovering && client->renderer_failed)
+          shown = client->DrawCard("MENU DISCONNECTED","PRESS R TO RETRY OR REOPEN QRAZY",false);
         else if (native_card) {
           char status[160];auto now=SDL_GetTicks();
           if(server_retry.expired)std::snprintf(status,sizeof(status),"RETRIES STOPPED AFTER 5 MINUTES");
@@ -1750,7 +1778,7 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
     if(!close_action.empty()&&!DesktopPolicy::ShutdownReady(requested,flushed->done))
       std::fprintf(stderr,"QRAZY offline action refused: cookie flush failed or timed out; runtime unchanged\n");
     /* Data is saved. If Chromium or the graphics driver hangs from here on, end this process instead of leaving the user waiting. */
-    std::thread([code = result == 0 && !close_action.empty() ? 42 : result] {
+    std::thread([code = CloseCode(result)] {
       std::this_thread::sleep_for(std::chrono::seconds(2));
       std::fprintf(stderr, "QRAZY quit forced: shutdown still running after 2 s\n");
       _exit(code);
@@ -1762,7 +1790,7 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
   CefShutdown(); shutdown_step("chromium-closed"); app=nullptr; menu_presenter.Shutdown(); SDL_DestroyWindow(window); SDL_Quit();
   update_worker.Stop();desktop_worker.Stop(); std::fprintf(stderr, "QRAZY quit worker-stopped\n");
   if(result==0)pacing.MarkClean(); /* anything else leaves the marker, which switches the experiment off next start */
-  if(result==0&&!close_action.empty())return 42; // Launcher installs only after this orderly, flushed shutdown.
+  if(result==0&&!close_action.empty())return CloseCode(result); // Launcher acts only after orderly shutdown.
   return result;
 }
 

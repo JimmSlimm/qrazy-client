@@ -320,7 +320,7 @@ template<class F> bool ToMain(F f){ /* true: queued for this loop's thread, the 
 bool Focused(){return native_window?GetForegroundWindow()==hwnd:SDL_GetKeyboardFocus()==window;}
 std::string bridge_source;
 QrazyWindows::AssetWorker asset_worker;
-Production::Worker updater_worker;bool install_requested=false;std::atomic<Uint64> update_gesture{0};
+Production::Worker updater_worker;bool install_requested=false,restart_requested=false;std::atomic<Uint64> update_gesture{0};
 #include "bridge_binding.h"
 #include "window_state.h"
 // Native mode: clicks land in the CEF child, which SDL never sees, so the update-button gesture is taken from the real OS mouse message.
@@ -1057,6 +1057,12 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
       result->SetBool("ok",false);
 #endif
     }else if(op=="quit"){QuitLog("close: qrazyDesktop.quit op");Release("quit");closing=true;}
+    else if(op=="restart-game") {
+      const auto gesture=update_gesture.exchange(0);
+      const bool ok=browser&&menu&&!fatal&&gesture&&SDL_GetTicksNS()-gesture<=2'000'000'000ull;
+      result->SetBool("ok",ok);
+      if(ok){restart_requested=true;Release("restart");closing=true;}
+    }
     else if(op=="refresh-game") {
       bool ok=browser&&!closing&&!fatal&&!loading&&Focused();
       result->SetBool("ok",ok);
@@ -1154,7 +1160,6 @@ int Run(HINSTANCE instance,void* sandbox) {
   const auto nativeFixDir=std::filesystem::temp_directory_path(error)/"qrazy-native-match";
 #endif
 #endif
-  asset_worker.Start(profile);
   SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER,"1");SDL_SetHint(SDL_HINT_MOUSE_AUTO_CAPTURE,"0");
   SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE,"0");SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SPEED_SCALE,"1");
   EnsureNormalPriority();
@@ -1192,6 +1197,7 @@ int Run(HINSTANCE instance,void* sandbox) {
   CefString(&settings.root_cache_path)=profile.wstring();CefString(&settings.cache_path)=profile.wstring();
   CefString(&settings.resources_dir_path)=root.wstring();CefString(&settings.locales_dir_path)=(root/"locales").wstring();
   if(!CefInitialize(args,settings,app,sandbox))return 4;
+  asset_worker.Start(profile);
   const auto version_state=version_lookup.get();
   if(!version_state.empty()) {
     auto parsed=CefParseJSON(version_state,JSON_PARSER_RFC);
@@ -1352,7 +1358,7 @@ int Run(HINSTANCE instance,void* sandbox) {
       }
       if(move_batch->GetSize()&&client->browser){auto d=Dict();d->SetString("type","move");d->SetList("samples",move_batch);client->Send(d);}
       if(captured&&!ConfineCapturedCursor())client->Release("cursor-confinement-lost");
-      if(closing&&!close_sent_ns){close_sent_ns=SDL_GetTicksNS();StartQuitWatchdog(install_requested?Production::InstallExit:0);
+      if(closing&&!close_sent_ns){close_sent_ns=SDL_GetTicksNS();StartQuitWatchdog(install_requested?Production::InstallExit:restart_requested?Production::RestartExit:0);
 #if defined(QRAZY_TRUE_CLIENT)||defined(QRAZY_NATIVE_CLIENT)
         if(native_match_state&&client->browser){native_match_state=0;client->Host([js=NativeStateScript("ended","","window")](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(js,"qrazy-native-state",0);});}
         if(tc_started){QuitLog("close: stopping native view");tc_set_visible(false);tc_stop();tc_started=false;tc_on=false;tc_view_on=false;QuitLog("close: native view stopped");}
@@ -1567,7 +1573,7 @@ int Run(HINSTANCE instance,void* sandbox) {
   if(native_child){DestroyWindow(native_child);native_child=nullptr;}
 #endif
 #endif
-  NetDiag::Stop();updater_worker.Stop();asset_worker.Stop();CefShutdown();app=nullptr;if(renderer)SDL_DestroyRenderer(renderer);SDL_DestroyWindow(window);SDL_Quit();return !result&&install_requested?Production::InstallExit:result;
+  NetDiag::Stop();updater_worker.Stop();asset_worker.Stop();CefShutdown();app=nullptr;if(renderer)SDL_DestroyRenderer(renderer);SDL_DestroyWindow(window);SDL_Quit();return result?result:install_requested?Production::InstallExit:restart_requested?Production::RestartExit:0;
 }
 } // namespace
 CEF_BOOTSTRAP_EXPORT int RunWinMain(HINSTANCE instance,LPWSTR,int,void* sandbox,cef_version_info_t*){return Run(instance,sandbox);}

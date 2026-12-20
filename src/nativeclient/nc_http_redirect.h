@@ -1,4 +1,4 @@
-// Core library downloads: one optional, manually followed redirect to Filebase.
+// Core library downloads: one optional, manually followed redirect to R2 or the previous Filebase origin.
 // Pure logic (no platform HTTP), so the allow-list and hop rules can be tested alone.
 #pragma once
 #include <cstdint>
@@ -8,14 +8,18 @@
 
 namespace nc {
 
-static constexpr char kCoreRedirectPrefix[] = "https://s3.filebase.io/";
+static constexpr char kCoreR2Prefix[] = "https://9760015e8dda58dc08fee0c525974236.r2.cloudflarestorage.com/qrazy-storage/native/";
+static constexpr char kLegacyCorePrefix[] = "https://s3.filebase.io/";
 
-// Accepts only https://s3.filebase.io/<path>: exact host, default port, no userinfo,
+// Accept only a pinned HTTPS prefix: exact host, default port, no userinfo,
 // no whitespace, control characters or backslashes.
 inline bool isAllowedCoreRedirect(const std::string& location) {
-  const std::string prefix = kCoreRedirectPrefix;
-  if (location.size() <= prefix.size() || location.size() > 8192) return false;
-  if (location.compare(0, prefix.size(), prefix) != 0) return false;
+  if (location.size() > 8192) return false;
+  if (location.rfind(kCoreR2Prefix, 0) == 0) {
+    // Core filenames are plain ASCII. Exclude traversal, escaped separators and fragments.
+    const auto file = location.substr(sizeof(kCoreR2Prefix)-1, location.find('?')-(sizeof(kCoreR2Prefix)-1));
+    if (file.empty() || file == "." || file == ".." || file.find_first_of("/%#") != std::string::npos) return false;
+  } else if (location.rfind(kLegacyCorePrefix, 0) != 0 || location.size() < sizeof(kLegacyCorePrefix)) return false;
   for (unsigned char ch : location)
     if (ch <= 0x20 || ch >= 0x7f || ch == '\\') return false;
   return true;
@@ -61,11 +65,9 @@ inline bool coreGet(const HttpFetch& fetch, const HttpLog& log, const std::strin
                                            : "HTTP " + std::to_string(hopStatus);
   }
   body.clear();
-  log("core download: Filebase download failed (" + hopError + "), retrying from origin");
-  status = 0; location.clear();
-  if (!fetch(originUrl, false, body, status, location, error)) { body.clear(); return false; }
-  if (status == 200) return true;
-  body.clear(); error = "HTTP " + std::to_string(status); return false;
+  error = "core download failed: " + hopError;
+  log(error);
+  return false;
 }
 
 }  // namespace nc

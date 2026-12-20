@@ -71,6 +71,7 @@ class View {
     auto file = profile / "desktop-assets" / (nc::sha256Hex(name.data(), name.size()) + ".asset");
     std::error_code error;
     if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(file, error))) return {};
+    if (kind == "map") return QrazyNativeMatch::MapPayload(file, key);
     const auto bytes = QrazyNativeMatch::NativePayloadSize(file);
     if (!bytes || std::filesystem::file_size(file, error) != QrazyNativeMatch::AssetHeader + bytes || error) return {};
     return file;

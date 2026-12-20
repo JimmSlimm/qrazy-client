@@ -98,9 +98,12 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR command,int) {
   SetEnvironmentVariableW(L"SHIM_MCCOMPAT",L"0x800000001");
   if(!SetEnvironmentVariableW(L"QRAZY_SDLCEF_ROOT",root.c_str())||
      !SetEnvironmentVariableW(QrazyDestination::LocalhostMarker,local?L"1":L"0"))return 2;
+  DWORD code;
+  do {
   auto cmd=Production::Quote(exe.wstring());STARTUPINFOW startup{};startup.cb=sizeof(startup);PROCESS_INFORMATION process{};
   if(!CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,0,nullptr,runtime.c_str(),&startup,&process))return Failure(L"Unable to start the verified Qrazy runtime.");
-  CloseHandle(process.hThread);WaitForSingleObject(process.hProcess,INFINITE);DWORD code=1;GetExitCodeProcess(process.hProcess,&code);CloseHandle(process.hProcess);
+  CloseHandle(process.hThread);WaitForSingleObject(process.hProcess,INFINITE);code=1;GetExitCodeProcess(process.hProcess,&code);CloseHandle(process.hProcess);
+  } while(code==Production::RestartExit);
 #ifdef QRAZY_STAGE0
   if(code==Production::InstallExit)return 2;
 #endif

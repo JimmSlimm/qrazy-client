@@ -43,6 +43,31 @@ def sync_directory(directory):
     try: os.fsync(fd)
     finally: os.close(fd)
 
+def map_leaf(key):
+    from urllib.parse import unquote
+    prefix='https://qrazy-pk3-cache.invalid/'
+    if not key.startswith(prefix): return None
+    name=unquote(key[len(prefix):].split('?',1)[0])
+    return name if valid_leaf(name) else None
+
+def valid_leaf(name):
+    return isinstance(name,str) and 4<len(name.encode())<=240 and name.lower().endswith('.pk3') and not re.search(r'[\x00-\x1f\x7f/\\:"<>|?*]',name)
+
+def asset_header(f):
+    header=read_all(f,HEADER)
+    length=struct.unpack('<I',header[4:8])[0]
+    if header[:4]!=b'QAS1' or not 1<=length<=HEADER-8: raise ValueError('Invalid asset header')
+    data=json.loads(header[8:8+length])
+    if not isinstance(data,dict): raise ValueError('Invalid asset header')
+    return data
+
+def write_header(f,metadata):
+    data=encoded(metadata)
+    if len(data)>HEADER-8: raise ValueError('Asset metadata too large')
+    f.seek(0)
+    write_all(f,(b'QAS1'+struct.pack('<I',len(data))+data).ljust(HEADER,b'\0'))
+    os.fsync(f.fileno())
+
 class Assets:
     def __init__(self, profile, max_bytes=TOTAL, reserve=RESERVE):
         self.directory = safe_directory(pathlib.Path(profile)/'desktop-assets')
@@ -81,25 +106,87 @@ class Assets:
             raise ValueError('Unknown or expired transfer')
         self.transfers[token]['touched'] = time.monotonic()
         return self.transfers[token]
+    def publish_map(self,temp,index,name,data):
+        # Never replace a player's file or another version. Publish the index last.
+        meta=self.directory/(str(uuid.uuid4())+'.partial')
+        try:
+            for leaf in (name,index.stem+'.pk3'):
+                target=self.directory/leaf
+                if target.is_symlink(): continue
+                try: os.link(temp,target)
+                except FileExistsError: pass
+                with open_file(target,os.O_RDONLY|os.O_NONBLOCK) as check:
+                    if os.fstat(check.fileno()).st_size!=data['size']: continue
+                    sha=hashlib.sha256()
+                    for chunk in iter(lambda: check.read(CHUNK),b''): sha.update(chunk)
+                    if sha.hexdigest()!=data['sha256']: continue
+                with open_file(meta,os.O_RDWR|os.O_CREAT|os.O_EXCL) as f:
+                    write_header(f,dict(data,pk3=leaf))
+                sync_directory(self.directory)
+                os.replace(meta,index)
+                sync_directory(self.directory)
+                return
+            raise ValueError('Map filename conflict or checksum mismatch')
+        finally: meta.unlink(missing_ok=True)
+
+    def migrate(self,requested=None):
+        # Yield between files so requests take priority over the one-time sweep.
+        try:
+            entries=(requested,) if requested else self.directory.glob('*.asset')
+            for index in entries:
+                yield
+                try:
+                    info=index.lstat()
+                    if not stat.S_ISREG(info.st_mode) or info.st_size<=HEADER: continue
+                    with open_file(index,os.O_RDONLY) as src:
+                        d=asset_header(src)
+                        if d['kind']!='map' or self.filename('map',d['key'])!=index: continue
+                        name=map_leaf(d['key'])
+                        if not name or not integer(d['size']) or not 0<d['size']<=LIMITS['map'] or not digest(d['sha256']): continue
+                        if os.fstat(src.fileno()).st_size!=HEADER+d['size']: continue
+                        disk=os.statvfs(self.directory)
+                        if disk.f_bavail*disk.f_frsize<self.reserve+d['size']+HEADER: continue
+                        temp=self.directory/(str(uuid.uuid4())+'.partial')
+                        try:
+                            with open_file(temp,os.O_RDWR|os.O_CREAT|os.O_EXCL) as out:
+                                sha=hashlib.sha256()
+                                for chunk in iter(lambda: src.read(CHUNK),b''):
+                                    sha.update(chunk)
+                                    write_all(out,chunk)
+                                if sha.hexdigest()!=d['sha256']: continue
+                                os.fsync(out.fileno())
+                            self.publish_map(temp,index,name,d)
+                        finally: temp.unlink(missing_ok=True)
+                except (OSError,ValueError,TypeError,KeyError): continue
+        except OSError: return
+
     def metadata(self, kind, key):
         filename = self.filename(kind, key)
         try: f = open_file(filename, os.O_RDONLY)
         except FileNotFoundError: return None
         try:
-            header = read_all(f, HEADER); length = struct.unpack('<I', header[4:8])[0]
-            if header[:4] != b'QAS1' or not 1 <= length <= HEADER-8: raise ValueError('Invalid asset header')
-            data = json.loads(header[8:8+length])
-            if data['kind'] != kind or data['key'] != key or not integer(data['size']) or not 1 <= data['size'] <= LIMITS[kind] or not digest(data['sha256']) or os.fstat(f.fileno()).st_size != HEADER+data['size']:
+            data=asset_header(f)
+            offset=HEADER
+            if kind=='map' and 'pk3' in data:
+                if not valid_leaf(data['pk3']): raise ValueError('Invalid map filename')
+                f.close()
+                try: f=open_file(self.directory/data['pk3'],os.O_RDONLY|os.O_NONBLOCK)
+                except FileNotFoundError: return None
+                offset=0
+            if data['kind'] != kind or data['key'] != key or not integer(data['size']) or not 1 <= data['size'] <= LIMITS[kind] or not digest(data['sha256']) or os.fstat(f.fileno()).st_size != offset+data['size']:
                 raise ValueError('Invalid or incomplete asset')
             return dict(data, file=f)
         except Exception: f.close(); raise
-    def has(self, kind, key):
+    def has(self, kind, key, inventory=False):
+        # Resolve the selected archive before handing its path to native play.
+        if kind=='map' and not inventory:
+            for _ in self.migrate(self.filename(kind,key)): pass
         t = self.metadata(kind,key)
         if t: t['file'].close()
         return bool(t)
     def hasMaps(self, keys):
         if not isinstance(keys,list) or not 1 <= len(keys) <= 4: raise ValueError('Invalid map list')
-        return [self.has('map',key) for key in keys]
+        return [self.has('map',key,inventory=True) for key in keys]
     def openRead(self, kind, key):
         self.room(); t = self.metadata(kind,key)
         if not t: return None
@@ -130,7 +217,8 @@ class Assets:
         token = str(uuid.uuid4()); temporary = self.directory/(token+'.partial')
         f = open_file(temporary,os.O_RDWR|os.O_CREAT|os.O_EXCL)
         self.transfers[token] = dict(mode='write',file=f,temporary=temporary,destination=destination,kind=kind,key=key,size=size,sha256=sha,offset=0,hash=hashlib.sha256(),touched=time.monotonic())
-        try: write_all(f,b'\0'*HEADER)
+        try:
+            if kind!='map' or not map_leaf(key): write_all(f,b'\0'*HEADER)
         except Exception: self.dispose(token); raise
         return dict(token=token,maxChunkBytes=CHUNK)
     def writeChunk(self, token, text):
@@ -147,8 +235,15 @@ class Assets:
             sha=t['hash'].hexdigest()
             if t['offset']!=t['size'] or t['sha256'] is not None and sha!=t['sha256']: raise ValueError('Incomplete asset or checksum mismatch')
             metadata=dict(kind=t['kind'],key=t['key'],size=t['size'],sha256=sha)
-            data=encoded(metadata); header=b'QAS1'+struct.pack('<I',len(data))+data
-            t['file'].seek(0); write_all(t['file'],header.ljust(HEADER,b'\0')); os.fsync(t['file'].fileno()); t['file'].close()
+            name=map_leaf(t['key']) if t['kind']=='map' else None
+            if name:
+                os.fsync(t['file'].fileno())
+                t['file'].close()
+                self.publish_map(t['temporary'],t['destination'],name,metadata)
+                self.dispose(token)
+                return metadata
+            write_header(t['file'],metadata)
+            t['file'].close()
             if t['destination'].is_symlink(): raise ValueError('Unsafe asset destination')
             os.replace(t['temporary'],t['destination']); sync_directory(self.directory)
             self.transfers.pop(token); return metadata
@@ -275,7 +370,13 @@ def serve(profile,update_fd=None):
         updates=threading.Thread(target=serve_updates,args=(update_fd,profile,lock))
         updates.start()
     try:
-        for line in sys.stdin.buffer:
+        import select
+        migration=assets.migrate()
+        while True:
+            while migration is not None and not assets.transfers and not select.select([sys.stdin.buffer],[],[],0)[0]:
+                if next(migration,False) is False: migration=None
+            line=sys.stdin.buffer.readline()
+            if not line: break
             try:
                 if len(line)>1500000: raise ValueError('Request too large')
                 request=json.loads(line); op,args=request['op'],request['args']

@@ -11,7 +11,7 @@
 #include "updater_pins.h"
 #pragma comment(lib,"bcrypt.lib")
 namespace Production {
-constexpr int InstallExit=42;
+constexpr int InstallExit=42, RestartExit=43;
 inline bool NoLinks(std::filesystem::path p){for(;;){DWORD a=GetFileAttributesW(p.c_str());if(a!=INVALID_FILE_ATTRIBUTES&&(a&FILE_ATTRIBUTE_REPARSE_POINT))return false;auto next=p.parent_path();if(next==p||next.empty())break;p=next;}return true;}
 struct Pins {
   std::vector<HANDLE> files;

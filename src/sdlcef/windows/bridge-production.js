@@ -370,6 +370,7 @@
 
   // Match the game's complete desktop-updates v1 contract. Site deployments
   // are independent of signed native client releases.
+  let gameRestart=false,gameRequired=false;
   let loadedBuild = null, siteOutdated = false, siteBusy = false, siteDismissed = false, siteNotice;
   const updateListeners = new Set();
   const validBuild = value => typeof value === 'string' && /^[a-f0-9]{7,40}$/.test(value);
@@ -378,11 +379,12 @@
     siteNotice?.remove();siteNotice=null;
     renderClientNotice();
     const menu=document.getElementById('overlay');if(!menu||!siteOutdated||!siteDismissed)return;
-    const reminder=document.createElement('button');reminder.type='button';reminder.textContent='Game refresh needed';reminder.style.cssText='position:fixed;bottom:64px;right:16px;z-index:2147483645;width:auto;background:#0b1424;color:#fbbf24;border:1px solid #fbbf24;padding:10px;font:15px system-ui;letter-spacing:normal';
+    const reminder=document.createElement('button');reminder.type='button';reminder.textContent=gameRestart?'Restart Qrazy':'Game update available';reminder.style.cssText='position:fixed;bottom:64px;right:16px;z-index:2147483645;width:auto;background:#0b1424;color:#fbbf24;border:1px solid #fbbf24;padding:10px;font:15px system-ui;letter-spacing:normal';
     reminder.onclick=event=>{event.preventDefault();event.stopPropagation();if(event.isTrusted){siteDismissed=false;renderSiteUpdate();}};menu.append(reminder);siteNotice=reminder;
   }
   async function checkSiteUpdate() {
-    if (!loadedBuild || siteBusy || siteOutdated) return;
+    // Versioned pages supply both the update action and compatibility decision.
+    if (document.documentElement?.dataset.gameVersion || !loadedBuild || siteBusy || siteOutdated) return;
     siteBusy=true;
     try {
       const response=await fetch('https://qrazy-game.onrender.com/build.json',{cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(10000)});
@@ -403,6 +405,12 @@
     download:async()=>{return combinedState((await runClientUpdate(false)).data);},
     install:()=>runClientUpdate(true),
     refreshGame:async()=>{release();const result=await rpc('refresh-game');if(!result.ok)throw new Error('Unable to refresh game');return true;},
+    gameUpdate:(restart,required)=>{
+      if(siteOutdated&&(!restart||gameRestart)&&(!required||gameRequired))return;
+      gameRestart ||= restart===true;gameRequired ||= required===true;
+      siteOutdated=true;siteDismissed=false;renderSiteUpdate();
+      updates.getState().then(state=>emit(updateListeners,state)).catch(()=>{});
+    },
     reportLoadedBuild:async commit=>{if(validBuild(commit)){if(!loadedBuild)loadedBuild=commit;await checkSiteUpdate();}return {outdated:siteOutdated};},
     onChange:fn=>subscribe(updateListeners,fn)
   });
@@ -502,8 +510,15 @@
       });
     }
     if(showGame){
-      add('h3','Game update');add('p','Refreshing ends the current run and reconnects multiplayer. Until refreshed, some features may not work and runs may be rejected.');
-      action(showClient?'Refresh game only':'Refresh game',()=>updates.refreshGame());
+      add('h3',gameRestart?'Game core update':'Game update');
+      add('p',(gameRequired?'Runs cannot be saved until you update. ':'Optional update. ')+
+        (gameRestart?'Qrazy will close and reopen to load the new core.':'Refreshing reloads the game page.')+' This ends your current run.');
+      if(gameRestart)action('Restart Qrazy',async()=>{
+        if(clientUpdateBusy)throw Error('Wait for the client update to finish.');
+        const reply=await rpc('restart-game');
+        if(!reply.ok)throw Error('Quit Qrazy and open it again to update.');
+      });
+      else action(showClient?'Refresh game only':'Refresh game',()=>updates.refreshGame());
     }
     action(message&&!showClient&&!showGame?'OK':'Later',()=>{if(showClient)clientNoticeDismissed=state.version;if(showGame)siteDismissed=true;if(message)clientMessageDismiss(message.id);renderSiteUpdate();});
     menu.append(box);

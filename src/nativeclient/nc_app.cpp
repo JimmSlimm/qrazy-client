@@ -1630,7 +1630,12 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         qc_view_pump();   // 1 (records lost) needs no missile cleanup: qc_sim_fx_frame draws them from the pinned snapshot
         int total = 0;
         for (int n; (n = qc_view_events(batch, 64)) > 0; total += n)
-          for (int i = 0; i < n; ++i) evs.push_back(nc::Sim::convert(batch[i].event));
+          for (int i = 0; i < n; ++i) {
+            evs.push_back(nc::Sim::convert(batch[i].event));
+            // Cut the previous life's sounds once, before this batch plays the death voice.
+            const auto& e = evs.back();
+            if (e.type == QC_EV_RESET && e.id >= 1 && e.id <= 3 && haveAudio) audio.discardShots();
+          }
         drainAudio();
         if (!total) break;
       }
@@ -2247,7 +2252,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           else if (e.type == QC_EV_HOOK_END)
             hub.effect(QC_NET_HOOK, 0, 0, 0, nullptr);
         }
-        if (e.type == QC_EV_RESET) { pushRun = -1; if (e.id >= 1 && e.id <= 3 && haveAudio) audio.discardShots(); }
+        if (e.type == QC_EV_RESET) pushRun = -1;
       }
       if (g_simOut) {   // the page's state push: events (all but the per-tick weapon flight updates: pickups, start speed, checkpoints, jump speeds ...) plus the core's taint and run state, which follow the core even without events. Sent with events, when taint or run change, and 4 times a second while the clock runs
         std::string& js = heldEvents;
