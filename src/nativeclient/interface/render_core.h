@@ -13,6 +13,9 @@ extern "C" {
 int rc_version(void);
 const double* rc_batch_origins(void);   /* a prepared world: 3 doubles per batch, the floating origin its vertices are stored relative to (0 on a normal map; a static batch far from the map origin has one, render-core/floating_origin.hpp); null without a world */
 const double* rc_batch_positions_local(void);   /* 3 doubles per vertex of the batch pool (rc_batch_sizes(1)), each relative to its batch's origin; null when no batch has an origin: then read rc_batch_vertices. Upload these, draw with the origin in the model (the draw blocks carry it) */
+/* Prepared world, null for non-sprites. Radius then vertexCount records of
+   8 floats: batch-local center.xyz, axis.xyz, corner.xy. Valid until reset. */
+const float* rc_batch_sprite(int batch);
 void rc_reset(void);
 void* rc_alloc(int bytes);
 void rc_mark(void);
@@ -203,6 +206,24 @@ int rc_map_shader_fixes(const char* json, int len, const char* name, int name_le
    rc_world_set_fog format. Returns volume count or -1. cap -1 keeps all, 0 keeps none, positive
    keeps that many in BSP order. Consume the bytes before the next rc_out producer/reset. */
 int rc_map_fog(int cap);
+/* Optional v1 world relief. After reset, op 0/1 selects Off/Low (-1 uses account preference) with width=max sampled images,
+   height=max samplers per stage, null pixels, len=0. Op 2 consumes disposable top-down RGBA8
+   in place. Return 1 for Low / linear RGBA8 normal XY, 0 Off, negative for neutral fallback.
+   US_DIFFUSE arg 1 requests this companion to arg 0. No packet layout changes. */
+int rc_relief_v1(int op, uint8_t* pixels, int len, int width, int height);
+/* Optional live companion to an ordinary Vulkan load. 0 returns the renderer mode, not the public cvar. Off returns 0. Preset 1 selects mode 3 with a>=3, otherwise mode 2.
+   1 fills data[len=material count] with recipe IDs (0 skips the material), a/b are per-stage sampled image/sampler limits.
+   Returns the rc_variant_ptr record length, zero for no matches, negative for unsupported.
+   1 + recipe ID derives in place like rc_relief_v1(2), a/b = width/height. Worker-local usage[2]
+   starts at {0,0} per generation and counts accepted textures and base bytes.
+   Medium and higher: 6 fills one emission stage mask per material and returns the number of sources.
+   7 builds the mask program for material a at rc_variant_ptr. 8/9 copy horizontal/vertical
+   filter GLSL into data[len] and return the byte length. Negative means unsupported.
+   High: 13 is like 1 with a material probe (US_STAGE_DATA arg 1) and a shared shadow block.
+   10 fills 7 vec4s (112 bytes) for batch a. 11 fills up to 32 int32 candidate IDs (128 bytes).
+   12 after rc_plan_run fills 68 vec4s (1088 bytes) from usage[a] candidate IDs.
+   10-12 require 4-byte alignment. Return count or negative for unsupported. */
+int rc_relief_live_v1(int op, uint8_t* data, int len, int a, int b, int32_t* usage);
 /* Map texture decode/refresh only. In-place RGBA8 box filter, up to 10 levels. Drops odd trailing
    rows/columns per step and stops when either dimension reaches 1. size is [width,height] in/out.
    Returns 0 or -1 with inputs untouched on invalid size/buffer length. */

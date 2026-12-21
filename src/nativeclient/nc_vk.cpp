@@ -44,11 +44,12 @@ void logf(const char* fmt, ...) {
   if (!g_log) { const char* p = getenv("QRAZY_NC_LOG"); if (p && *p) g_log = fopen(p, "w"); }
   if (g_log) { fputs(buf, g_log); fputc('\n', g_log); fflush(g_log); }
 }
+thread_local bool optionalGraphics = false;
 bool g_throwOnFatal = false;
 void fatal(const char* fmt, ...) {
   va_list a; va_start(a, fmt); char buf[1024]; vsnprintf(buf, sizeof buf, fmt, a); va_end(a);
   logf("FATAL: %s", buf);
-  if (g_throwOnFatal) throw std::runtime_error(buf);
+  if (optionalGraphics || g_throwOnFatal) throw std::runtime_error(buf);
   exit(1);
 }
 
@@ -151,6 +152,35 @@ static bool hasExtension(const std::vector<VkExtensionProperties>& extensions, c
   });
 }
 #endif
+
+// Query only on demand. Leave headroom for the regular renderer and other apps.
+VkDeviceSize reliefBudget(const Context& c) {
+  const auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties2>(pGIPA(c.inst, "vkGetPhysicalDeviceMemoryProperties2"));
+  const auto enumerate = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(pGIPA(c.inst, "vkEnumerateDeviceExtensionProperties"));
+  VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+  uint32_t count = 0;
+  bool known = false;
+  if (query && enumerate && c.props.apiVersion >= VK_API_VERSION_1_2 &&
+      enumerate(c.pd, nullptr, &count, nullptr) == VK_SUCCESS) {
+    std::vector<VkExtensionProperties> extensions(count);
+    if (enumerate(c.pd, nullptr, &count, extensions.data()) == VK_SUCCESS)
+      for (const auto& ext : extensions) if (!strcmp(ext.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
+        VkPhysicalDeviceMemoryProperties2 props = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+        props.pNext = &budget;
+        query(c.pd, &props);
+        known = true;
+        break;
+      }
+  }
+  VkDeviceSize room = 0;
+  for (uint32_t i=0; i<c.mem.memoryHeapCount; ++i) {
+    const auto& heap = c.mem.memoryHeaps[i];
+    if (!(heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
+    const auto available = known ? budget.heapBudget[i] - std::min(budget.heapBudget[i], budget.heapUsage[i]) : heap.size/8;
+    room = std::max(room, available/4);
+  }
+  return std::min<VkDeviceSize>(room, 68ull<<20);
+}
 
 bool createContext(Context& c, void* nativeWindow, void* nativeInstance) {
 #if defined(NC_WINDOWS)
@@ -268,7 +298,22 @@ Image makeImage(const Context& c, int w, int h, VkFormat fmt, VkImageUsageFlags 
   ci.samples = samples; ci.tiling = VK_IMAGE_TILING_OPTIMAL; ci.usage = usage; ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; NC_CK(vkCreateImage(c.dev, &ci, nullptr, &im.img));
   VkMemoryRequirements mr; vkGetImageMemoryRequirements(c.dev, im.img, &mr);
   VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; ai.allocationSize = mr.size; ai.memoryTypeIndex = memType(c, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-  const VkResult allocated = vkAllocateMemory(c.dev, &ai, nullptr, &im.mem);
+  VkResult allocated = vkAllocateMemory(c.dev, &ai, nullptr, &im.mem);
+  // Uploaded textures can use another heap without changing the core-selected pixels or mip chain.
+  if (allocated == VK_ERROR_OUT_OF_DEVICE_MEMORY && (usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
+      (usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+    uint32_t tried = 1u << c.mem.memoryTypes[ai.memoryTypeIndex].heapIndex;
+    for (uint32_t i = 0; i < c.mem.memoryTypeCount; ++i) {
+      const auto& type = c.mem.memoryTypes[i];
+      const uint32_t heap = 1u << type.heapIndex;
+      if (!(mr.memoryTypeBits & (1u << i)) || (tried & heap) ||
+          (type.propertyFlags & (VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT))) continue;
+      tried |= heap;
+      ai.memoryTypeIndex = i;
+      allocated = vkAllocateMemory(c.dev, &ai, nullptr, &im.mem);
+      if (allocated != VK_ERROR_OUT_OF_DEVICE_MEMORY) break;
+    }
+  }
   if (allocated != VK_SUCCESS) {
     vkDestroyImage(c.dev, im.img, nullptr);
     fatal("Vulkan image allocation failed (%d): %dx%d, format %d, samples %u, mip levels %u, %.1f MiB requested", (int)allocated, w, h, (int)fmt, (unsigned)samples, mips, (double)mr.size / (1024.0 * 1024.0));
@@ -562,7 +607,7 @@ void trackedDestroyBuffer(VkDevice d, VkBuffer h, const VkAllocationCallbacks* a
 void trackedDestroySemaphore(VkDevice d, VkSemaphore h, const VkAllocationCallbacks* a) { if (!h) return; { std::lock_guard<std::mutex> lock(trackedMutex); auto it = tracked.find(d); if (it != tracked.end()) it->second.Semaphore.erase(h); for (Tracked* set : owners) set->Semaphore.erase(h); } (vkDestroySemaphore)(d, h, a); }
 VkResult trackedAllocateMemory(VkDevice d, const VkMemoryAllocateInfo* i, const VkAllocationCallbacks* a, VkDeviceMemory* o) { VkResult r = (vkAllocateMemory)(d, i, a, o); if (r == VK_SUCCESS) { std::lock_guard<std::mutex> lock(trackedMutex); tracked[d].Memory.insert(*o); if (owner) owner->Memory.insert(*o); } return r; }
 void trackedFreeMemory(VkDevice d, VkDeviceMemory h, const VkAllocationCallbacks* a) { if (!h) return; { std::lock_guard<std::mutex> lock(trackedMutex); auto it = tracked.find(d); if (it != tracked.end()) it->second.Memory.erase(h); for (Tracked* set : owners) set->Memory.erase(h); } (vkFreeMemory)(d, h, a); }
-VkResult trackedCreateGraphicsPipelines(VkDevice d, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo* i, const VkAllocationCallbacks* a, VkPipeline* o) { if (!cache && d == g_pipelineCacheDevice) cache = g_pipelineCache; for (uint32_t j = 0; j < n; ++j) o[j] = VK_NULL_HANDLE; VkResult r = (vkCreateGraphicsPipelines)(d, cache, n, i, a, o); { std::lock_guard<std::mutex> lock(trackedMutex); for (uint32_t j = 0; j < n; ++j) if (o[j]) { if (activeRouteTrace) {
+VkResult trackedCreateGraphicsPipelines(VkDevice d, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo* i, const VkAllocationCallbacks* a, VkPipeline* o) { if (!optionalGraphics && !cache && d == g_pipelineCacheDevice) cache = g_pipelineCache; for (uint32_t j = 0; j < n; ++j) o[j] = VK_NULL_HANDLE; VkResult r = (vkCreateGraphicsPipelines)(d, cache, n, i, a, o); { std::lock_guard<std::mutex> lock(trackedMutex); for (uint32_t j = 0; j < n; ++j) if (o[j]) { if (activeRouteTrace) {
       const auto& p = i[j];
       const auto* blend = p.pColorBlendState;
       const auto* depth = p.pDepthStencilState;

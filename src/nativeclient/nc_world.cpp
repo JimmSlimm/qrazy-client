@@ -1,5 +1,6 @@
 #include "image_strength.h"
 #define _USE_MATH_DEFINES
+#include "nc_sha256.h"
 #include "nc_world.h"
 #include "nc_shader_stages.h"
 #include "nc_shader.h"
@@ -93,11 +94,12 @@ static void invertRigid(const double v[16], double out[16]) {
 
 // ---- programs
 struct Attr { int loc; VkFormat format; uint32_t offset; };
+// Optional emission passes reuse the original vertex and descriptor layouts.
 struct Prog {
   // Non-owning shortcut into Impl::pipes, whose entries live for the whole world.
   struct { uint32_t key = 0, samples = 0; VkPipeline pipe = VK_NULL_HANDLE; } lastPipeline;
   VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE; VkDescriptorSetLayout set2 = VK_NULL_HANDLE; VkPipelineLayout layout = VK_NULL_HANDLE;
-  std::vector<Attr> attrs; std::vector<UniformSlot> slots; uint32_t stageVec4 = 0; bool ok = false; uint32_t stride = 56; const char* names = nullptr; std::vector<std::pair<std::string, int>> inputs;
+  std::vector<Attr> attrs; std::vector<UniformSlot> slots; uint32_t stageVec4 = 0; bool ok = false, blackMask = false; uint32_t stride = 56; const char* names = nullptr; std::vector<std::pair<std::string, int>> inputs;
 };
 struct MatGpu {
   VkDescriptorSet set = VK_NULL_HANDLE;
@@ -218,7 +220,7 @@ struct World::Impl {
   double mapBounds[6] = {-1000, 0, -1000, 1000, 200, 1000};
   double mapFar = 0;
   std::string blob; std::vector<Material> mats; std::vector<Stage> stages; std::vector<Prog> progs; std::vector<MatGpu> matGpu;
-  struct Batch { int32_t vertexOffset; uint32_t firstIndex; int32_t lightmapPage; };
+  struct Batch { int32_t vertexOffset; uint32_t firstIndex; int32_t lightmapPage; int32_t spriteOffset = -1; };
   std::vector<Batch> batches;
   std::vector<uint32_t> stageOffsets; bool stageOk = false;
   // rc_stage_prepare allocates this table before rc_mark, so the minimap's
@@ -278,6 +280,19 @@ struct World::Impl {
     return names;
   }
 
+  struct Bloom;
+  std::unique_ptr<Bloom> bloom;
+  bool bloomFailed = false;
+  void refreshBloom(int sw,int sh);
+  void stopBloom();
+  struct LiveRelief;
+  std::unique_ptr<LiveRelief> live;
+  const char* reliefNotice = nullptr;
+  int wantRelief = 0;
+  bool reliefFailed = false;
+  void refreshRelief();
+  void stopRelief();
+  void requestRelief();
   const Image& texByName(const std::string& nameIn, bool mip = true, TextureUploadBatch* batch = nullptr) {   // mip: r_picmip applies (not to baked lightmaps)
     const auto key = std::make_pair(lower(nameIn), mip);
     auto it = texCache.find(key); if (it != texCache.end()) return it->second;
@@ -326,7 +341,11 @@ static void putSlot(uint8_t* base, const UniformSlot& u, const double* v, int n)
 // The world's interleaved vertex (the batcher's 14 doubles narrowed to float): position 0, uv 12, uv1 20, normal 28, shaderVertexColor 40, stride 56.
 static bool worldAttribute(const std::string& name, VkFormat& fmt, uint32_t& off) {
   if (name == "position") { fmt = VK_FORMAT_R32G32B32_SFLOAT; off = 0; } else if (name == "uv") { fmt = VK_FORMAT_R32G32_SFLOAT; off = 12; } else if (name == "uv1") { fmt = VK_FORMAT_R32G32_SFLOAT; off = 20; }
-  else if (name == "normal") { fmt = VK_FORMAT_R32G32B32_SFLOAT; off = 28; } else if (name == "shaderVertexColor") { fmt = VK_FORMAT_R32G32B32A32_SFLOAT; off = 40; } else return false;
+  else if (name == "normal") { fmt = VK_FORMAT_R32G32B32_SFLOAT; off = 28; } else if (name == "shaderVertexColor") { fmt = VK_FORMAT_R32G32B32A32_SFLOAT; off = 40; }
+  else if (name == "shaderCenter") { fmt = VK_FORMAT_R32G32B32_SFLOAT; off = 56; }
+  else if (name == "shaderAxis") { fmt = VK_FORMAT_R32G32B32_SFLOAT; off = 68; }
+  else if (name == "shaderCorner") { fmt = VK_FORMAT_R32G32_SFLOAT; off = 80; }
+  else return false;
   return true;
 }
 
@@ -347,6 +366,7 @@ void World::Impl::buildProgram(Prog& P, const Program& p, const UniformSlot* slo
     if (isWorld) {
       VkFormat f; uint32_t o;
       if (!worldAttribute(nm, f, o)) { logf("program %d reads vertex input '%s', which the world path has no data for", idx, nm.c_str()); return; }
+      if (o >= 56) P.stride = 88;
       P.attrs.push_back({loc, f, o});
     } else {   // an object program: its inputs interleaved as floats in the core's table order; a mat4 (instancing) is not supported yet
       int nf = rc_vulkan_attribute(i, 1); if (nm == "color" && (p.flags & 32u)) nf = 4;
@@ -400,7 +420,9 @@ void World::Impl::writeMaterialDescriptors(uint32_t id, TextureUploadBatch* batc
     const Image* img = &white; VkSampler smp = samp; std::vector<const Image*> frames;
     if (u.source == US_LIGHTMAP || u.source == US_SKY_FACE) smp = sampClamp;
     switch (u.source) {
-      case US_DIFFUSE: if (!g.diffuse.empty()) img = &texByName(g.diffuse, true, batch); break;
+      case US_DIFFUSE:
+        if (!g.diffuse.empty()) img = &texByName(g.diffuse, true, batch);
+        break;
       case US_LIGHTMAP:
         if (getenv("QRAZY_NC_NOLM")) break;   // diagnostic: every lightmap is white
         if (m.lightmapMode == LM_PAGE) { const int page = batches[id].lightmapPage; if (page >= 0 && page < (int)lmPages.size()) img = &lmPages[page]; }
@@ -478,6 +500,11 @@ VkPipeline World::Impl::lookupPipeline(uint32_t progId, const DrawState& s) {
   VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO}; ds.depthTestEnable = (s.flags & rc::os::OS_DEPTH_TEST) != 0; ds.depthWriteEnable = (s.flags & rc::os::OS_DEPTH_WRITE) != 0; ds.depthCompareOp = (VkCompareOp)s.depthFunc;
   VkPipelineColorBlendAttachmentState ba = {}; ba.blendEnable = (s.flags & rc::os::OS_BLEND_ENABLED) != 0; ba.srcColorBlendFactor = (VkBlendFactor)s.blendSrc; ba.dstColorBlendFactor = (VkBlendFactor)s.blendDst; ba.colorBlendOp = (VkBlendOp)s.blendEq;
   ba.srcAlphaBlendFactor = (VkBlendFactor)s.blendSrcAlpha; ba.dstAlphaBlendFactor = (VkBlendFactor)s.blendDstAlpha; ba.alphaBlendOp = (VkBlendOp)s.blendEqAlpha; ba.colorWriteMask = s.colorMask;
+  if (P.blackMask) {
+    ba = {};
+    ba.colorWriteMask = 15;
+    ba.blendEnable = VK_TRUE;  // ZERO + ZERO preserves depth and alpha tests, writes black.
+  }
   if (s.gunFade) {
     ba.blendEnable = VK_TRUE;
     ba.colorBlendOp = ba.alphaBlendOp = VK_BLEND_OP_ADD;
@@ -584,6 +611,9 @@ struct LoadTimer {
 #include "nc_world_fx.inl"
 #include "nc_post.inl"
 
+#include "nc_bloom.inl"
+#include "nc_relief.inl"
+bool World::highGraphics() const { return m->wantRelief == 3; }
 World::World() : m(new Impl()) {}
 void World::setPhysics(bool vql) {
   m->vql = vql;
@@ -599,12 +629,16 @@ bool World::physicsMatters() const {   // an entity with a non-zero notcpm / not
   return false;
 }
 void World::unload() {
+  m->stopBloom();
+  m->stopRelief();
   m->cancelPicmip = true;
   if (m->picmipJob.valid()) m->picmipJob.wait();
   if (m->c.dev) { NC_CK(vkDeviceWaitIdle(m->c.dev)); m->owned.release(m->c.dev); }
   m = std::make_unique<Impl>();
 }
 World::~World() {
+  m->stopBloom();
+  m->stopRelief();
   m->cancelPicmip = true;
   if (m->picmipJob.valid()) m->picmipJob.wait();
 }
@@ -854,6 +888,8 @@ bool World::load(const Context& ctx, const FileSource& fsrc, const std::string& 
     RC(rc_tessellate());
     setRenderPhysicsMode(w.vql);   // stays set for the batching and the scene below
     const char* fl = (const char*)putCore(files); RC(rc_build_batches_auto(fl, (int)files.size(), w.mapFx ? 1 : 0, (const char*)putCore(entBytes), (int)entBytes.size())); RC(rc_merge_batches());
+    // Keep the original program and descriptors intact for instant rollback.
+    w.requestRelief();
     RC(rc_world_set_vulkan(1));
     const int nf = rc_map_fog(cap);
     if (nf < 0) fatal("core could not build map fog for %s", mapName.c_str());
@@ -883,10 +919,33 @@ bool World::load(const Context& ctx, const FileSource& fsrc, const std::string& 
   gpuBase(w, ctx);
   lap("gpu-base");
   // ---- geometry: the core's 14 doubles per vertex narrowed to floats (pos3 uv2 lm2 normal3 rgba4), indices as uint32
-  w.vbuf = makeBuf(ctx, (size_t)nv * 56, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT); w.ibuf = makeBuf(ctx, (size_t)ni * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+  // Append only billboards at an 88-byte boundary. Both layouts use the
+  // same Vulkan binding, including split draws with batch-relative indices.
+  const auto spriteData = batchSpriteReader();
+  size_t spriteEnd = ((size_t)nv * 56 + 87) / 88;
+  size_t vertexBytes = (size_t)nv * 56;
+  if (spriteData) for (int i = 0; i < nb; ++i) {
+    if (!spriteData(i)) continue;
+    w.batches[i].spriteOffset = (int32_t)spriteEnd;
+    spriteEnd += records[size_t(i) * width + 8];
+    vertexBytes = spriteEnd * 88;
+  }
+  w.vbuf = makeBuf(ctx, vertexBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT); w.ibuf = makeBuf(ctx, (size_t)ni * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
   { const double* v = rc_batch_vertices(); float* o = (float*)w.vbuf.ptr; for (size_t i = 0; i < (size_t)nv * 14; ++i) o[i] = (float)v[i];
     // far maps: batches are stored relative to a floating origin (the draw blocks' model matrix carries it), so positions come from the local array
     if (const double* lp = rc_batch_positions_local()) for (size_t i = 0; i < (size_t)nv; ++i) { o[i * 14] = (float)lp[i * 3]; o[i * 14 + 1] = (float)lp[i * 3 + 1]; o[i * 14 + 2] = (float)lp[i * 3 + 2]; }
+    for (int i = 0; i < nb; ++i) {
+      const auto& batch = w.batches[i];
+      if (batch.spriteOffset < 0) continue;
+      const float* extra = spriteData(i) + 1; // skip bounds radius
+      float* dst = o + size_t(batch.spriteOffset) * 22;
+      const float* in = o + size_t(batch.vertexOffset) * 14;
+      const int count = records[size_t(i) * width + 8];
+      for (int j = 0; j < count; ++j, dst += 22, in += 14, extra += 8) {
+        memcpy(dst, in, 14 * sizeof(float));
+        memcpy(dst + 14, extra, 8 * sizeof(float));
+      }
+    }
     memcpy(w.ibuf.ptr, rc_batch_indices(), (size_t)ni * 4); }
   TextureUploadBatch uploads(ctx);
   for (int i = 0; i < rc_page_count(); ++i) w.lmPages.push_back(makeTexture(ctx, rc_page_data(i), rc_page_width(i), rc_page_height(i), false, false, __func__, &uploads));
@@ -1116,6 +1175,7 @@ void World::setPicmip(int level) { ResourceScope own(&m->owned);
 
 void World::refreshPicmip() { ResourceScope own(&m->owned);
   Impl& w = *m;
+  if (w.wantRelief || w.live) w.refreshRelief();
   if (w.picmipJob.valid()) {
     if (w.picmipJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
     try {
@@ -1497,13 +1557,14 @@ void World::setGunGlow(uint32_t mask, double time) { ResourceScope own(&m->owned
 // The minimap consumes core DrawItems directly. Other passes retain compact SurfaceDraws.
 template <typename Draw, typename State>
 static void recordDraws(World::Impl& w, VkCommandBuffer cb, int i, uint32_t base, size_t count,
-                        const FrameEntry* entries, const State* states, const Draw* draws, const double* stageFrames, uint32_t& objSkipped) {
+                        const FrameEntry* entries, const State* states, const Draw* draws, const double* stageFrames, uint32_t& objSkipped, bool emission = false) {
   VkDeviceSize zero = 0;
   VkPipeline cur = VK_NULL_HANDLE; VkDescriptorSet curSet = VK_NULL_HANDLE;
   ObjectBindings bindings;
   bool worldBound = false;
   for (size_t k = 0; k < count; ++k) {
     const FrameEntry& e = entries[k];
+    if (emission && e.kind != 0) continue;
     if (e.kind != 0) {   // an object: a scene-store node. Its model is found through the node's object id.
       recordObject(w, cb, bindings, i, base + (uint32_t)k, e, states[k], objSkipped); worldBound = false; cur = VK_NULL_HANDLE; curSet = VK_NULL_HANDLE; continue;
     }
@@ -1522,21 +1583,27 @@ static void recordDraws(World::Impl& w, VkCommandBuffer cb, int i, uint32_t base
       material.stamp = w.frameStamp;
       w.fillMaterial(d.materialId, stageFrames, material.surface >= 0 ? w.portalPasses[material.surface] : nullptr);
     }
-    const Prog& Pr = w.progs[material.programId];
     const DrawState& s = states[k];
-    const VkPipeline pipe = w.pipelineFor(material.programId, s);
+    auto& executor = emission ? w.bloom->gpu : w;
+    const auto id = emission ? w.bloom->programs[d.materialId] : material.programId;
+    if (emission && (id == NO_PROGRAM || (id < w.bloom->originals && !(s.flags & rc::os::OS_DEPTH_WRITE)))) continue;
+    const LiveBinding* low = !emission && w.live ? w.live->binding(d.materialId, s, w.passSamples) : nullptr;
+    const Prog& Pr = low ? w.live->gpu.progs[0] : executor.progs[id];
+    const VkPipeline pipe = low ? low->pipe : executor.pipelineFor(id, s);
     const bool pipelineChanged = pipe != cur;
     if (pipelineChanged) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); cur = pipe; }
     if (s.flags & rc::os::OS_POLYGON_OFFSET) vkCmdSetDepthBias(cb, (float)s.polygonUnits, 0.f, (float)s.polygonFactor);
     // Set 1 always needs a new dynamic offset. Include adjacent sets only when needed.
     const uint32_t dyn = (base + (uint32_t)k) * DRAW_STRIDE;
-    const VkDescriptorSet sets[] = {w.set0[i], w.set1, material.set};
+    const VkDescriptorSet sets[] = {w.set0[i], w.set1, low ? low->set : material.set};
     const uint32_t first = pipelineChanged ? 0 : 1;
     const uint32_t end = pipelineChanged || sets[2] != curSet ? 3 : 2;
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, Pr.layout, first, end - first, sets + first, 1, &dyn);
     curSet = sets[2];
     const auto& batch = w.batches[d.bufferId];
-    vkCmdDrawIndexed(cb, d.indexCount, 1, batch.firstIndex + d.firstIndex, batch.vertexOffset, 0); ++w.st.worldDraws;
+    const int32_t offset = Pr.stride == 88 ? batch.spriteOffset : batch.vertexOffset;
+    if (offset < 0) continue; // older replay core without sprite records
+    vkCmdDrawIndexed(cb, d.indexCount, 1, batch.firstIndex + d.firstIndex, offset, 0); ++w.st.worldDraws;
   }
 }
 
@@ -1544,6 +1611,7 @@ void World::record(VkCommandBuffer cb, VkFramebuffer mainFb, int sw, int sh, con
   framebufferHeight = std::max(sh, framebufferHeight);
   if (m->worldless) { recordWorldless(*m, cb, mainFb, sw, sh, cam, time, overlay, framebufferHeight); return; }
   Impl& w = *m; const auto t0 = std::chrono::steady_clock::now(); ++w.frameStamp; w.st.worldDraws = 0; w.st.objectDraws = 0;
+  if (w.wantRelief >= 2 || w.bloom) w.refreshBloom(sw,sh);
   if (w.obj) sprayPoses(w, poses, nPoses);
   // ---- plan
   rc_frame_begin();
@@ -1552,8 +1620,9 @@ void World::record(VkCommandBuffer cb, VkFramebuffer mainFb, int sw, int sh, con
   invertRigid(cam.view, in->mainWorld); in->timeMs = time * 1000.0; in->mainCluster = FROM_CAMERA; in->flags = w.mirrors ? PI_MIRRORS : 0; in->mainMask = 1 | 4; in->mirrorMask = 1; in->portalMask = 1; in->viewMask = 2;
   uint8_t* live = rc_plan_live(); for (int s = 0; s < w.nSurfaces; ++s) live[s] = 1;
   // the core reads the pose bytes while it plans and while it builds each pass's list: copy them into its memory once for the frame
-  const uint8_t* corePoses = nullptr; if (poses && nPoses > 0) { uint8_t* p = (uint8_t*)rc_alloc(nPoses * 64); memcpy(p, poses, (size_t)nPoses * 64); corePoses = p; rc_plan_poses(corePoses, nPoses); }
+  const uint8_t* corePoses = nullptr; if (poses && nPoses > 0) { uint8_t* p = (uint8_t*)rc_alloc(nPoses * 64); memcpy(p, poses, (size_t)nPoses * 64); corePoses = p; rc_plan_poses(corePoses, nPoses); } else rc_plan_poses(nullptr, 0);
   const int nPass = rc_plan_run(nullptr, nullptr); w.st.passes = nPass; if (nPass < 0) fatal("rc_plan_run -> %d", nPass);
+  if (w.live && w.live->active) w.live->updateShadow();
   const PlanPass* passes = (const PlanPass*)rc_plan_passes(); const uint8_t* drawn = rc_plan_drawn();
   static const bool visDiag = getenv("QRAZY_NC_VISDIAG") != nullptr;
   if (visDiag) {   // diagnostic: per pass cluster + visible instance count, about once a second
@@ -1603,6 +1672,16 @@ void World::record(VkCommandBuffer cb, VkFramebuffer mainFb, int sw, int sh, con
   uint32_t objSkipped = 0;
   for (int i = 0; i < nPass && i < GUN_SLOT; ++i) {
     const PlanPass& P = pp[i]; const bool toScreen = P.surface < 0; const int size = toScreen ? 0 : w.targets[P.surface].size; const int rw = toScreen ? sw : size, rh = toScreen ? sh : size;
+    const bool glow = toScreen && w.bloom && w.bloom->visible(lists[i]);
+    if (glow) {
+      const auto& mask = lists[i];
+      w.bloom->begin(cb,0);
+      recordDraws(w,cb,i,drawBase[i],mask.ent.size(),mask.ent.data(),mask.states.data(),mask.draws.data(),stageFrames,objSkipped,true);
+      vkCmdEndRenderPass(cb);
+      w.bloom->begin(cb,1);
+      w.bloom->filter(cb,0);
+      vkCmdEndRenderPass(cb);
+    }
     VkClearValue cv[2]; cv[0].color = {{0.f, 0.f, 0.f, 1.f}}; cv[1].depthStencil = {1.0f, 0};
     VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO}; w.passSamples = toScreen ? w.sceneSamples : VK_SAMPLE_COUNT_1_BIT; rb.renderPass = !toScreen ? w.rpTarget : w.passSamples == VK_SAMPLE_COUNT_1_BIT ? w.rpScreen : w.rpScene; rb.framebuffer = toScreen ? mainFb : w.targets[P.surface].fb;
     rb.renderArea = {{0, 0}, {(uint32_t)rw, (uint32_t)(toScreen ? framebufferHeight : rh)}}; rb.clearValueCount = 2; rb.pClearValues = cv; vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
@@ -1610,6 +1689,7 @@ void World::record(VkCommandBuffer cb, VkFramebuffer mainFb, int sw, int sh, con
     const float bc0[4] = {0, 0, 0, 0}; vkCmdSetBlendConstants(cb, bc0); vkCmdSetDepthBias(cb, 0.f, 0.f, 0.f);
     const Grabbed& L = lists[i];
     recordDraws(w, cb, i, drawBase[i], L.ent.size(), L.ent.data(), L.states.data(), L.draws.data(), stageFrames, objSkipped);
+    if (glow) w.bloom->filter(cb,1);
     if (toScreen) recordGun(w, cb, sw, sh, GUN_SLOT, gun);
     if (toScreen && overlay) overlay(cb);
     vkCmdEndRenderPass(cb);

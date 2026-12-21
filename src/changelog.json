@@ -1,6 +1,18 @@
 {
   "releases": [
     {
+      "version": "0.9.6",
+      "date": "2026-12-21",
+      "added": [
+        "Windows and Linux: The /r_enhancedGraphics 1 setting adds surface depth, glow and richer lighting in matches. It is off by default."
+      ],
+      "changed": [],
+      "fixed": [
+        "Linux: Maps with large textures no longer fail to load when the graphics card runs out of its own memory; textures use other memory instead.",
+        "Windows and Linux: Camera-facing map decorations such as the floating rays in ED-Crystalheaven now draw in native matches."
+      ]
+    },
+    {
       "version": "0.9.5",
       "date": "2026-12-20",
       "added": [

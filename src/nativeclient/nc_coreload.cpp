@@ -42,6 +42,8 @@ void chatLineSpacing(uint32_t percent) { if (g_chatSpacing) g_chatSpacing(percen
 int raceFlags(RaceFlag* out, int capacity) { return g_raceFlags ? g_raceFlags(out, capacity) : 0; }
 static decltype(&rc_set_physics_mode) g_physicsMode = nullptr;
 static decltype(&rc_set_physics_visible) g_physicsVisible = nullptr;
+static ReliefV1 g_relief = nullptr;
+static BatchSpriteReader g_batchSprite = nullptr;
 static const double* (*g_viewGunLook)(double) = nullptr;
 static long long g_build = 0;
 static constexpr size_t kMaxCoreBytes = 64 * 1024 * 1024;
@@ -70,6 +72,12 @@ static Function selectedRenderSymbol(Function live, const char* name) {
   return result;
 }
 
+ReliefV1 reliefReader() {
+  return selectedRenderSymbol(g_relief, "rc_relief_live_v1");
+}
+BatchSpriteReader batchSpriteReader() {
+  return selectedRenderSymbol(g_batchSprite, "rc_batch_sprite");
+}
 const double* viewGunLook(double drawGun) {
   const auto look = selectedRenderSymbol(g_viewGunLook, "rc_viewgun_look");
   return look ? look(drawGun) : nullptr;
@@ -286,6 +294,8 @@ bool loadCore(const std::vector<std::string>& dirs, const std::string& devPath, 
     g_chatSpacing = reinterpret_cast<decltype(g_chatSpacing)>(symbol("text_chat_line_spacing"));
     g_physicsMode = reinterpret_cast<decltype(g_physicsMode)>(symbol("rc_set_physics_mode"));
     g_physicsVisible = reinterpret_cast<decltype(g_physicsVisible)>(symbol("rc_set_physics_visible"));
+    g_relief = reinterpret_cast<ReliefV1>(symbol("rc_relief_live_v1"));
+    g_batchSprite = reinterpret_cast<BatchSpriteReader>(symbol("rc_batch_sprite"));
     g_viewGunLook = reinterpret_cast<decltype(g_viewGunLook)>(symbol("rc_viewgun_look"));
     bindSymbol(module, g_followEventTime, "qc_peer_follow_event_time");
     CoreNet net;

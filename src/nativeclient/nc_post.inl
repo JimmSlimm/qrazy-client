@@ -44,8 +44,16 @@ void main(){
       if(all(lessThanEqual(abs(d),room))) sum+=pairWeight(pos,d,z,scale);
     }
   }
+  // High adds a rotated kernel in the same pass at the user's strength.
+  if(p.ao<0.){
+    for(int i=0;i<12;i++){
+      ivec2 d=ivec2(-p.offsets[i].y,p.offsets[i].x);
+      if(all(lessThanEqual(abs(d),room))) sum+=pairWeight(pos,d,z,scale);
+    }
+    sum*=.5;
+  }
   // Store 1-z so half floats retain precision for distant geometry.
-  aoDepth=vec2(1.-p.ao*.55*sum/12.,1.-z);
+  aoDepth=vec2(1.-abs(p.ao)*.55*sum/12.,1.-z);
 }
 #else
 layout(binding=2) uniform sampler2D halfAo;
@@ -93,9 +101,9 @@ static void setOcclusionOffsets(PostPass::Parameters& p, int width, int height) 
 
 static constexpr VkFormat AO_FORMAT = VK_FORMAT_R16G16_SFLOAT;
 
-static VkRenderPass makeAoPass(const Context& c) {
+static VkRenderPass makeSampledColorPass(const Context& c, VkFormat format) {
   VkAttachmentDescription at{};
-  at.format = AO_FORMAT;
+  at.format = format;
   at.samples = VK_SAMPLE_COUNT_1_BIT;
   at.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
   at.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -125,6 +133,24 @@ static VkRenderPass makeAoPass(const Context& c) {
 
 static void postFree(const Context& c, Image& im) { if (im.view) vkDestroyImageView(c.dev, im.view, nullptr); if (im.img) vkDestroyImage(c.dev, im.img, nullptr); if (im.mem) vkFreeMemory(c.dev, im.mem, nullptr); im = Image(); }
 
+static VkPipeline fullscreenPipeline(const Context& c, VkShaderModule vs, VkShaderModule fs,
+    VkPipelineLayout layout, VkRenderPass screenPass, VkSampleCountFlagBits samples, bool additive) {
+    VkPipeline pipe;
+    VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}}; st[0].stage = VK_SHADER_STAGE_VERTEX_BIT; st[0].module = vs; st[0].pName = "main"; st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = fs; st[1].pName = "main";
+    VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO}; VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO}; ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO}; vp.viewportCount = 1; vp.scissorCount = 1; VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO}; rs.lineWidth = 1;
+    VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO}; ms.rasterizationSamples = samples; VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    VkPipelineColorBlendAttachmentState ba = {}; ba.colorWriteMask = additive ? 7 : 15;
+    if (additive) {
+      ba.blendEnable = VK_TRUE;
+      ba.srcColorBlendFactor = ba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    } VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO}; cb.attachmentCount = 1; cb.pAttachments = &ba;
+    VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR}; VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO}; dy.dynamicStateCount = 2; dy.pDynamicStates = dyn;
+    VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO}; gi.stageCount = 2; gi.pStages = st; gi.pVertexInputState = &vi; gi.pInputAssemblyState = &ia; gi.pViewportState = &vp; gi.pRasterizationState = &rs; gi.pMultisampleState = &ms; gi.pDepthStencilState = &ds; gi.pColorBlendState = &cb; gi.pDynamicState = &dy; gi.layout = layout; gi.renderPass = screenPass;
+    NC_CK(vkCreateGraphicsPipelines(c.dev, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe));
+    return pipe;
+}
+
 void PostPass::resize(const Context& c, VkRenderPass screenPass, int nw, int nh) {
   if (!pipe) {
     std::string fragment = POST_FS;
@@ -150,24 +176,16 @@ void PostPass::resize(const Context& c, VkRenderPass screenPass, int nw, int nh)
     VkPushConstantRange pc = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Parameters)}; VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}; pl.setLayoutCount = 1; pl.pSetLayouts = &sl; pl.pushConstantRangeCount = 1; pl.pPushConstantRanges = &pc; NC_CK(vkCreatePipelineLayout(c.dev, &pl, nullptr, &layout));
     VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, li.bindingCount}; VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; pi.maxSets = 1; pi.poolSizeCount = 1; pi.pPoolSizes = &ps; VkDescriptorPool pool; NC_CK(vkCreateDescriptorPool(c.dev, &pi, nullptr, &pool));
     VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; ai.descriptorPool = pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &sl; NC_CK(vkAllocateDescriptorSets(c.dev, &ai, &set));
-    VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}}; st[0].stage = VK_SHADER_STAGE_VERTEX_BIT; st[0].module = vs; st[0].pName = "main"; st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = fs; st[1].pName = "main";
-    VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO}; VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO}; ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO}; vp.viewportCount = 1; vp.scissorCount = 1; VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO}; rs.lineWidth = 1;
-    VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO}; ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT; VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    VkPipelineColorBlendAttachmentState ba = {}; ba.colorWriteMask = 15; VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO}; cb.attachmentCount = 1; cb.pAttachments = &ba;
-    VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR}; VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO}; dy.dynamicStateCount = 2; dy.pDynamicStates = dyn;
-    VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO}; gi.stageCount = 2; gi.pStages = st; gi.pVertexInputState = &vi; gi.pInputAssemblyState = &ia; gi.pViewportState = &vp; gi.pRasterizationState = &rs; gi.pMultisampleState = &ms; gi.pDepthStencilState = &ds; gi.pColorBlendState = &cb; gi.pDynamicState = &dy; gi.layout = layout; gi.renderPass = screenPass;
-    NC_CK(vkCreateGraphicsPipelines(c.dev, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe));
+    pipe = fullscreenPipeline(c, vs, fs, layout, screenPass, VK_SAMPLE_COUNT_1_BIT, false);
     if (frameOcclusion) {
-      aoPass = makeAoPass(c);
+      aoPass = makeSampledColorPass(c, AO_FORMAT);
       fragment.insert(fragment.find('\n') + 1, "#define AO_BUILD\n");
       sf.clear();  // glslang appends to the output vector.
       if (!compileGlsl(ShaderStage::Fragment, fragment, sf, log)) fatal("AO shader: %s", log.c_str());
       ci.codeSize = sf.size() * sizeof(uint32_t);
       ci.pCode = sf.data();
-      NC_CK(vkCreateShaderModule(c.dev, &ci, nullptr, &st[1].module));
-      gi.renderPass = aoPass;
-      NC_CK(vkCreateGraphicsPipelines(c.dev, VK_NULL_HANDLE, 1, &gi, nullptr, &aoPipe));
+      NC_CK(vkCreateShaderModule(c.dev, &ci, nullptr, &fs));
+      aoPipe = fullscreenPipeline(c, vs, fs, layout, aoPass, VK_SAMPLE_COUNT_1_BIT, false);
     }
   }
   NC_CK(vkDeviceWaitIdle(c.dev)); if (fb) vkDestroyFramebuffer(c.dev, fb, nullptr); postFree(c, color); postFree(c, depth); w = nw; h = nh; ++generation;
@@ -221,7 +239,7 @@ void PostPass::record(VkCommandBuffer cb, VkRenderPass screenPass, VkFramebuffer
   params.exponent = float(gamma > 0 ? 1.0 / gamma : 1.0);
   params.contrast = float(contrast);
   params.strength = qrazyImageStrength.load() / 100.f;
-  params.ao = frameOcclusion / 100.f;
+  params.ao = (highAo ? -1.f : 1.f) * frameOcclusion / 100.f;
   if (aoPass) {
     transition(true);
     VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};

@@ -41,6 +41,8 @@ NC_VK_FUNCS(NC_DECL)
 namespace nc {
 
 #define NC_CK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { nc::fatal("%s failed: %d (%s:%d)", #x, (int)r_, __FILE__, __LINE__); } } while (0)
+// Optional workers recover allocation failures and never populate the persistent pipeline cache.
+extern thread_local bool optionalGraphics;
 extern bool g_throwOnFatal;   // embedded in another process: a fatal error throws std::runtime_error instead of ending that process
 [[noreturn]] void fatal(const char* fmt, ...);
 void setLogFile(const std::string& path);   // opens (truncates) the file the log is also written to, unless one is open
@@ -60,6 +62,7 @@ struct Context {
 #endif
 };
 
+VkDeviceSize reliefBudget(const Context& c);
 // Loads vulkan-1 and the global entry points. false = no Vulkan runtime.
 bool loadLoader();
 // Instance + surface for the native window, then the best GPU (discrete first) that can present to it.

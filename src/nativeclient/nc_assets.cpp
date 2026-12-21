@@ -249,7 +249,7 @@ bool loadImage(const FileSource& fs, const std::string& nameIn, std::vector<uint
   return false;
 }
 
-static void recordTextureUpload(VkCommandBuffer cb, const Image& im, const Buf& st, uint32_t mips) {
+void recordTextureUpload(VkCommandBuffer cb, const Image& im, const Buf& st, uint32_t mips) {
   const int w = im.w, h = im.h;
   imageBarrier(cb, im.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, mips);
   VkBufferImageCopy bc = {}; bc.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; bc.imageExtent = {(uint32_t)w, (uint32_t)h, 1};
@@ -287,12 +287,19 @@ void TextureUploadBatch::flush() {
   bytes_ = 0;
 }
 
-Image makeTexture(const Context& c, const uint8_t* rgba, int w, int h, bool flipRows, bool srgb, const char* caller, TextureUploadBatch* batch) {
-  if (activeRouteTrace) activeRouteTrace->add("texture-upload", 1, "%s size=%dx%d", caller, w, h);
-  uint32_t mips = 1; for (int m = std::max(w, h); m > 1; m >>= 1) ++mips;
-  Buf st = makeBuf(c, (size_t)w * h * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+Image stageTexture(const Context& c, const uint8_t* rgba, int w, int h, bool flipRows, bool srgb, Buf& st, uint32_t& mips, ResourceSet* staging) {
+  mips = 1; for (int m = std::max(w, h); m > 1; m >>= 1) ++mips;
+  const auto allocate = [&] { st = makeBuf(c, (size_t)w * h * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT); };
+  if (staging) { ResourceScope temporary(staging); allocate(); } else allocate();
   for (int y = 0; y < h; ++y) memcpy(st.ptr + (size_t)y * w * 4, rgba + (size_t)(flipRows ? h - 1 - y : y) * w * 4, (size_t)w * 4);
   Image im = makeImage(c, w, h, srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, mips, VK_IMAGE_ASPECT_COLOR_BIT);
+  return im;
+}
+
+Image makeTexture(const Context& c, const uint8_t* rgba, int w, int h, bool flipRows, bool srgb, const char* caller, TextureUploadBatch* batch) {
+  if (activeRouteTrace) activeRouteTrace->add("texture-upload", 1, "%s size=%dx%d", caller, w, h);
+  Buf st; uint32_t mips;
+  Image im = stageTexture(c, rgba, w, h, flipRows, srgb, st, mips);
   if (batch) {
     batch->add(im, st, mips);
   } else {

@@ -710,6 +710,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     const bool wantAa = s.antialias != 0;
     const bool msOcclusion = frameOcclusion && wantAa && aaSamples != VK_SAMPLE_COUNT_1_BIT;
     auto& post=msOcclusion?aoMsPost:frameOcclusion?aoPost:regularPost;
+    post.highAo = frameOcclusion && scene->highGraphics();
     const bool usePost = scene && (frameOcclusion || qrazyImageStrength.load() != 0 || s.renderScale != 1 || s.gamma != 1 || s.contrast != 1);
     int rw = sc.w, rh = sc.h;
     if (usePost) {
@@ -1848,6 +1849,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       std::string j; { std::lock_guard<std::mutex> g(g_pageMu); j = g_settingsJson; } nc::J r;
       const int previousPicmip = (int)g_set->picmip;
       const bool accepted = coreSettings(j);
+      if (accepted && haveWorld) world.updateGraphics();
       if (accepted && haveWorld && (int)g_set->picmip != previousPicmip)
         world.setPicmip((int)g_set->picmip);
       if (accepted && nc::parseJson(j, r) && r.t == nc::J::Obj) {
@@ -1941,7 +1943,11 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     NC_CK(vkWaitForFences(c.dev, 1, &fence, VK_TRUE, UINT64_MAX));
     
     if (hostStop && hostStop->load()) break;
-    if (haveWorld && !g_settingsDirty.load()) world.refreshPicmip();
+    if (haveWorld && !g_settingsDirty.load()) {
+      world.refreshPicmip();
+      if (haveHud) if (const char* message = world.takeGraphicsNotice())
+        hud.logOp(1, 'a', message, 0xffffffffu, 0, 0, 0);
+    }
     if (shotPending) { shotPending = false; writePngBgra(optShot, shotBuf.ptr, shotW, shotH); }
     if (optBench && qValid && frames >= 30) {
       uint64_t ts[4] = {};
@@ -2717,6 +2723,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   vkDeviceWaitIdle(c.dev); stopStep("gpu-idle"); if (shotPending) writePngBgra(optShot, shotBuf.ptr, shotW, shotH);
   if (replayId) clearReplay();
   replay.reset();
+  world.stopGraphics();
   nc::destroyMatchGraphics(c, sc); gpuGuard.done = true;   // release all match resources before the next match
   stopStep("graphics-freed");
   stopStep("window-released");

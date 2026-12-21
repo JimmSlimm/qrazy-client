@@ -23,6 +23,10 @@ const CoreNet& coreNet();
 double followSoundTime(int slot, double receivedAt);
 struct RaceFlag { double origin[3]; int32_t kind, taken, expected, reserved; };
 int raceFlags(RaceFlag* out, int capacity);
+using BatchSpriteReader = const float* (*)(int);
+using ReliefV1 = decltype(&rc_relief_live_v1);
+ReliefV1 reliefReader();
+BatchSpriteReader batchSpriteReader();
 bool renderPhysicsSupported();
 void setRenderPhysicsMode(bool vql);
 bool renderPhysicsInstant();   // the core builds both modes into one world and only switches what it shows

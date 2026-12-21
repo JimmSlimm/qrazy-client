@@ -69,6 +69,9 @@ class TextureUploadBatch {
   size_t bytes_ = 0;
 };
 
+// Worker preparation only. Queue submission stays on the render thread.
+Image stageTexture(const Context&, const uint8_t*, int, int, bool, bool, Buf&, uint32_t&, ResourceSet* staging = nullptr);
+void recordTextureUpload(VkCommandBuffer, const Image&, const Buf&, uint32_t);
 // RGBA8 UNORM texture with a full mip chain made by blits. flipRows: the game's textures are stored bottom-up for GL.
 Image makeTexture(const Context& c, const uint8_t* rgba, int w, int h, bool flipRows, bool srgb = false, const char* caller = __builtin_FUNCTION(), TextureUploadBatch* batch = nullptr);   // srgb: the texels are sRGB-encoded colour (the map's images, as the frame packet says) and are sampled to linear; false: linear data (lightmap pages, the HUD)
 

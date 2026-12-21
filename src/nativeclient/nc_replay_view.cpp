@@ -113,6 +113,7 @@ void ReplayView::applySettings(const std::string& json) {
   CoreDispatchScope dispatch(replay_.core().dispatch());
   const int picmip = int(settings_->picmip);
   if (!replay_.settings(json)) { logf("replay: settings rejected by the core"); return; }
+  world_.updateGraphics();
   if (int(settings_->picmip) != picmip) world_.setPicmip(int(settings_->picmip));
   applyClient(json);
 }

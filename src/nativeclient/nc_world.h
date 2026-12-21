@@ -24,6 +24,7 @@ struct WorldStats {
 
 // r_renderScale / r_gamma / r_contrast (nc_post.inl): resize() only when the wanted size differs (the GPU is idle then), record() after the scene is in `fb`.
 struct PostPass {
+  bool highAo = false;
   // Matches the fragment shader's std430 push constants. Fits Vulkan's 128-byte minimum.
   struct Parameters {
     float exponent, contrast, strength, ao;
@@ -48,6 +49,7 @@ struct PostPass {
 class World {
  public:
   std::function<void(const char* stage, double fraction)> onProgress;   // called during load() between its stages and per program / material: the host can draw a loading screen (0..1)
+  bool highGraphics() const;
   World();
   ~World();
   // Loads one map from the files in `fs`. bsp = path of the .bsp inside fs; scriptsFile / filesList = the merged shader script text and the newline list of archive files (host-prepared for now).
@@ -73,6 +75,9 @@ class World {
   int addViewWeaponGlb(const std::vector<uint8_t>& glb, double scale);   // /custommodel: fitted by rc_fit_standard(scale)
   int addObjectGlb(const std::vector<uint8_t>& glb, double size, uint32_t glow);   // /custompickup
   void setLoadOptions(int picmip, bool mapFx);   // r_picmip, r_mapFx: read by load()
+  void stopGraphics();
+  const char* takeGraphicsNotice();
+  void updateGraphics();
   void setPicmip(int level);
   bool physicsMatters() const;   // the loaded map's brush models differ between PQL and VQL
   void unload();   // frees the GPU side and every handle; load() again afterwards (settings and objects are the caller's to set again; onProgress stays)
