@@ -1078,6 +1078,32 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       it = openingPacks.erase(it);
     }
   };
+  // {op:'character'}: a stored player model. A worker unpacks it and its skin; the frame loop hands it to the core, which draws it from then on.
+  struct PlayerModel { std::string id; std::vector<uint8_t> file, skin; int w = 0, h = 0; };
+  std::set<std::string> playerModels;   // ids handed over or being unpacked
+  std::vector<std::future<PlayerModel>> openingModels;
+  const auto openPlayerModel = [&](const std::string& id, const std::string& file) {
+    if (id.empty() || file.empty() || !playerModels.insert(id).second) return;
+    openingModels.push_back(std::async(std::launch::async, [id, file] {
+      PlayerModel model; model.id = id; nc::FileSource pack; ScCharacterFile head;
+      if (!pack.mountZip(file, nullptr, 4096) || !pack.read("players/" + id + ".qchr", model.file) || model.file.size() < sizeof head) { model.file.clear(); return model; }
+      memcpy(&head, model.file.data(), sizeof head);
+      const size_t at = head.image < 0 ? model.file.size() : (size_t)head.image;
+      if (head.imageBytes <= 0 || at >= model.file.size() || (size_t)head.imageBytes > model.file.size() - at ||
+          !nc::decodeEncodedImage(model.file.data() + at, (size_t)head.imageBytes, model.skin, model.w, model.h)) model.file.clear();
+      return model;
+    }));
+  };
+  const auto adoptPlayerModel = [&] {   // one per frame
+    for (auto it = openingModels.begin(); it != openingModels.end(); ++it) {
+      if (it->wait_for(std::chrono::seconds(0)) != std::future_status::ready) continue;
+      const PlayerModel model = it->get(); openingModels.erase(it);
+      const bool ok = !model.file.empty() && world.addCharacter(model.id, model.file, model.skin, model.w, model.h);
+      if (!ok) playerModels.erase(model.id);
+      nc::logf("player model %s: %s", model.id.c_str(), ok ? "added" : "not added");
+      return;
+    }
+  };
   // Archives that were not stored yet when the match started may be by now.
   audio.onLateSample([&] {
     int64_t mountT0 = 0; bool mounted = false;
@@ -1222,6 +1248,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     }
     else if (op == "watchsound") { const std::string t = j.str("text"); qc_watch_sound((int)j.num("kind", 0), (int)j.num("value", 0), t.data(), (int)t.size()); }
     else if (op == "soundpack") addSoundPack(j.str("file"));
+    else if (op == "character") openPlayerModel(j.str("id"), j.str("file"));
     else if (op == "soundfact") {
       if (pageSoundFeed) {
         audio.fact(j);
@@ -2415,6 +2442,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
             }
           }
         }
+        if (haveWorld && !openingModels.empty()) adoptPlayerModel();
         if (haveWorld) {   // the other players and the leaderboard ghost: the core's node records for this frame's camera
           QcPeerCamera pc; for (int k = 0; k < 3; ++k) { pc.eye[k] = cam.pos[k]; pc.forward[k] = -cam.view[k * 4 + 2]; }
           memcpy(pc.quat, camera.quaternion, sizeof pc.quat);

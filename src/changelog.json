@@ -1,6 +1,18 @@
 {
   "releases": [
     {
+      "version": "1.0.1",
+      "date": "2026-12-23",
+      "added": [
+        "Windows and Linux: Other players are drawn with the player model they chose."
+      ],
+      "changed": [],
+      "fixed": [
+        "Windows and Linux: Leaving a replay returns you to the game instead of a black screen.",
+        "Linux: Ctrl+C in the menu copies the text selected in the console."
+      ]
+    },
+    {
       "version": "1.0.0",
       "date": "2026-12-23",
       "added": [

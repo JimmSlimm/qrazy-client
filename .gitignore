@@ -14,6 +14,9 @@ src/package-windows.py
 src/sdlcef/**/build*/
 src/sdlcef/**/deps/
 src/sdlcef/**/__pycache__/
+# Tests stay local.
+*.test.*
+*.spec.*
 
 # Private AI instructions, memory and chat artifacts (also inside src).
 .claude/

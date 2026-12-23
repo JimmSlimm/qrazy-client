@@ -610,6 +610,10 @@ void World::fxSetMarkTime(double seconds) { ResourceScope own(&m->owned); ScObje
 void World::updateShadows(const QcShadow* shadows, int count) { ScObjectIn in = objectIn(SC_OBJ_SHADOWS); in.a[0] = addressOf(shadows); in.n[0] = (uint32_t)std::clamp(count, 0, int(SHADOWS)); objectCall(*m, in); }
 
 int World::addAvatarBody(const float rgb[3], int uniqueId) { ResourceScope own(&m->owned); ScObjectIn in = objectIn(SC_OBJ_BODY); in.i[0] = uniqueId; for (int k = 0; k < 3; ++k) in.d[k] = rgb[k]; return objectCall(*m, in); }
+bool World::addCharacter(const std::string& id, const std::vector<uint8_t>& file, const std::vector<uint8_t>& skin, int w, int h) { ResourceScope own(&m->owned);
+  ScObjectIn in = objectIn(SC_OBJ_CHARACTER); in.i[0] = w; in.i[1] = h; in.a[0] = addressOf(file.data()); in.n[0] = (uint32_t)file.size(); in.a[1] = addressOf(id.data()); in.n[1] = (uint32_t)id.size(); in.a[2] = addressOf(skin.data()); in.n[2] = (uint32_t)skin.size();
+  return objectCall(*m, in) > 0;
+}
 int World::addAvatarGun(int weapon, int uniqueId) { ResourceScope own(&m->owned); ScObjectIn in = objectIn(SC_OBJ_PEER_GUN); in.i[0] = weapon; in.i[1] = uniqueId; return objectCall(*m, in); }
 int World::addAvatarAccessory(const float rgb[3], int uniqueId) { ResourceScope own(&m->owned); ScObjectIn in = objectIn(SC_OBJ_ACCESSORY); in.i[0] = uniqueId; for (int k = 0; k < 3; ++k) in.d[k] = rgb[k]; return objectCall(*m, in); }
 int World::addPlate(const uint8_t* rgba, int tw, int th) { ResourceScope own(&m->owned);

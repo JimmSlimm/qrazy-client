@@ -696,7 +696,7 @@ int qc_peer_cues(double now, QcCue* out, int capacity);
 #define QC_AF_CROUCHED 8      // the held gun rides at the crouched height
 // One avatar: pos = the feet (scene axes, Y up), yaw = the facing (the model's own +pi turn is added by the core), pitch = the look pitch the gun follows, weapon 1..10 (0 = machinegun), size (<= 0 / NaN -> 1), transparency 0..1 (NaN -> 0.6), rgb = the body colour 0xRRGGBB (sRGB),
 // name = the shown name (UTF-8, colour codes and clan separators intact: an official !dick clan tag gives the accessory), sub = the plate's second line.
-typedef struct QcAvatarIn { int32_t slot, flags, weapon, reserved0; double pos[3], yaw, pitch, size, transparency; uint32_t rgb; int32_t reserved1; char name[96]; char sub[64]; } QcAvatarIn;   // 240 bytes
+typedef struct QcAvatarIn { int32_t slot, flags, weapon, reserved0 /* the animated character shown instead of the classic body, 0 = none */; double pos[3], yaw, pitch, size, transparency; uint32_t rgb; int32_t reserved1; char name[96]; char sub[64]; } QcAvatarIn;   // 240 bytes
 // 4 QcPeerNode records per entry (body, held gun, accessory, plate; node.slot = the entry's slot, key = slot, plate key = the roster's hash of name + sub), written in input order. Returns the node count (4 * n), or -1 when n > QC_AVATAR_MAX, nodeCapacity < 4 * n or the arguments are invalid. camera may be NULL (plates stay hidden).
 int qc_avatar_frame(const QcAvatarIn* in, int n, const QcPeerCamera* camera, QcPeerNode* nodes, int nodeCapacity);
 // The accessory tier + 1 of a shown name (0 = none; an official !dick clan tag has one): what qc_peer_info reports for a peer of that name.

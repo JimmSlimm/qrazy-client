@@ -183,7 +183,10 @@ enum { SC_OBJ_PICKUP = 1, SC_OBJ_PICKUP_FILE = 2, SC_OBJ_MODEL = 3, SC_OBJ_BOARD
        SC_OBJ_GUN_FILE = 11, SC_OBJ_GUN_CUSTOM = 12, SC_OBJ_TRIGGERS = 13, SC_OBJ_SHOW_TRIGGERS = 14, SC_OBJ_PATH = 15, SC_OBJ_DRAW_PATH = 16, SC_OBJ_SPRAY = 17, SC_OBJ_UNSPRAY = 18, SC_OBJ_ICONS = 19,
        SC_OBJ_PLACE = 20, SC_OBJ_POSE = 21, SC_OBJ_SET_FLAG = 22, SC_OBJ_SHADOWS = 23, SC_OBJ_AVATARS = 24, SC_OBJ_GUN_PLACE = 25, SC_OBJ_GUN_LOOK = 26, SC_OBJ_GUN_GLOW = 27, SC_OBJ_ROTORS = 28,
        SC_OBJ_CLIPS = 29, SC_OBJ_MARK = 30, SC_OBJ_SPARKS = 31, SC_OBJ_BLAST = 32, SC_OBJ_PROJECTILE = 33, SC_OBJ_PROJECTILE_END = 34, SC_OBJ_CLEAR_OWN = 35, SC_OBJ_CLEAR_MARKS = 36, SC_OBJ_BEAM = 37,
-       SC_OBJ_HOOK = 38, SC_OBJ_HOOK_END = 39, SC_OBJ_FX_UPDATE = 40, SC_OBJ_MARK_TIME = 41, SC_OBJ_WARM = 42, SC_OBJ_CHECK = 43, SC_OBJ_COUNT = 44 };
+       SC_OBJ_HOOK = 38, SC_OBJ_HOOK_END = 39, SC_OBJ_FX_UPDATE = 40, SC_OBJ_MARK_TIME = 41, SC_OBJ_WARM = 42, SC_OBJ_CHECK = 43,
+       SC_OBJ_CHARACTER = 44 /* a player model: a0 / n0 the file (players/<id>.qchr of its pack), a1 / n1 its id (ASCII), a2 / n2 its skin as RGBA pixels, i0 / i1 the skin's width and height. From then on the core draws every
+       player who chose it as that character: the host does nothing more */, SC_OBJ_COUNT = 45 };
+typedef struct ScCharacterFile { int32_t rows[19], image, imageBytes; } ScCharacterFile;   /* the start of a player model file, what a host reads of it: where its skin is (PNG), to unpack it on a worker before SC_OBJ_CHARACTER */
 typedef struct ScObjectIn { uint32_t what; int32_t handle, i[6]; double d[16]; uint64_t a[3]; uint32_t n[3], revision; } ScObjectIn;   /* a: addresses in this process, n: their element counts */
 enum { SC_OBJ_NONE = -1 /* there is no such object (data: why, ASCII) */, SC_OBJ_NEEDS_FILE = -2 /* ask again with the file's bytes */ };
 enum { SC_OBJ_FIRE_CLIP = 1 /* a view weapon with a "fire" clip */ };

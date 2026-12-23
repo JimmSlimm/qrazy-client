@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 
 namespace nc {
 
@@ -301,6 +302,9 @@ void ReplayView::log(const J& message) {
 }
 
 void ReplayView::close() {
+  // What the replay lets go of is told to its own copy of the core: told to the live one, the match behind the replay would lose its world.
+  std::optional<CoreDispatchScope> dispatch;
+  if (replay_.core().dispatch().module) dispatch.emplace(replay_.core().dispatch());
   if (audioReady_) {
     audio_.shutdown();
   }

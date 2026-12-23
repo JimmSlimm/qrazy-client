@@ -116,6 +116,7 @@ class View {
     if (!reason.empty()) packet->SetString("reason", reason);
     if (std::strcmp(state, "started") == 0) {
       packet->SetInt("soundPack", 1);   // the page may send {op:'soundpack'}
+      packet->SetInt("characters", 1);   // and {op:'character'}: player models
       if (appHudFeed()) packet->SetInt("hudFeed", 1);
       if (appAudioFeed()) packet->SetInt("audioFeed", 1);
     }
