@@ -59,7 +59,6 @@ int Sim::poses(std::vector<uint8_t>& out) const {
   return count > 0 ? qc_sim_poses(out.data(), (int)out.size()) : 0;
 }
 
-bool Sim::slick() const { const double* o = qc_sim_out(); return o && o[18] != 0; }
 int Sim::liquid() const { const double* o = qc_sim_out(); return o && o[14] >= 3 ? (int)o[15] : 0; }
 int Sim::trail(float* xz, int maxPoints) const { return qc_sim_trail(xz, maxPoints); }
 
@@ -70,6 +69,12 @@ Sim::Event Sim::convert(const QcEvent& q) {
   for (int k = 0; k < 3; ++k) { e.pos[k] = q.pos[k]; e.dir[k] = q.dir[k]; e.to[k] = q.to[k]; e.vel[k] = q.vel[k]; }
   e.id = q.id; e.surface = q.surface; e.radius = q.radius;
   return e;
+}
+QcEvent Sim::record(const Event& e) {
+  QcEvent q{}; q.type = e.type; q.weapon = e.weapon;
+  for (int k = 0; k < 3; ++k) { q.pos[k] = e.pos[k]; q.dir[k] = e.dir[k]; q.to[k] = e.to[k]; q.vel[k] = e.vel[k]; }
+  q.id = e.id; q.surface = e.surface; q.radius = e.radius;
+  return q;
 }
 void Sim::drainEvents(std::vector<Event>& out) {
   const int n = qc_sim_event_count();
@@ -112,13 +117,10 @@ PlayerView Sim::player() const {
 }
 
 #ifndef NC_CORE_LOADER   // standalone Windows build: the core is linked by import library, there is no loader (nc_coreload.cpp defines these elsewhere)
-bool coreHasMatchHud() { return true; }
 int matchOp(QcMatchOp op, double a, double b, double c, std::string_view text) {
   const double in[4] = {a, b, c, 0};
   return text.size() <= 255 ? qc_ses_match(op, in, text.data(), int(text.size())) : -1;
 }
-int matchHud(QcHudFrame& out) { return qc_ses_hud(&out); }
-int matchHudKeys(int followed) { return qc_ses_hud_keys(followed); }
 #endif
 
 }  // namespace nc

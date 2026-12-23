@@ -1,6 +1,8 @@
 #pragma once
 #include "nc_platform.h"
-#if !defined(NC_WINDOWS)
+#if defined(NC_WINDOWS)
+#include "nc_loopback_windows.h"
+#else
 #include "nc_loopback_tls.h"
 #endif
 #include <array>
@@ -22,8 +24,8 @@ inline bool approvedHub(std::string_view url, bool localLaunch) {
   const auto route = url.substr(0, query);
   if (route != "wss://qrazy-game.onrender.com/mp" &&
 #if defined(NC_WINDOWS)
-      !(localLaunch && (route == "ws://localhost:5173/mp" ||
-                        route == "ws://localhost:5173/mp/rooms/test")))
+      !(localLaunch && (privateServer::selected() ? route == privateServer::hub   // the test room needs the owner header, which this client never sends
+                                                  : route == "ws://localhost:5173/mp" || route == "ws://localhost:5173/mp/rooms/test")))
 #else
       !(localLaunch && (route == privateServer::hub || route == privateServer::test)))
 #endif
@@ -57,11 +59,15 @@ class Net {
   void write();
   std::condition_variable writable_;
   std::thread writer_;
+  struct Wire;   // everything WinHTTP may still touch after a call returned
+  Wire* wire_ = nullptr;
+#else
+  void* ws_ = nullptr;
 #endif
   void receive(bool binary, std::string& message);
-  void* session_ = nullptr;
-  void* conn_ = nullptr;
-  void* ws_ = nullptr;
+  void armSilence();
+  bool silent();   // true once: nothing arrived for silenceMs, the connection is dead
+  std::atomic<int64_t> heardMs_{0};   // the last message, or the first send before any; 0 = nothing expected yet
   std::thread th_;
   std::atomic<bool> up_{false}, stop_{false};
   std::string error_;

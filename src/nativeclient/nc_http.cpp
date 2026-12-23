@@ -9,6 +9,7 @@ namespace nc { void logf(const char* fmt, ...); }
 #if defined(NC_WINDOWS)
 #include <windows.h>
 #include <winhttp.h>
+#include "nc_loopback_windows.h"
 #else
 #include "nc_loopback_tls.h"
 #endif
@@ -17,9 +18,9 @@ namespace nc {
 
 static constexpr char kCoreOrigin[] = "https://qrazy-game.onrender.com";
 #if defined(NC_WINDOWS)
-static constexpr char kStagingOrigin[] = "http://localhost:5173";
+static const char* stagingOrigin() { return privateServer::selected() ? privateServer::origin : "http://localhost:5173"; }
 #else
-static constexpr auto kStagingOrigin = privateServer::origin;
+static const char* stagingOrigin() { return privateServer::origin; }
 #endif
 static std::atomic<size_t> g_received{0};
 size_t httpReceived() { return g_received; }
@@ -41,7 +42,8 @@ static bool fetchOnce(const std::string& url, bool staging, bool external, bool 
   }
   std::wstring requestPath = uc.lpszUrlPath ? std::wstring(uc.lpszUrlPath, uc.dwUrlPathLength) : L"/";
   if (uc.lpszExtraInfo) requestPath.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
-  const bool secure = !staging || external;
+  const bool privateTarget = staging && !external && privateServer::selected();
+  const bool secure = !staging || external || privateTarget;
   HINTERNET s = WinHttpOpen(L"Qrazy", staging && !external ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0); if (!s) { error = "WinHTTP unavailable"; return false; }
   WinHttpSetTimeouts(s, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
   HINTERNET c = WinHttpConnect(s, host.c_str(), uc.nPort, 0); HINTERNET r = c ? WinHttpOpenRequest(c, L"GET", requestPath.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, secure ? WINHTTP_FLAG_SECURE : 0) : nullptr;
@@ -51,10 +53,11 @@ static bool fetchOnce(const std::string& url, bool staging, bool external, bool 
   DWORD noAutoLogon = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
   const wchar_t* header = sendCoreHeader ? L"X-Qrazy-Core-Redirect: 1\r\n" : WINHTTP_NO_ADDITIONAL_HEADERS;
   const DWORD headerLength = sendCoreHeader ? (DWORD)-1L : 0;
-  if (r && WinHttpSetOption(r, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof redirect) &&
+  if (r && (!privateTarget || privateServer::allowIssuer(r)) && WinHttpSetOption(r, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof redirect) &&
       WinHttpSetOption(r, WINHTTP_OPTION_DISABLE_FEATURE, &noCookies, sizeof noCookies) &&
       WinHttpSetOption(r, WINHTTP_OPTION_AUTOLOGON_POLICY, &noAutoLogon, sizeof noAutoLogon) &&
-      WinHttpSendRequest(r, header, headerLength, nullptr, 0, 0, 0) && WinHttpReceiveResponse(r, nullptr)) {
+      WinHttpSendRequest(r, header, headerLength, nullptr, 0, 0, 0) && WinHttpReceiveResponse(r, nullptr) &&
+      (!privateTarget || privateServer::pinned(r))) {
     DWORD code = 0, sz = sizeof code; WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &code, &sz, nullptr);
     status = (long)code; ok = true;
     if (isRedirectStatus(status)) {
@@ -134,7 +137,7 @@ static bool fetchOnce(const std::string& url, bool staging, bool external, bool 
 bool httpGet(const std::string& path, bool staging, std::vector<uint8_t>& body, size_t maxBytes, std::string& error, int timeoutMs, bool coreFile) {
   body.clear();
   if (path.rfind(staging ? "/native/staging/" : "/native/", 0) != 0) { error = "invalid core path"; return false; }
-  const std::string url = std::string(staging ? kStagingOrigin : kCoreOrigin) + path;
+  const std::string url = std::string(staging ? stagingOrigin() : kCoreOrigin) + path;
   const HttpFetch fetch = [&](const std::string& target, bool sendCoreHeader, std::vector<uint8_t>& out, long& status, std::string& location, std::string& err) {
     const bool external = target != url;
     if (external && !isAllowedCoreRedirect(target)) { err = "redirect refused (host " + redirectHostForLog(target) + ")"; return false; }

@@ -6,6 +6,8 @@
 #include "nc_platform.h"
 #include "nc_coretable.h"
 #include "nc_coreupdate.h"
+#include "core_records.h"
+#include "nc_gpuexec.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -27,24 +29,21 @@ namespace fs = std::filesystem;
 
 static void* g_module = nullptr;
 static std::string g_used;
-static CoreNet g_net;
-const CoreNet& coreNet() { return g_net; }
-static double (*g_followEventTime)(int, double) = nullptr;
-double followSoundTime(int slot, double receivedAt) {
-  return g_followEventTime ? g_followEventTime(slot, receivedAt) : receivedAt;
+static decltype(&core_frame) g_coreFrame = nullptr;
+bool coreFrameExchange(const uint8_t* records, uint32_t len, uint8_t* out, uint32_t cap, uint32_t& outLen) {
+  outLen = 0;
+  const CoreDispatch& core = currentCoreDispatch();
+  const auto frame = !core.module || core.module == g_module ? g_coreFrame : core.frame;
+  if (!frame) return false;
+  const uint32_t n = frame(records, len, out, cap);
+  outLen = n < cap ? n : cap;
+  return true;
 }
-static decltype(&qc_ses_match) g_match = nullptr;
-static decltype(&qc_ses_hud) g_hud = nullptr;
-static decltype(&qc_ses_hud_keys) g_hudKeys = nullptr;
-static int (*g_raceFlags)(RaceFlag*, int) = nullptr;
-static void (*g_chatSpacing)(uint32_t) = nullptr;
-void chatLineSpacing(uint32_t percent) { if (g_chatSpacing) g_chatSpacing(percent); }
-int raceFlags(RaceFlag* out, int capacity) { return g_raceFlags ? g_raceFlags(out, capacity) : 0; }
-static decltype(&rc_set_physics_mode) g_physicsMode = nullptr;
-static decltype(&rc_set_physics_visible) g_physicsVisible = nullptr;
-static ReliefV1 g_relief = nullptr;
-static BatchSpriteReader g_batchSprite = nullptr;
-static const double* (*g_viewGunLook)(double) = nullptr;
+bool coreLiveExchange(const uint8_t* records, uint32_t len, uint8_t* out, uint32_t cap, uint32_t& outLen) {
+  const uint32_t n = g_coreFrame ? g_coreFrame(records, len, out, cap) : 0;
+  outLen = n < cap ? n : cap;
+  return outLen != 0;
+}
 static long long g_build = 0;
 static constexpr size_t kMaxCoreBytes = 64 * 1024 * 1024;
 #if defined(NC_WINDOWS)
@@ -63,41 +62,7 @@ static bool bindSymbol(void* module, Function& function, const char* name) {
   return function != nullptr;
 }
 
-template <typename Function>
-static Function selectedRenderSymbol(Function live, const char* name) {
-  void* module = currentCoreDispatch().module;
-  if (!module || module == g_module) return live;
-  Function result = nullptr;
-  bindSymbol(module, result, name);
-  return result;
-}
-
-ReliefV1 reliefReader() {
-  return selectedRenderSymbol(g_relief, "rc_relief_live_v1");
-}
-BatchSpriteReader batchSpriteReader() {
-  return selectedRenderSymbol(g_batchSprite, "rc_batch_sprite");
-}
-const double* viewGunLook(double drawGun) {
-  const auto look = selectedRenderSymbol(g_viewGunLook, "rc_viewgun_look");
-  return look ? look(drawGun) : nullptr;
-}
-bool renderPhysicsSupported() {
-  return selectedRenderSymbol(g_physicsMode, "rc_set_physics_mode") != nullptr;
-}
-bool renderPhysicsInstant() {
-  return renderPhysicsSupported() && selectedRenderSymbol(g_physicsVisible, "rc_set_physics_visible");
-}
-void setRenderPhysicsMode(bool vql) {
-  if (auto set = selectedRenderSymbol(g_physicsMode, "rc_set_physics_mode"))
-    set(renderPhysicsInstant() ? 3 : vql ? 2 : 1);
-}
-void setRenderPhysicsVisible(bool vql) {
-  if (auto set = selectedRenderSymbol(g_physicsVisible, "rc_set_physics_visible"))
-    if (renderPhysicsSupported()) set(vql ? 2 : 1);
-}
-
-bool bindReplayCore(void* module, ReplayCore& out) {
+static bool bindReplayCore(void* module, ReplayCore& out) {
   if (!module) return false;
   ReplayCore candidate;
   if (!(bindSymbol(module, candidate.log, "qc_rp_log") &&
@@ -111,30 +76,21 @@ bool bindReplayCore(void* module, ReplayCore& out) {
         bindSymbol(module, candidate.fx_commands, "qc_rp_fx_commands") &&
         bindSymbol(module, candidate.shots, "qc_rp_shots") &&
         bindSymbol(module, candidate.end, "qc_rp_end") &&
-        bindSymbol(module, candidate.bar, "text_hud_replay_bar") &&
         bindSymbol(module, candidate.hit, "text_hud_replay_hit") &&
-        bindSymbol(module, candidate.strip, "text_hud_replay_strip"))) return false;
-  bindSymbol(module, candidate.beginTrack, "qc_rp_begin_track");
-  bindSymbol(module, candidate.reproduces, "qc_rp_reproduces");
+        bindSymbol(module, candidate.strip, "text_hud_replay_strip") &&
+        bindSymbol(module, candidate.beginTrack, "qc_rp_begin_track") &&
+        bindSymbol(module, candidate.reproduces, "qc_rp_reproduces"))) return false;
   out = candidate;
   return true;
 }
 
-bool coreHasReplay() {
-  ReplayCore probe;
-  return bindReplayCore(coreModule(), probe);
-}
-
-bool coreHasReplayTracks() {
-  ReplayCore probe;
-  return bindReplayCore(coreModule(), probe) && probe.beginTrack;
-}
+static void announceRecords(decltype(&core_capabilities) caps);
 
 ReplayCoreInstance::~ReplayCoreInstance() { close(); }
 
 bool ReplayCoreInstance::open() {
   if (module_) return true;
-  if (!coreHasReplay()) return false;
+  if (!g_module) return false;
   std::error_code ec;
   const fs::path directory = fs::temp_directory_path(ec);
   if (ec) return false;
@@ -154,6 +110,7 @@ bool ReplayCoreInstance::open() {
   unlink(path.c_str());
 #endif
   std::string missing;
+  decltype(&core_capabilities) caps = nullptr;
   if (bindReplayCore(module_, api_) && loadCoreDispatch(module_, missing, dispatch_) &&
       bindSymbol(module_, setup_.settings, "qc_ses_settings") &&
       bindSymbol(module_, setup_.voice, "qc_sim_set_voice") &&
@@ -162,7 +119,12 @@ bool ReplayCoreInstance::open() {
       bindSymbol(module_, setup_.mode, "qc_sim_set_mode") &&
       bindSymbol(module_, setup_.weaponPhysics, "qc_sim_set_weapon_physics") &&
       bindSymbol(module_, setup_.runway, "qc_sim_load_runway") &&
-      bindSymbol(module_, setup_.map, "qc_sim_load_map")) return true;
+      bindSymbol(module_, setup_.map, "qc_sim_load_map") &&
+      bindSymbol(module_, dispatch_.frame, "core_frame") && bindSymbol(module_, caps, "core_capabilities")) {
+    announceRecords(caps);
+    return true;
+  }
+  logf("replay: the private copy of the game core could not be used%s%s", missing.empty() ? "" : ", it lacks ", missing.c_str());
   close();
   return false;
 }
@@ -187,54 +149,80 @@ void ReplayCoreInstance::close() {
 #endif
 }
 
-bool coreHasMatchHud() { return g_match && g_hud; }
 int matchOp(QcMatchOp op, double a, double b, double c, std::string_view text) {
   const double in[4] = {a, b, c, 0};
-  return coreHasMatchHud() && text.size() <= 255 ? g_match(op, in, text.data(), int(text.size())) : -1;
+  return text.size() <= 255 ? qc_ses_match(op, in, text.data(), int(text.size())) : -1;
 }
-int matchHud(QcHudFrame& out) { return coreHasMatchHud() ? g_hud(&out) : -1; }
-int matchHudKeys(int followed) { return g_hudKeys ? g_hudKeys(followed) : -1; }
 
 // Windows loads a module once per file, so the second instance is a copy under another name; Linux gives it a link namespace of its own.
-static void* openClipModule(bool replay) {
+static void* openSecondModule() {   // for pageCoreExchange
 #if defined(NC_WINDOWS)
   HMODULE core = g_module ? (HMODULE)g_module : GetModuleHandleW(L"qrazy_core.dll"); if (!core) return nullptr;
   wchar_t source[32768]; const DWORD n = GetModuleFileNameW(core, source, 32768); if (!n || n >= 32768) return nullptr;
   std::error_code ec; const fs::path dir = fs::temp_directory_path(ec); if (ec) return nullptr;
   for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))   // copies of earlier runs (one still in use stays)
-    if (it->path().filename().wstring().rfind(L"qrazy-clips-", 0) == 0) { std::error_code e2; fs::remove(it->path(), e2); }
-  const fs::path copy = dir / (L"qrazy-clips-" + std::to_wstring(GetCurrentProcessId()) + (replay ? L"-replay.dll" : L".dll"));
+    if (it->path().filename().wstring().rfind(L"qrazy-core-", 0) == 0) { std::error_code e2; fs::remove(it->path(), e2); }
+  const fs::path copy = dir / (L"qrazy-core-" + std::to_wstring(GetCurrentProcessId()) + L"-page.dll");
   ec.clear(); if (!fs::copy_file(source, copy, fs::copy_options::overwrite_existing, ec)) return nullptr;
   return LoadLibraryExW(copy.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
 #else
-  (void)replay;
-  Dl_info info; void* symbol = g_module ? dlsym(g_module, "rc_clips_load") : nullptr; if (!symbol || !dladdr(symbol, &info) || !info.dli_fname) return nullptr;
+  Dl_info info; void* symbol = g_module ? dlsym(g_module, "qc_interface_version") : nullptr; if (!symbol || !dladdr(symbol, &info) || !info.dli_fname) return nullptr;
   return dlmopen(LM_ID_NEWLM, info.dli_fname, RTLD_NOW | RTLD_LOCAL);
 #endif
 }
-template <bool Replay>
-static const ClipCore* clipPlayer() {
-  static ClipCore core; static const bool ready = [] {
-    void* m = openClipModule(Replay);
-    const auto bind = [m](auto& out, const char* name) {
-#if defined(NC_WINDOWS)
-      out = m ? reinterpret_cast<std::remove_reference_t<decltype(out)>>(GetProcAddress((HMODULE)m, name)) : nullptr;
-#else
-      out = m ? reinterpret_cast<std::remove_reference_t<decltype(out)>>(dlsym(m, name)) : nullptr;
-#endif
-      return out != nullptr;
-    };
-    const bool ok = bind(core.reset, "rc_reset") && bind(core.alloc, "rc_alloc") && bind(core.load, "rc_clips_load") && bind(core.restart, "rc_clips_reset") && bind(core.fired, "rc_clips_fired") &&
-                    bind(core.emptied, "rc_clips_emptied") && bind(core.update, "rc_clips_update") && bind(core.out, "rc_clips_out");
-    if (!ok) logf("weapon animations unavailable: no second core instance");
-    return ok;
-  }();
-  return ready ? &core : nullptr;
+static void announceRecords(decltype(&core_capabilities) caps) {   // the record types/versions this client runs, once per loaded instance
+  if (!caps) return;
+  uint8_t list[256] = {CR_TIMER_STATUS, 0, 1, 0}; uint32_t listLen = 4;
+  for (uint16_t t : {CR_TEXT_STATE, CR_TEXT_EVENT}) { list[listLen++] = (uint8_t)t; list[listLen++] = (uint8_t)(t >> 8); list[listLen++] = 1; list[listLen++] = 0; }   // nc_text.cpp
+  gpuExecutorCaps(list, listLen, (uint32_t)sizeof list);   // CR_LOG + the generic GPU executor's record types (nc_gpuexec.cpp)
+  uint8_t rec[CORE_RECORD_HEADER + sizeof list]; uint32_t n = 0;
+  if (core_record_put(rec, (uint32_t)sizeof rec, &n, CR_CAPABILITY, 1, list, listLen)) caps(rec, n);
 }
 
-const ClipCore* clipCore() {
-  const auto module = currentCoreDispatch().module;
-  return module && module != g_module ? clipPlayer<true>() : clipPlayer<false>();
+// The page's messages arrive on the host's thread while the render thread owns the live core, so they are read by an instance only the host's thread calls. It never loads a map or renders.
+bool pageCoreExchange(const uint8_t* records, uint32_t len, uint8_t* out, uint32_t cap, uint32_t& outLen) {
+  outLen = 0;
+  if (!g_module) return false;
+  static const std::thread::id owner = std::this_thread::get_id();
+  static decltype(&core_frame) frame = nullptr;
+  static bool tried = false;
+  if (std::this_thread::get_id() != owner) return false;
+  if (!tried) {
+    tried = true;
+    if (void* module = openSecondModule()) {
+      decltype(&core_capabilities) caps = nullptr;
+      if (bindSymbol(module, caps, "core_capabilities") && bindSymbol(module, frame, "core_frame")) announceRecords(caps);
+    }
+  }
+  const uint32_t n = frame ? frame(records, len, out, cap) : 0;
+  outLen = n < cap ? n : cap;
+  return outLen != 0;
+}
+
+static bool readPlan(std::string_view message, CrPageAnswer& plan) {
+  const uint64_t at = uint64_t(uintptr_t(message.data()));
+  const uint32_t size = uint32_t(message.size());
+  uint8_t record[CORE_RECORD_HEADER + 12], answer[CORE_RECORD_HEADER + 128];
+  uint8_t payload[12];
+  std::memcpy(payload, &at, 8);
+  std::memcpy(payload + 8, &size, 4);
+  uint32_t n = 0, got = 0;
+  if (message.size() > 0xffffffffu || !core_record_put(record, sizeof record, &n, CR_PAGE_INPUT, 1, payload, sizeof payload) ||
+      !pageCoreExchange(record, n, answer, sizeof answer, got)) return false;
+  CoreRecordReader reader = {answer, got, 0};
+  CoreRecord c;
+  while (core_record_next(&reader, &c))
+    if (c.type == CR_PAGE_PLAN && c.version == 1 && c.size >= sizeof plan) {
+      std::memcpy(&plan, c.payload, sizeof plan);
+      return true;
+    }
+  return false;
+}
+
+bool pagePlan(std::string_view message, CrPageAnswer& plan) {
+  const bool core = readPlan(message, plan);
+  logCoreState("page messages", core, core ? "CR_PAGE_PLAN" : "CR_PAGE_INPUT", "the core did not answer (or not the host's thread)");
+  return core;
 }
 
 // qrazy_core-<digits>-<64 lowercase hex>.<dll|so>
@@ -287,26 +275,10 @@ bool loadCore(const std::vector<std::string>& dirs, const std::string& devPath, 
 #else
     const auto symbol = [module](const char* key) { return dlsym(module, key); };
 #endif
-    g_match = reinterpret_cast<decltype(g_match)>(symbol("qc_ses_match"));
-    g_hud = reinterpret_cast<decltype(g_hud)>(symbol("qc_ses_hud"));
-    g_hudKeys = reinterpret_cast<decltype(g_hudKeys)>(symbol("qc_ses_hud_keys"));
-    g_raceFlags = reinterpret_cast<decltype(g_raceFlags)>(symbol("qc_ses_race_flags"));
-    g_chatSpacing = reinterpret_cast<decltype(g_chatSpacing)>(symbol("text_chat_line_spacing"));
-    g_physicsMode = reinterpret_cast<decltype(g_physicsMode)>(symbol("rc_set_physics_mode"));
-    g_physicsVisible = reinterpret_cast<decltype(g_physicsVisible)>(symbol("rc_set_physics_visible"));
-    g_relief = reinterpret_cast<ReliefV1>(symbol("rc_relief_live_v1"));
-    g_batchSprite = reinterpret_cast<BatchSpriteReader>(symbol("rc_batch_sprite"));
-    g_viewGunLook = reinterpret_cast<decltype(g_viewGunLook)>(symbol("rc_viewgun_look"));
-    bindSymbol(module, g_followEventTime, "qc_peer_follow_event_time");
-    CoreNet net;
-    net.in = reinterpret_cast<decltype(net.in)>(symbol("qc_ses_net_in"));
-    net.out = reinterpret_cast<decltype(net.out)>(symbol("qc_ses_net_out"));
-    net.state = reinterpret_cast<decltype(net.state)>(symbol("qc_ses_net_state"));
-    net.fact = reinterpret_cast<decltype(net.fact)>(symbol("qc_ses_net_fact"));
-    net.effect = reinterpret_cast<decltype(net.effect)>(symbol("qc_ses_net_effect"));
-    if (net) g_net = net;
-    logf("game core: %s, build %lld, interface %d, SHA-256 %s, match HUD %s, native multiplayer %s",
-         name.c_str(), build, interfaceVersion, sha.c_str(), coreHasMatchHud() ? "available" : "legacy", coreNet() ? "available" : "legacy");
+    g_coreFrame = reinterpret_cast<decltype(g_coreFrame)>(symbol("core_frame"));
+    announceRecords(reinterpret_cast<decltype(&core_capabilities)>(symbol("core_capabilities")));
+    logf("game core: %s, build %lld, interface %d, SHA-256 %s",
+         name.c_str(), build, interfaceVersion, sha.c_str());
     return true;
   };
   for (const CoreCandidate& c : listCores(dirs)) {

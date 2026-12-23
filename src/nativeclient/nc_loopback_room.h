@@ -38,7 +38,7 @@ class PrivateRoom {
   }
 
   // The trusted game's externalDecoder owns protocol negotiation, roster,
-  // rate limits and pose validation. Raw frames must never enter coreNet().in.
+  // rate limits and pose validation. Raw frames must never enter qc_ses_net_in.
   std::vector<NetRaw> wire, projected;
   bool acceptFrame(const NetRaw& frame) {
     // Limit traffic before encoding it for CEF, even if the page stalls.
@@ -54,6 +54,7 @@ class PrivateRoom {
   }
   bool forward(const uint8_t* p, size_t n, bool binary) {
     if (!socket_.sendable()) return false;
+    if (!sentHello_) return true;
     if (binary) {
       if ((n != 26 && n != 28) || p[0] != 1) return true;
       return socket_.send(true, p, n, true);
@@ -66,6 +67,7 @@ class PrivateRoom {
     if (line.find(R"({"type":"pingr",)") == 0 && n < 48) sendText(std::string(line));
     return true; // Drop all other core facts and effects.
   }
+  bool ready() const { return sentHello_; }
   bool sendText(const std::string& data) {
     if (data.empty() || data.size() > 1700) return false;
     if (!sentHello_) {

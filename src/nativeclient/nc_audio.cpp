@@ -1,20 +1,26 @@
 #define _USE_MATH_DEFINES
 #include <chrono>
 #include "nc_audio.h"
-#include "nc_weapon_audio.gen.h"
+#include "core_records.h"
+#include "nc_coreload.h"
+#include "nc_gpuexec.h"   // logCoreState
+#include "nc_json.h"
+#include "nc_sound.h"
 #include "qrazy_core_api.h"
 #include "nc_vk.h"   // logf
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
 #include <deque>
-#include <map>
+#include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
-#include <random>
 #include <thread>
 #include <vector>
 #if defined(NC_WINDOWS)
@@ -37,11 +43,16 @@ namespace nc {
 
 namespace {
 struct Sound { std::vector<float> data; int channels = 1; };   // interleaved float at the device rate; 1 or 2 channels
-constexpr char grappleFire[] = "weapons/grapple/grapfire";
-constexpr char grapplePull[] = "weapons/grapple/grappull";
-constexpr char webFire[] = "qrazy/grapple/webshot";
-constexpr char webPull[] = "qrazy/grapple/webpull";
-struct Voice { int id; int emitter = 0; std::shared_ptr<const Sound> snd; size_t pos = 0; bool positional; double at[3]; double gain; bool loop, ui, funny, hookPull; size_t limit; SoundGroup group; };
+// One playing sound. Its levels, sample and end are set from outside; the device thread only adds it up.
+struct Voice {
+  int id = 0;
+  std::shared_ptr<const Sound> snd;          // null: its sample is still being read (it starts at its beginning then)
+  size_t pos = 0, limit = 0, fade = 0;       // frames; fade: how many before `limit` it takes to go silent, 0 = no fade
+  float mono[2] = {0, 0}, stereo[4] = {0, 0, 0, 0};   // CrSoundCommand
+  bool loop = false, held = false, done = false;      // done: played out; the game thread removes it (the device thread frees nothing)
+  uint32_t asset = 0; bool waiting = false;  // the sample it wants, while that is not there
+  float phase = 0, seconds = 0, fadeSeconds = 0;
+};
 
 // ---- decoding
 bool decodeWav(const std::vector<uint8_t>& b, std::vector<float>& out, int& ch, int& rate) {
@@ -157,89 +168,47 @@ std::shared_ptr<Sound> makeSound(std::vector<float>& src, int ch, int rate, int 
     for (int c = 0; c < outCh; ++c) s->data[f * (size_t)outCh + (size_t)c] = flat[i0 * (size_t)outCh + (size_t)c] * (1 - t) + flat[i1 * (size_t)outCh + (size_t)c] * t; }
   return s;
 }
-// Port of hook-audio.js hookHitSamples: a damped knock with a brief higher contact sound, 150 ms mono.
-static std::shared_ptr<Sound> hookHitSound(int rate) {
-  auto sound = std::make_shared<Sound>();
-  const size_t n = size_t(std::lround(rate * 0.15));
-  sound->data.resize(n);
-  const double tau = 6.283185307179586;
-  for (size_t i = 0; i < n; ++i) {
-    const double t = double(i) / rate;
-    const double fade = std::min({1.0, t / 0.002, double(n - 1 - i) / (0.012 * rate)});
-    sound->data[i] = float(fade * (0.46 * std::exp(-26 * t) * std::sin(tau * 320 * t)
-                                 + 0.22 * std::exp(-38 * t) * std::sin(tau * 870 * t)
-                                 + 0.11 * std::exp(-65 * t) * std::sin(tau * 1730 * t)));
-  }
-  return sound;
+
+bool decodeAny(const std::string& path, const std::vector<uint8_t>& bytes, std::vector<float>& pcm, int& ch, int& rate) {   // by its extension
+  const std::string ext = path.size() > 4 ? path.substr(path.size() - 4) : "";
+  return ext == ".wav" ? decodeWav(bytes, pcm, ch, rate) : ext == ".ogg" ? decodeOgg(bytes, pcm, ch, rate) : ext == ".mp3" && decodeMp3(bytes, pcm, ch, rate);
 }
-
-// ---- the game's synthesized cues (audio.js SYNTH_NOTES / SYNTH_STYLE): each note is a set of oscillators with a linear attack and an exponential fade to 0.001, summed into one mono buffer
-static std::shared_ptr<Sound> synthSound(const std::string& kind, int rate) {
-  const int count = qc_sound_synth(kind.data(), int(kind.size()), nullptr, 0);
-  if (count <= 0) return nullptr;
-  std::vector<double> recipe(size_t(count) * 7);
-  if (qc_sound_synth(kind.data(), int(kind.size()), recipe.data(), count) != count) return nullptr;
-  double end = 0;
-  constexpr double startDelay = .005;
-  for (int row = 0; row < count; ++row) end = std::max(end, startDelay + recipe[row * 7 + 2] + recipe[row * 7 + 3] + .02);
-  auto sound = std::make_shared<Sound>();
-  sound->data.assign(size_t(end * rate) + 1, 0.f);
-  for (int row = 0; row < count; ++row) {
-    const double* r = recipe.data() + row * 7;
-    const double hz = r[1], at = startDelay + r[2], duration = r[3], glide = r[4], peak = r[5], attack = r[6];
-    double phase = 0;
-    for (size_t i = size_t(std::ceil(at * rate)); i < sound->data.size() && i < (at + duration + .02) * rate; ++i) {
-      const double age = double(i) / rate - at;
-      const double u = std::min(1.0, age / duration);
-      const double frequency = glide > 0 ? hz * std::pow(glide / hz, u) : hz;
-      const double env = age < attack ? age / attack * peak
-        : age < duration ? peak * std::pow(.001 / peak, (age - attack) / (duration - attack)) : .001;
-      const double sine = std::sin(phase);
-      const double wave = r[0] == 0 ? sine : r[0] == 1 ? 2 / M_PI * std::asin(sine) : (sine >= 0 ? 1.0 : -1.0);
-      sound->data[i] += float(wave * env);
-      phase += 2 * M_PI * frequency / rate;
-    }
-  }
-  return sound;
-}
-
-static bool isFunny(const std::string& name) { return name.compare(0, 6, "funny/") == 0 || name.compare(0, 14, "funny-special/") == 0; }
-
-// Reads, decodes and resamples one sound from the archives. nullptr = not found or undecodable.
-static std::shared_ptr<Sound> decodeSound(const FileSource* files, int mapArchive, const std::string& name, int rate) {
-  std::shared_ptr<Sound> sound;
-  std::vector<uint8_t> bytes;
-  std::vector<float> pcm;
-  int ch = 0, sr = 0;
-  const auto decode = [&](const std::string& path, bool mapOnly = false) {
-    const auto read = [&](const char* ext) {
-      const std::string entry = "sound/" + path + ext;
-      return mapOnly ? files->readFrom(mapArchive, entry, bytes) : files->read(entry, bytes);
-    };
-    return files && ((read(".wav") && decodeWav(bytes, pcm, ch, sr)) ||
-      (read(".ogg") && decodeOgg(bytes, pcm, ch, sr)) ||
-      (!mapOnly && read(".mp3") && decodeMp3(bytes, pcm, ch, sr)));
+// The first of a sample's candidates that exists and decodes (CrSoundAsset.text). nullptr = none.
+std::shared_ptr<Sound> decodeCandidates(const FileSource& files, int mapArchive, const std::string& text, int rate) {
+  std::vector<uint8_t> bytes; std::vector<float> pcm; int ch = 0, sr = 0;
+  const auto attempt = [&](const std::string& path, bool mapOnly) {
+    return (mapOnly ? files.readFrom(mapArchive, path, bytes) : files.read(path, bytes)) && decodeAny(path, bytes, pcm, ch, sr);
   };
-  const bool special = name.compare(0, 14, "funny-special/") == 0;
-  const bool funny = name.compare(0, 6, "funny/") == 0;
-  const bool mapSound = mapArchive >= 0 && !special && !funny;
-  bool found = (mapSound && decode(name, true)) || decode(name);
-  if (!found && name.compare(0, 6, "funny/") == 0) {
-    const auto clip = name.substr(special ? 14 : 6);
-    if (files) for (const std::string& path : files->funnyClips(clip)) if ((found = decode(path))) break;
+  bool found = false; std::string stem; std::vector<std::string> exts;   // a run of "#" lines that differ only in their extension
+  const auto numbered = [&] {
+    if (!stem.empty()) for (const std::string& name : files.numbered(stem, exts)) { for (const std::string& ext : exts) if ((found = attempt(name + ext, false))) break; if (found) break; }
+    stem.clear(); exts.clear();
+  };
+  for (size_t at = 0; at < text.size() && !found;) {
+    size_t end = text.find('\n', at); if (end == std::string::npos) end = text.size();
+    const std::string line = text.substr(at, end - at); at = end + 1;
+    if (line.size() < 3 || line[1] != ' ') continue;
+    const std::string path = line.substr(2);
+    if (path.find('#') != std::string::npos) {
+      const size_t dot = path.rfind('.'); if (dot == std::string::npos) continue;
+      if (path.compare(0, dot, stem) != 0 || stem.size() != dot) { numbered(); if (found) break; stem = path.substr(0, dot); }
+      exts.push_back(path.substr(dot)); continue;
+    }
+    numbered(); if (found) break;
+    if (line[0] == 'm') found = mapArchive >= 0 && attempt(path, true);
+    else if (line[0] == 'a') found = attempt(path, false);
   }
-  if (found) sound = makeSound(pcm, ch, sr, rate);
-  return sound;
+  if (!found) numbered();
+  return found && ch > 0 && !pcm.empty() ? makeSound(pcm, ch, sr, rate) : nullptr;
 }
 
 }  // namespace
 
+// The core decides every sound (render-core/NATIVE-CLIENT.md 12.11): each service() says what this client knows and runs the commands that come back. Samples are read on two threads (the second takes only what
+// a waiting voice needs), generated ones come from the core at load.
 struct Audio::Impl {
-  const FileSource* files = nullptr; std::string voiceName = "sarge"; std::mutex mu; std::vector<Voice> voices; std::map<std::string, std::shared_ptr<Sound>> cache; int nextId = 1;
-  int mapArchive = -1;
-  bool webHook = false;
-  std::minstd_rand loopPhase{1};
-  double listenerPos[3] = {0, 0, 0}; double rightX = -1, rightZ = 0; bool worldMuted = false; float master = 0.5f, footstep = 1.f, ambient = 1.f; std::atomic<bool> muted{false};
+  const FileSource* files = nullptr; int mapArchive = -1;
+  std::mutex mu; std::vector<Voice> voices;   // mu: shared with the device thread
 #if defined(NC_WINDOWS)
   IAudioClient* client = nullptr; IAudioRenderClient* render = nullptr; HANDLE event = nullptr; std::thread thread;
   void loop();
@@ -248,82 +217,224 @@ struct Audio::Impl {
 #endif
   std::atomic<bool> run{false};
   int rate = 48000, channels = 2; uint32_t bufferFrames = 0; AudioStats st; std::atomic<uint64_t> underruns{0}, played{0}, missing{0};
-
-  void cacheBrowserAudio() {
-    for (const auto& asset : weapon_audio::assets) {
-      std::vector<float> pcm(asset.begin, asset.end);
-      cache[asset.cue] = makeSound(pcm, 1, asset.rate, rate);
-    }
-    cache["weapons/grapple/graphit"] = hookHitSound(rate);   // chain and web hooks, spectators included
-  }
-
-  std::shared_ptr<Sound> load(const std::string& name) {
-    auto it = cache.find(name); if (it != cache.end()) return it->second;
-    if (name.compare(0, 6, "synth:") == 0) return cache[name] = synthSound(name.substr(6), rate);
-    auto sound = decodeSound(files, mapArchive, name, rate);
-    if (!sound) noteMissing(name);
-    return cache[name] = sound;
-  }
+  float knee = .8f, range = .2f;              // guarded by mu
   void noteMissing(const std::string& name) {
     if (++missing <= 12) logf("sound not found or undecodable: %s", name.c_str());
   }
 
-  std::string cueName;
+  // ---- samples
+  enum State { NONE, QUEUED, URGENT, DECODING, READY, MISSING };
+  struct Asset { State state = NONE; bool late = false; std::string text; std::shared_ptr<const Sound> sound; };
+  std::vector<Asset> assets;                  // by the core's id; guarded by mu
+  std::shared_ptr<const FileSource> mounts;   // what the readers search; replaced when an archive is added; guarded by mu
+  struct Job { uint32_t id; std::string text; };
+  std::mutex jobMu; std::condition_variable jobReady; std::deque<Job> early, urgent; bool quit = false;   // guarded by jobMu
+  std::thread readers[2];
+  std::function<void()> lateSample;
 
-  // Funny clips are long: their first play is decoded on a worker thread so the game loop never waits for it.
-  struct FunnyJob { FileSource files; std::string name; double gain; SoundGroup group; int flags; double limit; uint64_t epoch; };
-  std::thread decoder;
-  std::condition_variable jobReady;
-  std::deque<FunnyJob> jobs;                                    // guarded by mu, like the three below
-  std::map<std::string, std::shared_ptr<Sound>> funnyCache;
-  uint64_t funnyEpoch = 0;                                      // bumped when funny clips are stopped: an older request then never starts
-  bool decoderQuit = false;
-  void decodeLoop();
-  void stopDecoder() {
-    { std::lock_guard<std::mutex> g(mu); decoderQuit = true; jobs.clear(); }
-    jobReady.notify_all();
-    if (decoder.joinable()) decoder.join();
+  void attach(Voice& v, const std::shared_ptr<const Sound>& sound) {   // mu held
+    const size_t frames = sound->data.size() / size_t(sound->channels);
+    if (v.snd && v.limit) v.phase = float(double(v.pos % v.limit) / double(v.limit));   // another sample for a running loop: the same relative place
+    v.snd = sound; v.waiting = false; v.limit = frames; v.fade = 0; v.pos = 0;
+    if (v.seconds > 0 && v.seconds < double(frames) / rate) { v.limit = size_t(double(v.seconds) * rate); v.fade = size_t(double(v.fadeSeconds) * rate); }
+    if (!v.limit) { v.done = true; return; }
+    if (v.loop) v.pos = std::min(v.limit - 1, size_t(double(v.phase) * double(v.limit)));
   }
-  void mix(float* out, uint32_t frames) {
-    memset(out, 0, (size_t)frames * (size_t)channels * sizeof(float)); const bool focusMuted = muted.load();
-    std::lock_guard<std::mutex> g(mu);
-    for (size_t vi = 0; vi < voices.size();) {
-      Voice& v = voices[vi];
-      if (worldMuted && !v.ui && !v.loop) { ++vi; continue; }
-      const Sound& s = *v.snd; const size_t total = v.limit; float gl = 1, gr = 1; double gain = v.gain * master;
-      if (v.group == SoundGroup::Footstep) gain *= footstep; else if (v.group == SoundGroup::Ambient) gain *= ambient;
-      if (v.hookPull && !webHook) gain *= .5;   // the core emits .5; the chain plays at .25
-      if (v.positional) {
-        double pan = 0;
-        gain *= qc_sound_spatial(v.at[0] - listenerPos[0], v.at[1] - listenerPos[1],
-          v.at[2] - listenerPos[2], rightX, rightZ, &pan);
-        const double a = (pan + 1) * M_PI / 4; gl = (float)std::cos(a); gr = (float)std::sin(a);
+  void deliver(uint32_t id, std::shared_ptr<const Sound> sound, const FileSource* searched = nullptr) {   // searched: the mounts it was looked for in
+    std::string wanted; bool again = false, now = false;
+    {
+      std::lock_guard<std::mutex> g(mu);
+      Asset& a = assets[id];
+      again = !sound && a.state == DECODING && searched && searched != mounts.get();   // an archive came while it was read: look there too
+      if (again) a.state = NONE;
+      else if (a.state != READY) { a.state = sound ? READY : MISSING; a.sound = std::move(sound); }
+      for (Voice& v : voices) if (v.waiting && v.asset == id) {
+        if (again) { now = true; continue; }
+        if (a.sound) attach(v, a.sound);
+        else { v.waiting = false; if (!v.snd) { v.done = true; wanted = a.text; } }
       }
-      const float gF = (focusMuted || (worldMuted && !v.ui)) ? 0.f : float(gain); uint32_t f = 0;
-      for (; f < frames; ++f) {
-        if (v.pos >= total) { if (v.loop) v.pos = 0; else break; }
-        float l, r; if (s.channels == 1) { l = r = s.data[v.pos]; } else { l = s.data[v.pos * 2]; r = s.data[v.pos * 2 + 1]; }
-        if (v.positional) {
-          if (s.channels == 1) { l *= gl; r *= gr; }
-          else if (gl > gr) { l += r * (gl * gl - gr * gr); r *= 2 * gl * gr; }
-          else { r += l * (gr * gr - gl * gl); l *= 2 * gl * gr; }
+    }
+    if (again) request(id, now);
+    if (!wanted.empty()) noteMissing(wanted.substr(0, wanted.find('\n')));
+  }
+  void read(bool all) {   // a reader thread
+#if defined(NC_WINDOWS)
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);   // the MP3 decoder is COM
+#endif
+    for (;;) {
+      Job job;
+      {
+        std::unique_lock<std::mutex> lock(jobMu);
+        jobReady.wait(lock, [&] { return quit || !urgent.empty() || (all && !early.empty()); });
+        if (quit) break;
+        auto& from = urgent.empty() ? early : urgent;
+        job = std::move(from.front()); from.pop_front();
+      }
+      std::shared_ptr<const FileSource> search;
+      { std::lock_guard<std::mutex> g(mu); Asset& a = assets[job.id]; if (a.state != QUEUED && a.state != URGENT) continue; a.state = DECODING; search = mounts; }
+      std::shared_ptr<const Sound> sound;
+      try { sound = decodeCandidates(*search, mapArchive, job.text, rate); }
+      catch (const std::exception& e) { logf("sound: %s: %s", job.text.substr(0, job.text.find('\n')).c_str(), e.what()); }
+      deliver(job.id, std::move(sound), search.get());
+    }
+#if defined(NC_WINDOWS)
+    if (SUCCEEDED(com)) CoUninitialize();
+#endif
+  }
+  void request(uint32_t id, bool now) {
+    Job job{id, {}};
+    {
+      std::lock_guard<std::mutex> g(mu);
+      Asset& a = assets[id];
+      if (a.state == READY || a.state == DECODING || a.state == URGENT || (!now && a.state != NONE)) return;
+      a.state = now ? URGENT : QUEUED; job.text = a.text;
+    }
+    { std::lock_guard<std::mutex> g(jobMu); (now ? urgent : early).push_back(std::move(job)); }
+    jobReady.notify_all();
+  }
+  void stopReaders() {
+    { std::lock_guard<std::mutex> g(jobMu); quit = true; early.clear(); urgent.clear(); }
+    jobReady.notify_all();
+    for (std::thread& t : readers) if (t.joinable()) t.join();
+  }
+
+  // ---- the core's side
+  bool core = false;
+  CrSoundFacts facts{}; std::vector<uint32_t> live, wanted;
+  std::vector<uint8_t> payload, message;
+  template <class T> Impl& put(T value) { return bytes(&value, sizeof value); }
+  Impl& bytes(const void* data, size_t n) { const auto* p = (const uint8_t*)data; payload.insert(payload.end(), p, p + n); return *this; }
+  Impl& op(uint8_t what) { payload.clear(); return put(what); }
+  // Sends the op; its answer, if any, goes into `answer` (record type `type`). False = the live core is not current or did not answer.
+  bool send(uint16_t type = 0, void* answer = nullptr, size_t size = 0) {
+    uint8_t out[256]; uint32_t n = 0, got = 0;
+    message.resize(payload.size() + 16);
+    if (!core_record_put(message.data(), (uint32_t)message.size(), &n, CR_SOUND_INPUT, 1, payload.data(), (uint32_t)payload.size())) return false;
+    if (!coreFrameExchange(message.data(), n, out, (uint32_t)sizeof out, got)) return false;
+    CoreRecordReader r = {out, got, 0}; CoreRecord c;
+    while (core_record_next(&r, &c)) if (c.type == type && c.version == 1) { memcpy(answer, c.payload, std::min<size_t>(c.size, size)); return true; }
+    return !answer;
+  }
+  std::shared_ptr<const Sound> generated(uint32_t recipe) {   // a sample the core makes itself
+    uint8_t head[9] = {};
+    const auto ask = [&](float* to, uint32_t cap) {
+      op(CR_SOUND_OP_RENDER).put(recipe).put(uint32_t(rate)).put(uint64_t(uintptr_t(to))).put(cap);
+      return send(CR_SOUND_PCM, head, sizeof head);
+    };
+    if (!ask(nullptr, 0) || head[0] != 2) return nullptr;
+    std::vector<float> pcm(core_rd32(head + 1));
+    if (pcm.empty() || !ask(pcm.data(), (uint32_t)pcm.size()) || head[0] != 0) return nullptr;
+    return makeSound(pcm, 1, int(core_rd32(head + 5)), rate);
+  }
+  void apply(const CrSoundAnswer& answer) {
+    for (uint32_t i = 0; i < answer.assetCount; ++i) {
+      CrSoundAsset row{}; memcpy(&row, (const uint8_t*)uintptr_t(answer.assets) + size_t(i) * answer.assetStride, std::min<size_t>(sizeof row, answer.assetStride));
+      if (row.id >= 65536) continue;
+      std::shared_ptr<const Sound> sound = row.recipe ? generated(row.recipe) : nullptr;
+      {
+        std::lock_guard<std::mutex> g(mu);
+        if (row.id >= assets.size()) assets.resize(size_t(row.id) + 1);
+        Asset& a = assets[row.id];
+        a.late = (row.flags & CR_SOUND_ASSET_LATE) != 0;
+        a.text.assign((const char*)uintptr_t(row.text), row.text ? row.textLength : 0);
+        if (row.recipe || a.text.empty()) { a.state = sound ? READY : MISSING; a.sound = std::move(sound); }
+      }
+      if (row.flags & CR_SOUND_ASSET_EARLY) request(row.id, false);
+    }
+    wanted.clear(); bool late = false;
+    {
+      std::lock_guard<std::mutex> g(mu);
+      knee = answer.knee; range = answer.range;
+      for (uint32_t i = 0; i < answer.commandCount; ++i) {
+        CrSoundCommand c{}; memcpy(&c, (const uint8_t*)uintptr_t(answer.commands) + size_t(i) * answer.commandStride, std::min<size_t>(sizeof c, answer.commandStride));
+        auto v = std::find_if(voices.begin(), voices.end(), [&](const Voice& x) { return uint32_t(x.id) == c.voice; });
+        if (c.what == CR_SOUND_STOP) { if (v != voices.end()) voices.erase(v); continue; }
+        if (c.what == CR_SOUND_START) {
+          if (v != voices.end()) continue;
+          Voice fresh; fresh.id = int(c.voice); fresh.loop = (c.flags & CR_SOUND_LOOP) != 0; fresh.phase = c.phase; fresh.seconds = c.limit; fresh.fadeSeconds = c.fade;
+          voices.push_back(std::move(fresh)); v = voices.end() - 1; ++played;
         }
-        const size_t fadeFrames = size_t(rate * .3);
-        const float level = v.limit < s.data.size() / size_t(s.channels)
-          ? gF * std::min(1.f, float(v.limit - v.pos) / float(fadeFrames)) : gF;
+        if (v == voices.end()) continue;
+        memcpy(v->mono, c.mono, sizeof v->mono); memcpy(v->stereo, c.stereo, sizeof v->stereo);
+        v->held = (c.flags & CR_SOUND_HELD) != 0;
+        if (c.what != CR_SOUND_START && c.what != CR_SOUND_SAMPLE) continue;
+        if (c.asset >= assets.size()) { if (!v->snd) v->done = true; continue; }
+        const Asset& a = assets[c.asset];
+        v->asset = c.asset;
+        if (a.state == READY) attach(*v, a.sound);
+        else { v->waiting = true; wanted.push_back(c.asset); late = late || a.late; }
+      }
+    }
+    if (late && lateSample) lateSample();   // its archive may have come since
+    for (uint32_t id : wanted) {
+      bool gone;   // looked for before and not there; a late one is looked for again
+      { std::lock_guard<std::mutex> g(mu); const Asset& a = assets[id]; gone = a.text.empty() || (a.state == MISSING && !a.late); }
+      if (gone) deliver(id, nullptr); else request(id, true);
+    }
+  }
+  bool open() {   // before the device runs
+    voices.reserve(192); live.reserve(192); wanted.reserve(192); payload.reserve(4096); message.reserve(4096);
+    assets.clear(); quit = false;
+    mounts = std::make_shared<const FileSource>(files->snapshot());
+    CrSoundAnswer answer{};
+    op(CR_SOUND_OP_OPEN).put(uint32_t(rate));
+    if (!send(CR_SOUND_LIST, &answer, sizeof answer) || !(answer.flags & CR_SOUND_A_READY)) return false;
+    core = true;
+    apply(answer);   // (CR_SOUND_A_MORE: the first frame gets the rest)
+    for (int i = 0; i < 2; ++i) readers[i] = std::thread([this, i] { read(i == 0); });
+    return true;
+  }
+  void service() {
+    for (int pass = 0; pass < 64; ++pass) {
+      live.clear();
+      {
+        std::lock_guard<std::mutex> g(mu);
+        for (size_t i = voices.size(); i-- > 0;) if (voices[i].done) voices.erase(voices.begin() + (long)i);
+        for (const Voice& v : voices) live.push_back(uint32_t(v.id));
+      }
+      facts.live = uint64_t(uintptr_t(live.data())); facts.liveCount = uint32_t(live.size());
+      CrSoundAnswer answer{};
+      op(CR_SOUND_OP_FRAME).put(facts);
+      const bool answered = send(CR_SOUND_LIST, &answer, sizeof answer);
+      logCoreState("sounds", answered, answered ? "CR_SOUND_LIST" : "CR_SOUND_INPUT", "no commands came back for this frame; nothing new is heard until they do");
+      if (!answered) return;
+      if (answer.flags & CR_SOUND_A_LOST) logf("session audio overflow; draining retained cues");
+      apply(answer);
+      if (!(answer.flags & CR_SOUND_A_MORE)) return;
+    }
+  }
+
+  void mix(float* out, uint32_t frames) {
+    memset(out, 0, (size_t)frames * (size_t)channels * sizeof(float));
+    std::lock_guard<std::mutex> g(mu);
+    for (Voice& v : voices) {
+      if (v.done || v.held || !v.snd) continue;
+      const Sound& s = *v.snd;
+      for (uint32_t f = 0; f < frames; ++f) {
+        if (v.pos >= v.limit) { if (v.loop) v.pos = 0; else break; }
+        float l, r;
+        if (s.channels == 1) { l = r = s.data[v.pos]; l *= v.mono[0]; r *= v.mono[1]; }
+        else { const float a = s.data[v.pos * 2], b = s.data[v.pos * 2 + 1]; l = a * v.stereo[0] + b * v.stereo[1]; r = a * v.stereo[2] + b * v.stereo[3]; }
+        const float level = v.fade ? std::min(1.f, float(v.limit - v.pos) / float(v.fade)) : 1.f;
         float* o = out + (size_t)f * (size_t)channels;
         o[0] += l * level;
         if (channels > 1) o[1] += r * level;
         ++v.pos;
       }
-      if (v.pos >= total && !v.loop) voices.erase(voices.begin() + (long)vi); else ++vi;
+      if (v.pos >= v.limit && !v.loop) v.done = true;
     }
-    for (uint32_t i = 0; i < frames * (uint32_t)channels; ++i) {   // soft knee above .8, then a hard stop: many voices must not wrap or slam into a clipped boom
+    for (uint32_t i = 0; i < frames * (uint32_t)channels; ++i) {   // soft above the knee, never past knee + range
       const float x = out[i], a = std::fabs(x);
-      out[i] = a <= .8f ? x : std::copysign(.8f + .2f * std::tanh((a - .8f) / .2f), x);
+      out[i] = a <= knee ? x : std::copysign(knee + range * std::tanh((a - knee) / range), x);
     }
   }
+  void begin();
+  void close() { stopReaders(); core = false; }
 };
+
+void Audio::Impl::begin() {
+  logCoreState("sounds", open(), "CR_SOUND_LIST", "the core did not answer the sound open: no sound");
+}
 
 #if defined(NC_WINDOWS)
 void Audio::Impl::loop() {
@@ -345,7 +456,7 @@ Audio::~Audio() { shutdown(); delete m; }
 
 #if defined(NC_WINDOWS)
 bool Audio::init(const FileSource* files, int mapArchive) {
-  Impl& a = *m; a.files = files; a.mapArchive = mapArchive; a.voices.reserve(64); a.cueName.reserve(160); CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  Impl& a = *m; a.files = files; a.mapArchive = mapArchive; CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   IMMDeviceEnumerator* en = nullptr; if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&en))) return false;
   IMMDevice* dev = nullptr; HRESULT hr = en->GetDefaultAudioEndpoint(eRender, eConsole, &dev); en->Release(); if (FAILED(hr)) { logf("audio: no output device"); return false; }
   hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&a.client); dev->Release(); if (FAILED(hr)) return false;
@@ -365,7 +476,7 @@ bool Audio::init(const FileSource* files, int mapArchive) {
   }
   CoTaskMemFree(fmt);
   if (FAILED(a.client->SetEventHandle(a.event)) || FAILED(a.client->GetBufferSize(&a.bufferFrames)) || FAILED(a.client->GetService(__uuidof(IAudioRenderClient), (void**)&a.render))) return false;
-  a.cacheBrowserAudio();
+  a.begin();
   { BYTE* buf; if (SUCCEEDED(a.render->GetBuffer(a.bufferFrames, &buf))) { memset(buf, 0, (size_t)a.bufferFrames * (size_t)a.channels * 4); a.render->ReleaseBuffer(a.bufferFrames, 0); } }
   a.run = true; a.thread = std::thread([&a] { a.loop(); }); if (FAILED(a.client->Start())) { a.run = false; a.thread.join(); return false; }
   a.st.rate = a.rate; a.st.channels = a.channels; a.st.periodMs = periodMs; a.st.lowLatency = low;
@@ -374,9 +485,9 @@ bool Audio::init(const FileSource* files, int mapArchive) {
 }
 
 void Audio::shutdown() {
-  Impl& a = *m; a.stopDecoder(); if (a.run) { a.run = false; if (a.event) SetEvent(a.event); if (a.thread.joinable()) a.thread.join(); if (a.client) a.client->Stop(); }
+  Impl& a = *m; a.close(); if (a.run) { a.run = false; if (a.event) SetEvent(a.event); if (a.thread.joinable()) a.thread.join(); if (a.client) a.client->Stop(); }
   if (a.render) { a.render->Release(); a.render = nullptr; } if (a.client) { a.client->Release(); a.client = nullptr; } if (a.event) { CloseHandle(a.event); a.event = nullptr; }
-  a.voices.clear(); a.cache.clear(); a.funnyCache.clear();
+  a.voices.clear(); a.assets.clear();
 }
 
 #else
@@ -388,12 +499,12 @@ static void SDLCALL sdlFeed(void* user, SDL_AudioStream* stream, int additional,
 }
 
 bool Audio::init(const FileSource* files, int mapArchive) {
-  Impl& a = *m; a.files = files; a.mapArchive = mapArchive; a.voices.reserve(64); a.cueName.reserve(160);
+  Impl& a = *m; a.files = files; a.mapArchive = mapArchive;
   if (!SDL_WasInit(SDL_INIT_AUDIO)) return false;
   SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "256");   // a small buffer: about 5 ms at 48 kHz (the backend may round it)
   SDL_AudioSpec spec; SDL_zero(spec); spec.format = SDL_AUDIO_F32; spec.channels = 2; spec.freq = 48000;
   a.rate = spec.freq; a.channels = spec.channels;
-  a.cacheBrowserAudio();
+  a.begin();
   a.run = true; a.stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, sdlFeed, &a);
   if (!a.stream) { a.run = false; logf("audio: no output device: %s", SDL_GetError()); return false; }
   if (!SDL_ResumeAudioStreamDevice(a.stream)) {
@@ -408,183 +519,68 @@ bool Audio::init(const FileSource* files, int mapArchive) {
 }
 
 void Audio::shutdown() {
-  Impl& a = *m; a.stopDecoder(); a.run = false; if (a.stream) { SDL_DestroyAudioStream(a.stream); a.stream = nullptr; }
-  a.voices.clear(); a.cache.clear(); a.funnyCache.clear();
+  Impl& a = *m; a.close(); a.run = false; if (a.stream) { SDL_DestroyAudioStream(a.stream); a.stream = nullptr; }
+  a.voices.clear(); a.assets.clear();
 }
 
 #endif
 
-void Audio::setListener(const double pos[3], double yaw) { std::lock_guard<std::mutex> g(m->mu); for (int k = 0; k < 3; ++k) m->listenerPos[k] = pos[k]; m->rightX = -std::cos(yaw); m->rightZ = std::sin(yaw); }
-void Audio::setVolume(float master, float footsteps, float ambient) { std::lock_guard<std::mutex> g(m->mu); m->master = master; m->footstep = footsteps; m->ambient = ambient; }
-void Audio::setMuted(bool muted) {
-  if (!m->muted.exchange(muted) && muted) {
-    std::lock_guard<std::mutex> g(m->mu);
-    ++m->funnyEpoch;
-    m->voices.erase(std::remove_if(m->voices.begin(), m->voices.end(), [](const Voice& v) { return !v.loop; }), m->voices.end());
-  }
-}
-void Audio::stop(int id) { std::lock_guard<std::mutex> g(m->mu); for (size_t i = 0; i < m->voices.size(); ++i) if (m->voices[i].id == id) { m->voices.erase(m->voices.begin() + (long)i); return; } }
-
-void Audio::discardShots() {
-  std::lock_guard<std::mutex> g(m->mu);
-  m->voices.erase(std::remove_if(m->voices.begin(), m->voices.end(), [](const Voice& v) { return !v.loop && !v.funny; }), m->voices.end());
-}
-
-static int startVoice(Audio::Impl& a, const std::string& name, const double* pos, double gain, bool loop, SoundGroup group, int emitter, int flags = 0, double limit = 0);
-int Audio::play(const std::string& name, const double* pos, double gain, bool loop, SoundGroup group) { return startVoice(*m, name, pos, gain, loop, group, 0); }
-static int addVoiceLocked(Audio::Impl& a, const std::shared_ptr<Sound>& s, const double* pos, double gain, bool loop, SoundGroup group, int emitter, int flags, double limit, bool hookPull) {
-  const bool ui = (flags & QC_CUE_UI) != 0;
-  if (std::count_if(a.voices.begin(), a.voices.end(), [&](const Voice& v) {
-    return v.snd == s && v.loop == loop && !v.ui;
-  }) >= 6 && !ui) return 0;
-  if (a.voices.size() >= 64) {
-    const auto shot = std::find_if(a.voices.begin(), a.voices.end(), [](const Voice& v) { return !v.loop; });
-    if (shot == a.voices.end()) return 0;
-    a.voices.erase(shot);
-  }
-  Voice v; v.emitter = emitter; v.id = a.nextId++; v.snd = s; v.positional = pos != nullptr; if (pos) for (int k = 0; k < 3; ++k) v.at[k] = pos[k]; else v.at[0] = v.at[1] = v.at[2] = 0; v.gain = gain; v.loop = loop; v.group = group;
-  v.ui = ui;
-  v.funny = (flags & QC_CUE_FUNNY) != 0;
-  v.hookPull = hookPull;
-  v.limit = s->data.size() / size_t(s->channels);
-  if (limit > 0 && limit < double(v.limit) / a.rate) v.limit = size_t(limit * a.rate);
-  if (!v.limit) return 0;
-  if (loop) v.pos = std::uniform_int_distribution<size_t>(0, v.limit - 1)(a.loopPhase);
-  a.voices.push_back(std::move(v)); ++a.played; return a.voices.back().id;
-}
-static int startVoice(Audio::Impl& a, const std::string& name, const double* pos, double gain, bool loop, SoundGroup group, int emitter, int flags, double limit) {
-  const bool ui = (flags & QC_CUE_UI) != 0;
-  if (!a.run || (!loop && (a.muted || (a.worldMuted && !ui)))) return 0;
-  const bool hookPull = loop && name == grapplePull;
-  const char* webSample = hookPull ? webPull : name == grappleFire ? webFire : nullptr;
-  if (!loop && !pos && a.files && isFunny(name)) {   // a clip still to be decoded has no voice id yet
-    std::lock_guard<std::mutex> g(a.mu);
-    const auto have = a.funnyCache.find(name);
-    if (have != a.funnyCache.end()) return addVoiceLocked(a, have->second, nullptr, gain, false, group, 0, flags, limit, false);
-    a.jobs.push_back({a.files->snapshot(), name, gain, group, flags, limit, a.funnyEpoch});
-    if (!a.decoder.joinable()) { a.decoderQuit = false; a.decoder = std::thread([&a] { a.decodeLoop(); }); }
-    a.jobReady.notify_one();
-    return 0;
-  }
-  auto s = a.webHook && webSample ? a.load(webSample) : a.load(name); if (!s || s->data.empty()) return 0;
-  std::lock_guard<std::mutex> g(a.mu);
-  return addVoiceLocked(a, s, pos, gain, loop, group, emitter, flags, limit, hookPull);
-}
-void Audio::Impl::decodeLoop() {
-#if defined(NC_WINDOWS)
-  const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);   // the MP3 decoder is COM
-#endif
-  {
-    std::unique_lock<std::mutex> lock(mu);
-    for (;;) {
-      jobReady.wait(lock, [&] { return decoderQuit || !jobs.empty(); });
-      if (decoderQuit) break;
-      FunnyJob job = std::move(jobs.front());
-      jobs.pop_front();
-      const auto have = funnyCache.find(job.name);
-      std::shared_ptr<Sound> sound = have != funnyCache.end() ? have->second : nullptr;
-      if (!sound) {
-        lock.unlock();
-        const auto t0 = std::chrono::steady_clock::now();
-        sound = decodeSound(&job.files, -1, job.name, rate);
-        const double decodeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        if (decodeMs > 50.0) logf("QRAZY funny decode %s: %.1f ms (worker thread)", job.name.c_str(), decodeMs);
-        if (!sound) noteMissing(job.name);
-        lock.lock();
-        if (sound) funnyCache[job.name] = sound;   // a miss is not cached: the pack can appear later
-      }
-      const bool ui = (job.flags & QC_CUE_UI) != 0;
-      if (sound && !sound->data.empty() && !decoderQuit && job.epoch == funnyEpoch && !muted && !(worldMuted && !ui))
-        addVoiceLocked(*this, sound, nullptr, job.gain, false, job.group, 0, job.flags, job.limit, false);
-    }
-  }
-#if defined(NC_WINDOWS)
-  if (SUCCEEDED(com)) CoUninitialize();
-#endif
-}
-
-void Audio::setVoice(const std::string& character) { std::lock_guard<std::mutex> g(m->mu); m->voiceName = character; }
-
-void Audio::forgetMissing() {   // game thread, like load()
-  std::lock_guard<std::mutex> g(m->mu);
-  for (auto it = m->cache.begin(); it != m->cache.end();) it = it->second ? std::next(it) : m->cache.erase(it);
-}
-
-void Audio::setWebHook(bool web) {
+void Audio::onLateSample(std::function<void()> mount) { m->lateSample = std::move(mount); }
+void Audio::service() {
   Impl& a = *m;
-  std::lock_guard<std::mutex> g(a.mu);
-  if (a.webHook == web) return;
-  a.webHook = web;
-  const auto sample = a.cache.find(web ? webPull : grapplePull);
-  if (sample == a.cache.end() || !sample->second) return;
-  const auto& sound = sample->second;
-  const size_t frames = sound->data.size() / size_t(sound->channels);
-  if (!frames) return;
-  for (Voice& v : a.voices) {
-    if (!v.hookPull) continue;
-    // Keep the same emitter, position and relative loop phase.
-    v.pos = size_t(double(v.pos % v.limit) / v.limit * frames);
-    v.limit = frames;
-    v.snd = sound;
+  if (!a.core) return;
+  const int64_t started = qpcNow();
+  a.service();
+  const double ms = double(qpcNow() - started) * 1000.0 / double(qpcFrequency());
+  if (ms > 1.0) logf("QRAZY sound-slow: %.2f ms", ms);
+}
+void Audio::setListener(const double pos[3], double yaw) {
+  for (int k = 0; k < 3; ++k) m->facts.ear[k] = pos[k];
+  m->facts.yaw = yaw;
+}
+void Audio::setBackground(bool background) { m->facts.flags = background ? CR_SOUND_F_BACKGROUND : 0; }
+bool Audio::loaded() const {
+  std::lock_guard<std::mutex> g(m->mu);
+  return std::none_of(m->assets.begin(), m->assets.end(), [](const Impl::Asset& a) { return a.state == Impl::QUEUED || a.state == Impl::URGENT || a.state == Impl::DECODING; });
+}
+void Audio::setHost(const J* host) {
+  if (!m->core || !host) return;
+  for (const auto& [name, value] : host->o) {
+    if (name.size() > 255) continue;
+    char number[40]; std::string text;
+    if (value.t == J::Str) text = value.s;
+    else if (value.t == J::Bool) text = value.b ? "true" : "false";
+    else if (value.t == J::Num) { snprintf(number, sizeof number, "%.17g", value.n); text = number; }
+    else continue;
+    m->op(CR_SOUND_OP_SET).put(uint8_t(name.size())).bytes(name.data(), name.size()).bytes(text.data(), text.size()).send();
   }
 }
-
-static bool cueSampleName(Audio::Impl& a, const char* name, int flags) {
-  auto& sample = a.cueName;
-  sample.clear();
-  if (flags & 16) {
-    sample = "player/";
-    if (!(flags & QC_CUE_EXPLICIT_VOICE)) {
-      if (a.voiceName.empty() || a.voiceName == "off") return false;
-      sample += a.voiceName;
-      sample += '/';
-    }
-  } else if (flags & 32) sample = "synth:";
-  else if (flags & QC_CUE_FUNNY) sample = flags & QC_CUE_SPECIAL ? "funny-special/" : "funny/";
-  if (name) sample += name;
-  return !sample.empty() && sample.front() != '/' && sample.find("..") == std::string::npos &&
-         sample.find('\\') == std::string::npos;
+void Audio::fact(const J& j) {
+  if (!m->core) return;
+  QcCue place{}; const bool placed = soundPosition(place, j.get("pos"));
+  const std::string name = j.str("name");
+  m->op(CR_SOUND_OP_FACT).put(int32_t(soundInt(j.num("kind")))).put(int32_t(soundInt(j.num("flags")))).put(int32_t(soundInt(j.num("emitter")))).put(int32_t(soundInt(j.num("group"))))
+    .put(j.num("gain")).put(uint8_t(placed)).bytes(place.pos, sizeof place.pos).bytes(name.data(), name.size()).send();
 }
-
-void Audio::preloadCue(const QcCue& cue) {
-  auto& a = *m;
-  if (!a.run || (cue.flags & (4 | 64 | QC_CUE_WORLD_MUTE | QC_CUE_STOP_FUNNY))) return;
-  if (!cueSampleName(a, cue.name, cue.flags)) return;
-  const auto& name = a.cueName;
-  const char* webSample = name == grapplePull ? webPull : name == grappleFire ? webFire : nullptr;
-  if (a.webHook && webSample) a.load(webSample);
-  else a.load(name);
+void Audio::watched(const std::string& text, int followed, double receivedAt) {
+  if (m->core) m->op(CR_SOUND_OP_WATCHED).put(receivedAt).put(int32_t(followed)).bytes(text.data(), text.size()).send();
 }
-
-void Audio::cue(const char* nameIn, const double* pos, double gain, int flags, int emitter, SoundGroup group) {
+void Audio::watchedDue(double time, int followed) {
+  if (m->core) m->op(CR_SOUND_OP_WATCHED_DUE).put(time).put(int32_t(followed)).send();
+}
+void Audio::watchedClear() {
+  if (m->core) m->op(CR_SOUND_OP_WATCHED_CLEAR).send();
+}
+void Audio::test(const std::string& name) {
+  if (m->core) m->op(CR_SOUND_OP_TEST).bytes(name.data(), name.size()).send();
+}
+void Audio::filesChanged() {
   Impl& a = *m;
-  if (flags & QC_CUE_WORLD_MUTE) {
-    std::lock_guard<std::mutex> g(a.mu);
-    a.worldMuted = gain != 0;
-    return;
-  }
-  if (flags & (QC_CUE_STOP_FUNNY | QC_CUE_WR_CLIP | 64)) {
-    std::lock_guard<std::mutex> g(a.mu);
-    if (flags & (QC_CUE_STOP_FUNNY | QC_CUE_WR_CLIP)) ++a.funnyEpoch;
-    a.voices.erase(std::remove_if(a.voices.begin(), a.voices.end(), [&](const Voice& v) {
-      return ((flags & 64) && (v.loop || !v.funny)) || ((flags & (QC_CUE_STOP_FUNNY | QC_CUE_WR_CLIP)) && v.funny);
-    }), a.voices.end());
-    if (flags & (QC_CUE_STOP_FUNNY | 64)) return;
-  }
-  const bool stopLoop = (flags & 4) != 0, move = (flags & 8) != 0, start = (flags & 2) != 0 || move;
-  if (stopLoop || move || start) {   // loops are keyed by their emitter
-    std::lock_guard<std::mutex> g(a.mu); Voice* run = nullptr; for (Voice& v : a.voices) if (v.loop && v.emitter == emitter) { run = &v; break; }
-    if (stopLoop) { if (run) a.voices.erase(a.voices.begin() + (run - a.voices.data())); return; }
-    if (move && run) {
-      if (pos) { run->positional = true; for (int k = 0; k < 3; ++k) run->at[k] = pos[k]; }
-      return;
-    }
-    if (run) return;   // a start for a running emitter is ignored
-  }
-  if (!cueSampleName(a, nameIn, flags)) return;
-  const auto& name = a.cueName;
-  startVoice(a, name, (flags & 1) ? pos : nullptr, gain, start, group, start ? emitter : 0,
-    flags, (flags & QC_CUE_WR_CLIP) ? pos[0] : 0);
+  if (!a.core) return;
+  auto now = std::make_shared<const FileSource>(a.files->snapshot());
+  std::lock_guard<std::mutex> g(a.mu);
+  a.mounts.swap(now);
+  for (Impl::Asset& asset : a.assets) if (asset.state == Impl::MISSING && !asset.text.empty()) asset.state = Impl::NONE;
 }
 
 AudioStats Audio::stats() const { AudioStats s = m->st; s.underruns = m->underruns; s.played = m->played; s.missing = m->missing; std::lock_guard<std::mutex> g(m->mu); s.voices = (int)m->voices.size(); return s; }

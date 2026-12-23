@@ -45,11 +45,12 @@ void logf(const char* fmt, ...) {
   if (g_log) { fputs(buf, g_log); fputc('\n', g_log); fflush(g_log); }
 }
 thread_local bool optionalGraphics = false;
+thread_local bool recoverableGraphics = false;
 bool g_throwOnFatal = false;
 void fatal(const char* fmt, ...) {
   va_list a; va_start(a, fmt); char buf[1024]; vsnprintf(buf, sizeof buf, fmt, a); va_end(a);
   logf("FATAL: %s", buf);
-  if (optionalGraphics || g_throwOnFatal) throw std::runtime_error(buf);
+  if (optionalGraphics || recoverableGraphics || g_throwOnFatal) throw std::runtime_error(buf);
   exit(1);
 }
 
@@ -650,7 +651,15 @@ void ResourceSet::release(VkDevice d) {
   {
     std::lock_guard<std::mutex> lock(trackedMutex);
     auto it = tracked.find(d); if (it == tracked.end()) return;
-    const auto take = [](auto& from, auto& all, auto& out) { for (auto h : from) if (all.erase(h)) out.insert(h); from.clear(); };
+    // Transfer the existing nodes on retirement. Rebuilding the sets allocates
+    // once per handle on the render thread while holding the tracking lock.
+    const auto take = [](auto& from, auto& all, auto& out) {
+      out.swap(from);
+      for (auto h = out.begin(); h != out.end();) {
+        if (all.erase(*h)) ++h;
+        else h = out.erase(h);
+      }
+    };
     take(held->Framebuffer, it->second.Framebuffer, t.Framebuffer);
     take(held->ImageView, it->second.ImageView, t.ImageView);
     take(held->Image, it->second.Image, t.Image);

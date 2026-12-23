@@ -4,6 +4,8 @@
 #include "nc_shotfx.h"
 #include "nc_hud.h"
 #include "nc_json.h"
+#include "nc_hub.h"
+#include "nc_match_hud.h"
 #include "qrazy_core_api.h"
 #include "text_api.h"
 #include <algorithm>
@@ -19,76 +21,12 @@
 
 namespace nc {
 
-inline std::string base64(const uint8_t* p, size_t n) {
-  static const char* a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; std::string r; r.reserve((n + 2) / 3 * 4);
-  for (size_t i = 0; i < n; i += 3) { const uint32_t v = (uint32_t)p[i] << 16 | (i + 1 < n ? (uint32_t)p[i + 1] << 8 : 0) | (i + 2 < n ? p[i + 2] : 0); r += a[v >> 18]; r += a[(v >> 12) & 63]; r += i + 1 < n ? a[(v >> 6) & 63] : '='; r += i + 2 < n ? a[v & 63] : '='; }
-  return r;
-}
 inline std::vector<uint8_t> unbase64(const std::string& s) {
   std::vector<uint8_t> r; r.reserve(s.size() / 4 * 3); uint32_t v = 0; int bits = 0;
   for (unsigned char c : s) { int d = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' ? 62 : c == '/' ? 63 : -1; if (d < 0) continue; v = (v << 6) | (uint32_t)d; bits += 6; if (bits >= 8) { bits -= 8; r.push_back((uint8_t)(v >> bits)); } }
   return r;
 }
 inline float srgbToLinear(double s) { return (float)(s <= 0.04045 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4)); }
-
-// Finished runs (and /record captures) on their way to the page: window.qrazyNativeRun once per part, the whole record again every 2 s until the page's {"op":"runack"}. Process-wide: a record outlives its match.
-class RunSender {
- public:
-  typedef void (*Emit)(const char* js);
-  // A record of the split core: a finish, or the capture /record asked for (answered under the page's serial, in the order asked).
-  void take(const QcViewRun& run) {
-    const QcRunResult& r = run.result;
-    int serial = r.serial;
-    if (run.capture) {
-      if (captures_.empty()) return;
-      serial = captures_.front();
-      captures_.erase(captures_.begin());
-    }
-    const int ghostCount = run.capture ? 0 : std::max(0, r.ghostCount);
-    std::vector<double> cps;
-    if (!run.capture && run.checkpoints) cps.assign(run.checkpoints, run.checkpoints + std::clamp(r.checkpointCount, 0, 4096));
-    build(serial, r, run.log, r.logBytes, run.capture ? nullptr : (const uint8_t*)run.ghost, size_t(ghostCount) * 14 * 4, ghostCount, cps, run.capture != 0);
-  }
-  void expectCapture(int serial) { captures_.push_back(serial); }
-  void captureFailed(int serial) {
-    logf("capture %d: fewer than 2 rows, nothing sent", serial);
-    const auto at = std::find(captures_.begin(), captures_.end(), serial);
-    if (at != captures_.end()) captures_.erase(at);
-  }
-  void dropCaptures() { captures_.clear(); }
-  void ack(int serial) { for (size_t i = pending_.size(); i-- > 0;) if (pending_[i].serial == serial) { logf("run %d acknowledged", serial); pending_.erase(pending_.begin() + (long)i); } }
-  void service(double now, Emit emit) { if (!emit) return; for (Rec& r : pending_) if (now - r.sentAt >= 2.0) { r.sentAt = now; for (const std::string& s : r.parts) emit(s.c_str()); } }
- private:
-  struct Rec { int serial; double sentAt; std::vector<std::string> parts; };
-  std::vector<Rec> pending_;
-  std::vector<int> captures_;
-  static std::string num(double v) { if (!std::isfinite(v)) return "0"; char b[40]; snprintf(b, sizeof b, "%.17g", v); return b; }
-  void build(int serial, const QcRunResult& r, const uint8_t* log, int logBytes, const uint8_t* ghost, size_t ghostBytes, int ghostCount, const std::vector<double>& cps, bool capture) {
-    const size_t lb = log && logBytes > 0 ? (size_t)logBytes : 0, gb = ghost ? ghostBytes : 0, longest = std::max(lb, gb);
-    size_t slice = 192 * 1024; if (longest > slice * 64) slice = (longest + 63) / 64; const int parts = (int)std::max<size_t>(1, (longest + slice - 1) / slice);
-    std::string map; for (size_t i = 0; i < sizeof r.map && r.map[i]; ++i) { const unsigned char c = (unsigned char)r.map[i]; if (c == '"' || c == '\\') map += '\\'; if (c >= 32) map += (char)c; }
-    Rec rec; rec.serial = serial; rec.sentAt = -1e9;
-    for (int i = 0; i < parts; ++i) {
-      const size_t at = (size_t)i * slice; auto cut = [&](const uint8_t* p, size_t n) { return at < n ? base64(p + at, std::min(slice, n - at)) : std::string(); };
-      std::string j = "window.qrazyNativeRun&&window.qrazyNativeRun({serial:" + std::to_string(serial) + ",part:" + std::to_string(i) + ",parts:" + std::to_string(parts) + ",log:\"" + cut(log, lb) + "\",ghost:\"" + cut(ghost, gb) + "\"";
-      if (capture) j += ",capture:true";
-      if (i == 0) {
-        auto flag = [](int v) { return std::string(v ? "true" : "false"); };
-        j += ",map:\"" + map + "\",vql:" + flag(r.vql) + ",strafe:" + flag(r.strafe) + ",hook:" + flag(r.hook) + ",elapsed:" + num(capture ? 0 : r.elapsed) + ",ticks:" + std::to_string(r.ticks) + ",cut:" + flag(r.cut) + ",checkpoints:[";
-        for (size_t k = 0; k < cps.size(); ++k) { if (k) j += ','; j += num(cps[k]); }
-        j += "],stats:"; if (!capture && r.hasStats) j += "[" + num(r.stats[0]) + "," + num(r.stats[1]) + "," + num(r.stats[2]) + "," + num(r.stats[3]) + "]"; else j += "null";
-        j += ",spawn:{x:" + num(r.spawn[0]) + ",y:" + num(r.spawn[1]) + ",z:" + num(r.spawn[2]) + ",yaw:" + num(r.spawn[3]) + ",pitch:" + num(r.spawn[4]) + ",ground:" + flag(r.spawnGround);
-        if (r.moverTime >= 0) j += ",moverTime:" + num(r.moverTime);
-        j += "},logBytes:" + std::to_string(lb) + ",ghostCount:" + std::to_string(ghostCount) + ",ghostStride:14,coreInterface:" + std::to_string(QC_INTERFACE_VERSION) + ",coreHash:\"\"";
-      }
-      rec.parts.push_back(j + "})");
-    }
-    logf("run %d%s: %zu log bytes, %d ghost rows, %d part(s)", serial, capture ? " (capture)" : "", lb, ghostCount, parts);
-    for (size_t i = pending_.size(); i-- > 0;) if (pending_[i].serial == serial) pending_.erase(pending_.begin() + (long)i);
-    if (pending_.size() >= 8) pending_.erase(pending_.begin());
-    pending_.push_back(std::move(rec));
-  }
-};
 
 // Applies the core's avatar node records (4 per avatar: body, gun, accessory, plate) to scene nodes. Slots 0..15 = the peer table's, 16 = the track ghost. Nodes are created on first use and kept.
 class AvatarView {
@@ -267,28 +205,72 @@ class PeerFxView {
   double watched_[8][3]; int nWatched_ = 0;
 };
 
+// Carries out an op of the core's hub session (nc_hub.h) that concerns the match and hands each row to `take`; false = the core has no hub session.
+template <class Take> bool matchCall(HubCall& c, Take take) {
+  if (!c.run()) return false;
+  for (uint32_t i = 0; i < c.out.count; ++i) {
+    const CrHubRow r = c.row(i);
+    if (r.what == CR_HUB_LOG) logf("%.*s", int(r.size), hubData<char>(r).data());
+    else take(r);
+  }
+  return true;
+}
+inline void matchCall(uint32_t op, int a = 0) {
+  HubCall c(op);
+  c.in.a = a;
+  matchCall(c, [](const CrHubRow&) {});
+}
+
+// Finished runs (and /record captures) on their way to the page: the core keeps, writes and repeats them, this runs the scripts. Process-wide: a record outlives its match.
+class RunSender {
+ public:
+  typedef void (*Emit)(const char* js);
+  void take(const QcViewRun& run) {
+    HubCall c(CR_HUB_OP_RUN, &run, sizeof run);
+    matchCall(c, [](const CrHubRow&) {});
+  }
+  void expectCapture(int serial) { matchCall(CR_HUB_OP_RUN_EXPECT, serial); }
+  void captureFailed(int serial) { matchCall(CR_HUB_OP_RUN_FAILED, serial); }
+  void dropCaptures() { matchCall(CR_HUB_OP_RUN_DROP); }
+  void ack(int serial) { matchCall(CR_HUB_OP_RUN_ACK, serial); }
+  void service(double now, Emit emit) {
+    if (!emit) return;
+    for (bool more = true; more;) {
+      HubCall c(CR_HUB_OP_RUN_SEND);
+      c.in.now = now;
+      more = matchCall(c, [&](const CrHubRow& r) { if (r.what == CR_HUB_SCRIPT) emit(std::string(hubData<char>(r)).c_str()); }) && (c.out.flags & CR_HUB_MORE);
+    }
+  }
+};
+
 // The followed player's run clock, as of the last HUD message (qc_ses_compose reads it).
-struct FollowClock {
+class FollowClock {
+ public:
   bool running = false, paused = false, present = false;
   double t = 0, at = 0;   // the followed run time, valid at `at` (the qc_ses_advance clock)
-
   int timerMs(double now) const {
-    if (!present) return -1;
-    const double seconds = t + (running && !paused ? std::max(0.0, now - at) : 0);
-    if (!std::isfinite(seconds)) return -1;
-    return static_cast<int>(std::clamp(seconds * 1000.0, 0.0, double((std::numeric_limits<int>::max)())));
+    HubCall c(CR_HUB_OP_CLOCK_MS);
+    c.in.now = now;
+    return c.run() ? c.out.result : -1;
   }
-
-  void set(const J* j, double received) {
-    if (!j || j->t != J::Obj) { *this = {}; return; }
-    present = true;
-    const J* r = j->get("running");
-    const J* p = j->get("paused");
-    running = r && r->t == J::Bool && r->b;
-    paused = p && p->t == J::Bool && p->b;
-    t = j->num("t") + (running && !paused ? j->num("ageMs") / 1000.0 : 0);
-    at = received;
+  void clear() { *this = {}; matchCall(CR_HUB_OP_CLOCK_CLEAR); }
+  // A HUD message of the page: json its text, whole: without a clock in it there is none. True = it told the clock.
+  bool set(const std::string& json, double received, bool whole) {
+    HubCall c(CR_HUB_OP_CLOCK, json.data(), json.size());
+    c.in.now = received;
+    c.in.a = whole;
+    bool told = false;
+    matchCall(c, [&](const CrHubRow& row) {
+      if (row.what != CR_HUB_CLOCK || row.size < sizeof(CrHubClock)) return;
+      CrHubClock clock;
+      std::memcpy(&clock, hubData<char>(row).data(), sizeof clock);
+      show(clock);
+      told = true;
+    });
+    return told;
   }
+ private:
+  void show(const CrHubClock& c) { t = c.t; at = c.at; present = c.present != 0; running = c.running != 0; paused = c.paused != 0; }
 };
 
 // The leaderboard ghost the page sends (op "ghost"): track slot 0 of the core. What is shown of it is the core's (qc_ses_compose / qc_ses_view).
@@ -296,19 +278,41 @@ struct Ghost {
   bool on = false; double time = 0; int count = 0; uint32_t plateKey = 0; std::string name, sub; std::vector<double> rows;
   std::optional<bool> show, path;   // older pages leave visibility to the settings
   uint32_t revision = 0;   // a new or dropped track (the ghost path is rebuilt from it)
-  void clear() { on = false; ++revision; qc_track_slot_clear(0); }
-  void set(const J& j) {
-    const J* o = j.get("on"); if (!o || o->t != J::Bool || !o->b) { clear(); return; }
-    clear(); const int n = (int)j.num("count", 0); const std::vector<uint8_t> b = unbase64(j.str("rows"));
-    if (n < 1 || (int)j.num("stride", 0) != 14 || b.size() != (size_t)n * 14 * 4) { logf("ghost op refused: %d rows, %zu bytes", n, b.size()); return; }
-    rows.resize((size_t)n * 14); for (size_t i = 0; i < rows.size(); ++i) { float f; memcpy(&f, b.data() + i * 4, 4); rows[i] = f; }
-    const J* sh = j.get("show"); const J* pa = j.get("path");
-    show = sh && sh->t == J::Bool ? std::optional<bool>(sh->b) : std::nullopt;
-    path = pa && pa->t == J::Bool ? std::optional<bool>(pa->b) : std::nullopt;
-    count = n; time = j.num("time"); name = j.str("name"); sub = j.str("sub");
-    uint32_t key = 2166136261u; for (unsigned char ch : name) key = (key ^ ch) * 16777619u; key = (key ^ 10u) * 16777619u; for (unsigned char ch : sub) key = (key ^ ch) * 16777619u;
-    plateKey = name.empty() ? 0 : key | 1;
-    on = qc_track_slot_set(0, n, 14, 13, QC_TRACK_RULE_RUN, rows.data()) == 1; logf("ghost: %d rows, %s", n, on ? "loaded" : "refused by the core");
+  void clear() { set({}); }
+  void set(const std::string& json) {   // the page's message
+    ++revision;
+    HubCall c(CR_HUB_OP_GHOST, json.data(), json.size());
+    matchCall(c, [&](const CrHubRow& row) {
+      if (row.what != CR_HUB_GHOST || row.size < sizeof(CrHubGhost)) return;
+      CrHubGhost g;
+      std::memcpy(&g, hubData<char>(row).data(), sizeof g);
+      const auto text = [](uint64_t at, uint32_t size) { return std::string(reinterpret_cast<const char*>(uintptr_t(at)), size); };
+      const auto choice = [](int v) { return v < 0 ? std::optional<bool>() : std::optional<bool>(v != 0); };
+      on = g.on != 0; time = g.time; count = int(g.count); plateKey = g.plateKey;
+      show = choice(g.show); path = choice(g.path);
+      name = g.nameSize ? text(g.name, g.nameSize) : std::string(); sub = g.subSize ? text(g.sub, g.subSize) : std::string();
+      const double* from = reinterpret_cast<const double*>(uintptr_t(g.rows));   // valid until another track changes: kept for the route
+      if (on) rows.assign(from, from + size_t(g.count) * 14); else rows.clear();
+      if (on) logf("ghost: %d rows, loaded", count);
+    });
+  }
+};
+
+// What changed in the match's HUD since the last message to the page, as JSON.
+struct MatchHudFeed {
+  void begin() { matchCall(CR_HUB_OP_HUD_RESET); }
+  void told(const QcHudFrame& frame) {
+    HubCall c(CR_HUB_OP_HUD, &frame, sizeof frame);
+    c.in.a = 1;
+    matchCall(c, [](const CrHubRow&) {});
+  }
+  std::string_view delta(const QcHudFrame& frame, const std::string& map) {
+    HubCall c(CR_HUB_OP_HUD, &frame, sizeof frame);
+    c.in.extra = uint64_t(uintptr_t(map.data()));
+    c.in.extraSize = uint32_t(map.size());
+    std::string_view out;   // the core's own memory, until its next op
+    matchCall(c, [&](const CrHubRow& r) { if (r.what == CR_HUB_TEXT) out = hubData<char>(r); });
+    return out;
   }
 };
 

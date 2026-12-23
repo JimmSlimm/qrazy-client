@@ -1,6 +1,22 @@
 {
   "releases": [
     {
+      "version": "1.0.0",
+      "date": "2026-12-23",
+      "added": [
+        "Windows and Linux: The /r_enhancedGraphics 1 setting now also adds indirect lighting and faint reflections.",
+        "Windows and Linux: When the game does not load, the retry screen can also check for client updates and quit."
+      ],
+      "changed": [
+        "Windows and Linux: The Image Enhancement slider is gone; an Enhanced Graphics checkbox is in the Display settings instead. Ambient occlusion stays a separate setting."
+      ],
+      "fixed": [
+        "Windows and Linux: A speedometer hidden in the HUD editor is now also hidden in the Quake Live styles.",
+        "Windows and Linux: The trail of a player you follow starts over when they restart, not when an update arrives late.",
+        "Windows and Linux: If the multiplayer server sends nothing for 15 seconds, the client treats the connection as lost and reconnects."
+      ]
+    },
+    {
       "version": "0.9.6",
       "date": "2026-12-21",
       "added": [

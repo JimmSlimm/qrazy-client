@@ -6,8 +6,10 @@
 #include "nc_coretable.h"
 #include "command_context.h"
 #include "nc_shader.h"
+#include "nc_gpuexec.h"
 #include "nc_platform.h"
 #include "text_api.h"
+#include "core_records.h"
 #include "image_strength.h"
 #include "qrazy_core_api.h"
 #include "hud_list.hpp"
@@ -44,12 +46,6 @@ struct HudDraw { uint32_t tex, blend, first, count; int32_t sx, sy; uint32_t sw,
 static constexpr uint32_t REPLAY_ATLAS_PAGES = 16, HUD_GLYPH_SLOTS = 2048;
 static constexpr size_t REPLAY_HUD_QUADS = 4096 + 32768;
 static const uint32_t PAGE_TEX = 0x10000;   // texture id of an atlas page: PAGE_TEX + page id
-// the constant tables of the game's HUD (hud-status.js BAR_WEAPONS / POWERUP_ICONS via render-core/text/hud-state.mjs HUD_TABLES)
-static const uint32_t BAR_COLORS[9] = {4294943565u, 4285454325u, 4284134655u, 4285717615u, 4284115967u, 4289789757u, 4294937778u, 4283301757u, 4286624964u};
-static const int BAR_LOWS[9] = {0, 20, 3, 3, 3, 3, 20, 3, 0};
-static const uint32_t PU_COLORS[6] = {4294933581u, 4281584895u, 4283256319u, 4278235391u, 4294937783u, 4292663503u};
-static const uint32_t PU_ICONS[6] = {12, 13, 14, 15, 16, 17};
-static const char* PU_LABELS[6] = {"QUAD DAMAGE", "HASTE", "REGENERATION", "BATTLE SUIT", "FLIGHT", "INVISIBILITY"};
 
 struct Hud::Impl {
   Context c; VkRenderPass rp = VK_NULL_HANDLE; bool ok = false;
@@ -59,50 +55,75 @@ struct Hud::Impl {
   std::vector<hud::GlyphDef> glyphSlots;
   std::map<uint32_t, hud::GlyphDef> extraGlyphs;  // Preserve larger IDs from other live core versions.
   void allocateAtlasPage(uint32_t page);
-  std::vector<std::vector<uint8_t>> fonts; bool privateText = false; float uiScale = 1.f; std::string chat; bool chatHistory = false; bool cgazOn = false; uint8_t cgazState[136] = {};
-  struct ElHit { std::vector<std::array<float, 4>> rects; std::vector<std::string> links; };
-  float clippyRect[4] = {}; bool clippyOn = false; double clippyMs = -1; std::string clippyText; bool clippyTextNew = false;   // Clippy: the page's state; the rect (layout px) the core drew him in, under hitMu
-  std::mutex hitMu; std::map<int, ElHit> hits;   // the clickable elements: the flagged runs (layout px) and the page's link addresses (element 16)
-  // the log views: the open box (-1 none) and where its log area is, the pointer focus, a running drag, and the queued mouse events
-  struct LogEv { int kind; float x, y; uint32_t mods, clicks; double wheel; };
-  bool logDrag = false; double logTickMs = 0; float lastX = 0, lastY = 0; bool btnDown = false; double tfCfgH = -1, tfCfgO = -1, tfCfgS = -1; uint32_t tfCfgBW = 0, tfCfgBH = 0;
-  std::mutex logMu; std::vector<LogEv> logEvs; double lastDownMs = 0; float lastDownX = 0, lastDownY = 0; uint32_t downClicks = 0;
-  void pumpLog(); void pushLayout(); void drawTextField(int W, int H); void drawChatFeed(int W, int H);
-  uint32_t speedoMode = 0; double speedoMax = 1200;
-  bool playerHudVisible = true, playerHudFollowing = false;
-  float rasterScale = 1.f;
-  std::map<int, Element> liveTpl; double livePitch = 0; bool liveSlick = false; uint32_t liveKeys = 0; int liveLiquid = 0, liquidSent = -1;   // templates of the live elements and the state they show
-  const QcMinimapOut* mmView = nullptr; TextMinimapState mm = {}; const float* mmTrail = nullptr; const float* mmGhost = nullptr;
-  std::string timerStatus; double conHeight = 0.5, conOpacity = 0.9, conScale = 1.0; uint32_t chatSpacing = 150, chatFont = 16, tfCfgFont = 0; double chatX = -1, chatY = -1, tfCfgX = -1, tfCfgY = -1; uint32_t chatW = 0, chatH = 0; bool chatHidden = false, chatOled = false;
-  TextHudLayout hudLayout;
+  std::vector<std::vector<uint8_t>> fonts; bool privateText = false; float uiScale = 1.f, rasterScale = 1.f;
+  // the HUD on records (core_records.h CR_HUD_*): the events since the last frame, the facts, the core's answer
+  std::vector<uint8_t> events; CrHudAnswer answer{};
+  uint32_t speedoMode = 0; double conHeight = 0.5, conOpacity = 0.9, conScale = 1.0; bool chatHistory = false;
+  struct Pointer { uint8_t kind, button, mods; float x, y, wheel; double time; };
+  std::mutex pointerMu; std::vector<Pointer> pointers;
   int devW = 0, devH = 0;   // the target's size in device px (set by record)
   std::vector<HudDraw> draws; const uint8_t* cur = nullptr; uint32_t curBytes = 0; uint32_t serial = 0; bool haveSerial = false; uint32_t nVerts = 0;
 
+  void event(uint16_t type, const uint8_t* payload, uint32_t len);
+  void send();   // the CR_HUD_EVENT just written (HudOp)
+  void take(const uint8_t* out, uint32_t len);
+  void exchange();
+  void frame(VkCommandBuffer cb, const CrHudFacts& f);
+  void show(VkCommandBuffer cb, const uint8_t* list, uint32_t bytes);
   void registerTexture(uint32_t id, const Image& im, bool nearest);
   void apply(VkCommandBuffer cb, const uint8_t* wire, size_t len);
   void buildVertices(const uint8_t* wire);
 };
 
+// ---- to the core -------------------------------------------------------------------------------------------------------------------------------------------
+static std::atomic<bool> s_over{false};   // for the host's threads: the pointer is on something clickable
+bool Hud::pointerOver() { return s_over.load(); }
+void Hud::Impl::event(uint16_t type, const uint8_t* payload, uint32_t len) {
+  const size_t at = events.size(); events.resize(at + CORE_RECORD_HEADER + len); uint32_t n = 0;
+  core_record_put(events.data() + at, CORE_RECORD_HEADER + len, &n, type, 1, payload, len);
+}
+// One CR_HUD_EVENT: its fields go into one buffer that keeps its size (events come when something changes, not every frame).
+struct HudOp {
+  static std::vector<uint8_t>& buf() { static std::vector<uint8_t> b; return b; }   // render thread only
+  explicit HudOp(uint8_t op) { buf().clear(); u8(op); }
+  void raw(const void* p, size_t n) { const auto* q = static_cast<const uint8_t*>(p); buf().insert(buf().end(), q, q + n); }
+  HudOp& u8(uint8_t v) { raw(&v, 1); return *this; }
+  HudOp& u32(uint32_t v) { raw(&v, 4); return *this; }
+  HudOp& f64(double v) { raw(&v, 8); return *this; }
+  HudOp& str(const std::string& s) { u32((uint32_t)s.size()); raw(s.data(), s.size()); return *this; }
+};
+void Hud::Impl::send() { event(CR_HUD_EVENT, HudOp::buf().data(), (uint32_t)HudOp::buf().size()); }
+void Hud::Impl::take(const uint8_t* out, uint32_t len) {
+  CoreRecordReader r = {out, len, 0}; CoreRecord c;
+  while (core_record_next(&r, &c)) {
+    if (c.type == CR_HUD_LIST && c.version == 1) { answer = CrHudAnswer{}; memcpy(&answer, c.payload, std::min<size_t>(c.size, sizeof answer)); }
+    else if (c.type == CR_UI_ACTION && c.version == 1) {
+      CoreFields f = {c.payload, c.size, 0, 0}; const uint8_t what = core_f8(&f);
+      if (what == 1) { const uint32_t element = core_f32(&f); const int32_t index = (int32_t)core_f32(&f); if (!f.bad) tf::pageClick((int)element, index); }
+      else if (what == 2 && c.size > 1) { const std::string url((const char*)c.payload + 1, c.size - 1); if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) openUrl(url); }   // web addresses only, whatever the core says
+    }
+  }
+}
+void Hud::Impl::exchange() {   // everything since the last call, in order; the answer replaces the last one
+  static uint8_t out[64 * 1024]; uint32_t n = 0; answer.flags = 0; answer.bytes = 0;
+  if (coreFrameExchange(events.data(), (uint32_t)events.size(), out, (uint32_t)sizeof out, n)) { take(out, n); events.clear(); }
+  else if (events.size() > (4u << 20)) events.clear();   // another core is current (never during a match): kept for the next frame, within reason
+}
+
 Hud::Hud() : m(new Impl()) {}
-Hud::~Hud() { delete m; }
-void Hud::setChat(const std::string& joined) { m->chat = joined; }
+Hud::~Hud() { if (!m->privateText) { s_over = false; if (!m->events.empty()) m->exchange(); } delete m; }   // the last chat / console lines stay in the core for the next match
+void Hud::setChat(const std::string& joined) { Impl& h = *m; HudOp(CR_HUD_OP_CHAT).str(joined); h.send(); }
 void Hud::setChatHistory(bool on) { m->chatHistory = on; }
 void Hud::setLayout(const std::vector<std::pair<std::string, double>>& fields) {
   Impl& h = *m; if (!h.ok) return;
-  h.pushLayout();   // the engine's block starts from this HUD's own copy
-  text_hud_layout_begin();
-  for (const auto& [name, value] : fields) text_hud_layout_set(reinterpret_cast<const uint8_t*>(name.data()), static_cast<uint32_t>(name.size()), value);
-  memcpy(&h.hudLayout, text_hud_layout_addr(), sizeof h.hudLayout);
-  TextChatLayout chat{}; text_hud_chat_layout(&chat);
-  h.chatSpacing = chat.spacing; h.chatFont = chat.font;
-  h.chatX = chat.x >= 0 ? chat.x : -1; h.chatY = chat.y >= 0 ? chat.y : -1;
-  h.chatW = chat.w; h.chatH = chat.h; h.chatHidden = chat.hidden != 0; h.chatOled = chat.oled != 0;
+  HudOp op(CR_HUD_OP_LAYOUT);
+  for (const auto& [name, value] : fields) if (name.size() < 256) { op.f64(value).u8((uint8_t)name.size()); op.raw(name.data(), name.size()); }
+  h.send();
 }
-void Hud::Impl::pushLayout() { memcpy(text_hud_layout_addr(), &hudLayout, sizeof hudLayout); }
 static float s_uiScale = 1.f;   // the text engine's raster scale (it outlives a match)
 void Hud::setPixelDensity(float density) {
   Impl& h = *m; if (!h.ok) return; const float s = std::min(4.f, std::max(1.f, floorf(density * 100.f + .5f) / 100.f)); if (s == h.rasterScale) return;
-  text_reset_hud(); text_set_ui_scale(s); text_hud_reset(); h.uiScale = h.rasterScale = s; if (!h.privateText) s_uiScale = s; logf("HUD ui scale %.2f (monitor changed)", s);
+  text_reset_hud(); text_set_ui_scale(s); text_hud_reset(); h.rasterScale = h.uiScale = s; if (!h.privateText) s_uiScale = s; logf("HUD ui scale %.2f (monitor changed)", s);
 }
 void Hud::setUiScale(float scale) {
 #if !defined(NC_WINDOWS)
@@ -112,249 +133,53 @@ void Hud::setUiScale(float scale) {
   h.uiScale = s; logf("HUD ui scale %.2f", s);
 }
 double Hud::nowMs() { return (double)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 1000.0; }
-static bool isLiveEl(int e) { return e == 5 || e == 6 || e == 12; }
-static void elSet(const Hud::Element& e, uint32_t flags, const std::string& text) {
-  TextRecipeIn in; memset(&in, 0, sizeof in); in.elX = e.elX; in.elY = e.elY; in.elScale = e.elScale; in.num = e.num; in.d0 = e.d0; in.d1 = e.d1; in.d2 = e.d2; in.color = e.color; in.color2 = e.color2; in.flags = flags; in.aux = e.aux; in.textLen = (uint32_t)text.size();
-  text_hud_el_set((uint32_t)e.element, e.kind, &in, (const uint8_t*)text.data(), e.until);
+void Hud::setElement(const Element& e) {
+  Impl& h = *m;
+  HudOp op(CR_HUD_OP_ELEMENT);
+  op.u32((uint32_t)e.element).u32(e.kind).u32(e.color).u32(e.color2).u32(e.flags).u32(e.aux).f64(e.elX).f64(e.elY).f64(e.elScale).f64(e.num).f64(e.d0).f64(e.d1).f64(e.d2).f64(e.until).str(e.text).u32((uint32_t)e.links.size());
+  for (const std::string& link : e.links) op.str(link);
+  h.send();
 }
-void Hud::setElement(const Element& e) { if (isClickable(e.element)) { std::lock_guard<std::mutex> lk(m->hitMu); m->hits[e.element].links = e.links; } if (isLiveEl(e.element)) m->liveTpl[e.element] = e; else elSet(e, e.flags, e.text); }
-void Hud::clearElement(int element) { if (isClickable(element)) { std::lock_guard<std::mutex> lk(m->hitMu); m->hits.erase(element); } m->liveTpl.erase(element); text_hud_el_clear((uint32_t)element); }
-void Hud::clearAllElements() { { std::lock_guard<std::mutex> lk(m->hitMu); m->hits.clear(); } m->liveTpl.clear(); text_hud_el_clear_all(); }
-bool Hud::hitClickable(double px, double py, Click* out) {
-  Impl& h = *m; std::lock_guard<std::mutex> lk(h.hitMu); const float x = (float)(px / h.uiScale), y = (float)(py / h.uiScale);
-  for (const auto& kv : h.hits) for (size_t i = 0; i < kv.second.rects.size(); ++i) { const auto& r = kv.second.rects[i]; if (x < r[0] || y < r[1] || x >= r[0] + r[2] || y >= r[1] + r[3]) continue;
-    Click c; c.element = kv.first; c.index = (int)i;
-    if (kv.first == 16) { if (i + 1 == kv.second.rects.size()) c.index = -1; else if (i < kv.second.links.size()) c.url = kv.second.links[i]; else return false; }   // the last flagged run is Close
-    if (out) *out = c; return true; }
-  return false;
+void Hud::clearElement(int element) { Impl& h = *m; HudOp(CR_HUD_OP_CLEAR).u32((uint32_t)element); h.send(); }
+void Hud::clearAllElements() { Impl& h = *m; HudOp(CR_HUD_OP_CLEAR).u32(0xFFFFFFFFu); h.send(); }
+void Hud::setLoading(const std::string& text, double fraction) { Impl& h = *m; HudOp(CR_HUD_OP_LOADING).u8(1).f64(fraction).str(text); h.send(); }
+void Hud::endLoading() { Impl& h = *m; HudOp(CR_HUD_OP_LOADING).u8(0).f64(-1).u32(0); h.send(); }
+void Hud::setClippy(double ms, const std::string& text) {
+  Impl& h = *m; const double at = ms >= 0 ? nowMs() - ms : -1;
+  HudOp(CR_HUD_OP_CLIPPY).f64(at).str(text); h.send();
 }
-bool Hud::hasInputCmdsTemplate() const { return m->liveTpl.count(12) != 0; }
-void Hud::setLive(double pitchDeg, bool slickOn, uint32_t keyMask, int liquid) { Impl& h = *m; h.liveLiquid = liquid; h.livePitch = pitchDeg; h.liveSlick = slickOn; h.liveKeys = keyMask & 63u; }
+void Hud::setTimerStatus(const std::string& text) { Impl& h = *m; h.event(CR_TIMER_STATUS, (const uint8_t*)text.data(), (uint32_t)std::min<size_t>(text.size(), 128)); }
+void Hud::setSpeedometer(uint32_t mode) { m->speedoMode = mode; }
+void Hud::setConsoleLook(double height, double opacity, double scale) { m->conHeight = height; m->conOpacity = opacity; m->conScale = scale; }
+void Hud::tabSetJson(const std::string& json) { Impl& h = *m; if (json.empty()) return; HudOp(CR_HUD_OP_TAB).str(json); h.send(); }
+void Hud::tabClear() { Impl& h = *m; HudOp(CR_HUD_OP_TAB).u32(0); h.send(); }
+void Hud::logOp(int view, char op, const std::string& text, uint32_t rgba, uint32_t flags, uint32_t group, uint32_t n) {   // the page's operations in order
+  Impl& h = *m; if (!h.ok || view < 0 || view > 1) return; const uint32_t v = (uint32_t)view;
+  HudOp(CR_HUD_OP_LOG).u8((uint8_t)view).u8((uint8_t)op).u32(rgba).u32(flags).u32(group).u32(n).str(text); h.send();
+}
 float Hud::uiScale() const { return m->uiScale; }
-bool Hud::minimapBox(int width, int height, float out[4]) const {
-  if (!m->mmView || !m->cur || !text_hud_box(HUD_BOX_MINIMAP, out)) return false;
-  const auto* header = reinterpret_cast<const hud::Header*>(m->cur);
-  const float sx = (float)width / header->fbWidth, sy = (float)height / header->fbHeight;
-  out[0] *= sx; out[1] *= sy; out[2] *= sx; out[3] *= sy;
-  return true;
+uint32_t Hud::minimapWanted(bool& rotate) const { rotate = (m->answer.minimapFlags & 1u) != 0; return m->answer.minimapWanted; }
+bool Hud::minimapBox(float out[4]) const {
+  if (!m->cur) return false;
+  memcpy(out, m->answer.minimap, sizeof m->answer.minimap); return (m->answer.flags & CR_HUD_A_MINIMAP) != 0;
 }
-void Hud::setMinimap(const TextMinimapState& state, const QcMinimapOut& view, const float* trail, const float* ghost) {
-  Impl& h = *m;
-  h.mmView = view.w > 0 ? &view : nullptr;
-  h.mm = state;
-  h.mmTrail = trail; h.mmGhost = ghost;
-}
-void Hud::setSpeedometer(uint32_t mode, double maxSpeed) { m->speedoMode = mode; m->speedoMax = maxSpeed > 0 ? maxSpeed : 1200; if (m->ok) text_hud_layout_view(mode, m->playerHudVisible); }
-void Hud::setPlayerHudView(bool playing, bool following) {
-  Impl& h = *m;
-  const bool visible = playing || following;
-  if (h.playerHudVisible == visible && h.playerHudFollowing == following) return;
-  h.playerHudVisible = visible;
-  h.playerHudFollowing = following;
-  text_hud_el_clear(5);
-  text_hud_el_clear(12);
-  if (h.ok) text_hud_layout_view(h.speedoMode, visible);
-}
-void Hud::setCgaz(bool on, const void* state136, double yawDeg, double fovX, double ypos, uint32_t flags) {
-  Impl& h = *m; h.cgazOn = on && state136; if (!h.cgazOn) return; static_assert(sizeof(TextCgazState) == 136, "TextCgazState"); memcpy(h.cgazState, state136, 136);
-  TextCgazState* st = (TextCgazState*)h.cgazState; st->yaw = yawDeg; st->fovX = fovX; st->ypos = ypos; st->flags = flags;
-}
-void Hud::setClippy(double ms, const std::string& text) { std::lock_guard<std::mutex> lk(m->hitMu); m->clippyOn = ms >= 0; m->clippyMs = ms >= 0 ? nowMs() - ms : -1; if (!text.empty()) { m->clippyText = text.size() > 512 ? text.substr(0, 512) : text; m->clippyTextNew = true; } }
-bool Hud::hitClippy(double px, double py) { Impl& h = *m; const float x = (float)(px / h.uiScale), y = (float)(py / h.uiScale); std::lock_guard<std::mutex> lk(h.hitMu); const float* r = h.clippyRect; return r[2] > 0 && x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]; }
-void Hud::setTimerStatus(const std::string& text) { m->timerStatus = text; }
-void Hud::setConsoleLook(double height, double opacity, double scale) { m->conHeight = std::min(1.0, std::max(0.1, height)); m->conOpacity = std::min(1.0, std::max(0.0, opacity)); m->conScale = std::min(3.0, std::max(0.5, scale)); }
-
-// ---- the core text field (text_tf_*): the chat box, team chat and the console. Every core call is on the render thread; the host window's thread only queues characters / IME text.
-namespace tf {
-static std::atomic<uint32_t> g_state{0}; static void (*g_js)(const char*) = nullptr;
-static int64_t nowMs() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-struct In { int kind; uint32_t cp; std::string s; uint32_t a, b, c, d; int64_t t = 0; };   // kind 0 char, 1 commit, 2 preedit; t = when it arrived (ms)
-static std::atomic<int64_t> g_downAt[512];   // when each key last went down (ms): the opener of a box
-static std::atomic<uint32_t> g_downCp[512];   // the character that key makes (0 = none)
-static std::vector<In> g_held;   // characters that arrived while no box was open: replayed when a box opens from a key pressed before them
-static struct { bool on = false; uint32_t mode = 0, hostId = 0; int64_t at = 0; } g_pending;   // an open request that came before the text engine was ready (kept 3 s)
-void noteKeyDown(int scan, uint32_t cp) { if (scan >= 0 && scan < 512) { g_downCp[scan] = cp; g_downAt[scan] = nowMs(); } }
-static std::mutex g_mu; static std::vector<In> g_in; static std::mutex g_caretMu; static float g_caret[4] = {};
-void setJsOut(void (*f)(const char*)) { g_js = f; }
-static const char* modeName(uint32_t m) { return m == TF_CHAT ? "chat" : m == TF_TEAM ? "team" : m == TF_CONSOLE ? "console" : ""; }
-static std::string jsString(const std::string& t) {   // a JS / JSON string literal
-  std::string r = "\""; char b[8];
-  for (const unsigned char c : t) { if (c == '"' || c == 92) { r += (char)92; r += (char)c; } else if (c < 0x20) { snprintf(b, sizeof b, "%cu%04x", 92, c); r += b; } else r += (char)c; }
-  return r + "\"";
-}
-static void emit(const std::string& js) { if (g_js) g_js(js.c_str()); }
-void queueChar(uint32_t cp) { std::lock_guard<std::mutex> lk(g_mu); if (g_in.size() < 1024) g_in.push_back({0, cp, std::string(), 0, 0, 0, 0, nowMs()}); }
-void queueCommit(const std::string& u) { std::lock_guard<std::mutex> lk(g_mu); if (g_in.size() < 1024) g_in.push_back({1, 0, u, 0, 0, 0, 0, nowMs()}); }
-void queuePreedit(const std::string& u, uint32_t a, uint32_t b, uint32_t c, uint32_t d) { std::lock_guard<std::mutex> lk(g_mu); if (g_in.size() < 1024) g_in.push_back({2, 0, u, a, b, c, d, nowMs()}); }
-void setCaret(float x, float y, float w, float h) { std::lock_guard<std::mutex> lk(g_caretMu); g_caret[0] = x; g_caret[1] = y; g_caret[2] = w; g_caret[3] = h; }
-void caretRect(float out[4]) { std::lock_guard<std::mutex> lk(g_caretMu); for (int i = 0; i < 4; ++i) out[i] = g_caret[i]; }
-uint32_t state() { return g_state.load(); }
-bool composing() { return (g_state.load() & TF_STATE_COMPOSING) != 0; }
-void flushEvents() {   // poll to empty after every input call: the page learns open / closed / submitted lines, the clipboard works
-  TextFieldEvent ev;
-  while (text_tf_poll(&ev)) {
-    switch (ev.type) {
-      case TF_EV_OPENED: logf("text field: opened (%s)", modeName(ev.a)); emit(std::string("window.qrazyNativeTextState&&window.qrazyNativeTextState({open:true,mode:\"") + modeName(ev.a) + "\",reason:0})"); break;
-      case TF_EV_CLOSED: logf("text field: closed (%s, reason %u)", modeName(ev.a), ev.b); emit(std::string("window.qrazyNativeTextState&&window.qrazyNativeTextState({open:false,mode:\"") + modeName(ev.a) + "\",reason:" + std::to_string(ev.b) + "})"); break;
-      case TF_EV_SUBMIT: { const std::string t((const char*)text_tf_event_bytes(), ev.len); emit(std::string("window.qrazyNativeTextSubmit&&window.qrazyNativeTextSubmit({mode:\"") + modeName(ev.a) + "\",text:" + jsString(t) + "})"); break; }
-      case TF_EV_LINK: { const std::string t((const char*)text_tf_event_bytes(), ev.len); if (t.rfind("http://", 0) == 0 || t.rfind("https://", 0) == 0) { openUrl(t); break; } emit(std::string("window.qrazyNativeChatLink&&window.qrazyNativeChatLink({text:") + jsString(t) + "})"); break; }   // a click on a LV_F_LINKS chat line: the page resolves the map and votes
-      case TF_EV_CLIPBOARD_SET: setClipboardText(std::string((const char*)text_tf_event_bytes(), ev.len)); break;
-      case TF_EV_PASTE_REQUEST: { const std::string c = getClipboardText(); text_tf_paste((const uint8_t*)c.data(), (uint32_t)c.size()); break; }
-      case TF_EV_ESCAPE_RELEASED: emit("window.qrazyNativeTextEscapeReleased&&window.qrazyNativeTextEscapeReleased()"); break;
-      default: break;   // TF_EV_FONT_WANTED: the console's monospace face is loaded with the other fonts at start
-    }
-  }
-  g_state = text_tf_state();
-}
-// The opener's own character is dropped only when it equals the character the opener key makes and arrives with its keydown (same input event, a few ms). A key that makes no character (Enter, a cancelled letter, F-keys) arms nothing, so the first real letter is never eaten.
-static uint32_t g_openerCp = 0; static int64_t g_openerDown = -1;
-static uint32_t pickOpener(uint32_t hostId) {   // the host key id (scan + 1) of the opener: the given one, else the earliest keydown within 200 ms before now (the open reached us a frame or more after the key)
-  if (hostId > 0 && hostId <= 512) return hostId;
-  const int64_t now = nowMs(); int64_t best = INT64_MAX; uint32_t id = 0;
-  for (int i = 0; i < 512; ++i) { const int64_t t = g_downAt[i].load(); if (t > 0 && now - t <= 200 && t < best) { best = t; id = (uint32_t)i + 1u; } }
-  return id;
-}
-static void armOpener(uint32_t hostId) {
-  g_openerCp = 0; g_openerDown = -1;
-  if (hostId > 0 && hostId <= 512) { g_openerCp = g_downCp[hostId - 1].load(); g_openerDown = g_downAt[hostId - 1].load(); }
-}
-static uint32_t g_conCp[2] = {0, 0}; static std::atomic<int64_t> g_conDown{-1000000};   // the console key's own character (plain, shifted) and its last keydown: never typed into a box, whatever the timing
-void noteConsoleKey(uint32_t plain, uint32_t shifted) { g_conCp[0] = plain; g_conCp[1] = shifted; g_conDown = nowMs(); }
-static void feed(const In& e) {
-  if (e.kind == 0 && e.cp && (e.cp == g_conCp[0] || e.cp == g_conCp[1]) && e.t >= g_conDown - 100 && e.t <= g_conDown + 600) return;
-  if (e.kind == 0 && g_openerCp) {
-    const bool own = e.cp == g_openerCp && e.t >= g_openerDown - 80 && e.t <= g_openerDown + 60;
-    if (own || e.t > g_openerDown + 60) g_openerCp = 0;   // the window for the opener's character has passed
-    if (own) return;
-  }
-  if (e.kind == 0) text_tf_char(e.cp); else if (e.kind == 1) text_tf_commit((const uint8_t*)e.s.data(), (uint32_t)e.s.size()); else text_tf_preedit((const uint8_t*)e.s.data(), (uint32_t)e.s.size(), e.a, e.b, e.c, e.d);
-  flushEvents();
-}
-// The library starts with CTX_DESKTOP (2) and only this changes it. The flags are the page's (qrazyNativeCommandContext), passed unchanged; until it sends them: 2, plus CTX_AO (32) when the page has the AO bridge.
-// Sent on change, and again when another core library is current (each has its own text state).
-static void syncCommandContext() {
-  static uint32_t sent = 2u; static const void* sentTo = nullptr;
-  const int64_t page = qrazyCommandContext.load();
-  const uint32_t flags = page >= 0 ? static_cast<uint32_t>(page) : 2u | (qrazyOcclusionAvailable.load() ? 32u : 0u);
-  const void* core = currentCoreDispatch().module;
-  if (flags == sent && core == sentTo) return;
-  const std::string s = std::to_string(flags); text_cmd_call(TEXT_CMD_CONTEXT, (const uint8_t*)s.data(), (uint32_t)s.size()); sent = flags; sentTo = core;
-}
-uint32_t key(uint32_t tfKey, uint32_t mods, bool down, uint32_t hostId) {
-  if (down && tfKey == TF_KEY_TAB) syncCommandContext();
-  const bool closedDown = down && !text_tf_state();   // the core's own suppress-until-key-up would also drop fast characters typed while the opener is held: the opener is told to the core as no key
-  const uint32_t r = text_tf_key(((closedDown ? 0u : hostId) << 8) | (tfKey & 0xFF), mods, down ? 1u : 0u); flushEvents();
-  if (closedDown && text_tf_state()) {   // the console key opened it
-    std::vector<In> held; held.swap(g_held);
-    armOpener(hostId);
-    const int64_t from = hostId > 0 && hostId <= 512 ? g_downAt[hostId - 1].load() - 80 : nowMs() + 1;
-    for (const In& e : held) if (e.t >= from) feed(e);
-  }
-  return r;
-}
-bool open(uint32_t mode, uint32_t hostId) {
-  if (!hostId) hostId = pickOpener(0);
-  const bool already = text_tf_state() != 0;
-  text_tf_open(mode, 0); flushEvents();
-  const bool opened = (g_state.load() & (TF_STATE_CHAT | TF_STATE_TEAM | TF_STATE_CONSOLE)) != 0;
-  if (opened && !already) {
-    g_pending.on = false;
-    std::vector<In> held; held.swap(g_held);
-    armOpener(hostId);   // typed fast right after the opener: nothing is lost
-    const int64_t from = hostId > 0 && hostId <= 512 ? g_downAt[hostId - 1].load() - 80 : nowMs() + 1;
-    for (const In& e : held) if (e.t >= from) feed(e);
-  } else if (!opened && !already && mode >= TF_CHAT && mode <= TF_CONSOLE) {   // engine / fonts not ready: remember the request, keep the typed keys
-    g_pending.on = true; g_pending.mode = mode; g_pending.hostId = hostId; g_pending.at = nowMs();
-  }
-  return opened;
-}
-void close(uint32_t reason) { text_tf_close(reason); flushEvents(); }
-// The console survives a map change: the field is closed with the old view (which clears its text), so the line is held here and put back. Dropped after a minute, so a much later match does not open it.
-static bool g_keptOn = false; static std::string g_kept; static int64_t g_keptAt = 0;
-void keepConsole() {
-  if (!(text_tf_state() & TF_STATE_CONSOLE)) return;
-  g_kept.assign((const char*)text_tf_bytes(0), text_tf_info(0)); g_keptAt = nowMs(); g_keptOn = true;
-}
-void restoreConsole() {
-  if (!g_keptOn) return;
-  if (nowMs() - g_keptAt > 60000 || text_tf_state()) { g_keptOn = false; return; }
-  text_tf_open(TF_CONSOLE, 0);
-  if (text_tf_state() & TF_STATE_CONSOLE) { g_keptOn = false; text_tf_paste((const uint8_t*)g_kept.data(), (uint32_t)g_kept.size()); }
-  flushEvents();
-}
-void reset() { keepConsole(); { std::lock_guard<std::mutex> lk(g_mu); g_in.clear(); } g_held.clear(); g_pending.on = false; if (text_tf_state()) text_tf_close(6); flushEvents(); }
-void frame(double dtMs) {
-  std::vector<In> in; { std::lock_guard<std::mutex> lk(g_mu); in.swap(g_in); }
-  const int64_t now = nowMs();
-  if (g_pending.on && now - g_pending.at > 3000) g_pending.on = false;
-  const int64_t keep = g_pending.on ? 3000 : 1000;
-  g_held.erase(std::remove_if(g_held.begin(), g_held.end(), [now, keep](const In& e) { return now - e.t > keep; }), g_held.end());
-  if (g_pending.on && !text_tf_state()) {   // retry the remembered open; the typed keys are replayed from g_held
-    { std::lock_guard<std::mutex> lk(g_mu); for (const In& e : g_in) if (g_held.size() < 64) g_held.push_back(e); g_in.clear(); }
-    const uint32_t mode = g_pending.mode, id = g_pending.hostId; open(mode, id);
-    return;
-  }
-  for (const In& e : in) {
-    if (!text_tf_state()) { if (g_held.size() < 64) g_held.push_back(e); continue; }   // closed: kept a second for a box about to open
-    feed(e);
-  }
-  if (g_state.load()) { text_tf_tick(dtMs); flushEvents(); }
-  g_state = text_tf_state();
-}
-}  // namespace tf
-
-// ---- the log views (text_api.h text_lv_*): the page's operations in order, the mouse / wheel queued from the host's thread, the keys from the render thread
-static std::string clampUtf8(const std::string& t, size_t max) { if (t.size() <= max) return t; size_t n = max; while (n > 0 && ((unsigned char)t[n] & 0xC0) == 0x80) --n; return t.substr(0, n); }   // the engine keeps 384 bytes an entry
-void Hud::logOp(int view, char op, const std::string& text, uint32_t rgba, uint32_t flags, uint32_t group, uint32_t n) {
-  if (!m->ok || view < 0 || view > 1) return; const uint32_t v = (uint32_t)view;
-  switch (op) {
-    case 'c': text_lv_clear(v); break;
-    case 'a': { const std::string t = clampUtf8(text, 384); text_lv_append(v, (const uint8_t*)t.data(), (uint32_t)t.size(), rgba, flags, group); break; }
-    case 'r': text_lv_set_repeat(v, n); break;
-    case 'p': text_lv_pop(v); break;
-    case 'g': text_lv_group_collapse(v, group, n); break;
-    default: break;
-  }
-}
-void Hud::logMouse(int kind, double px, double py, bool shift) {
-  Impl& h = *m; const float x = (float)(px / h.uiScale), y = (float)(py / h.uiScale); std::lock_guard<std::mutex> lk(h.logMu); const double now = nowMs(); uint32_t clicks = 1;
-  if (kind == LOG_DOWN) { clicks = (now - h.lastDownMs < 450 && std::fabs(x - h.lastDownX) < 5 && std::fabs(y - h.lastDownY) < 5) ? h.downClicks % 3 + 1 : 1; h.downClicks = clicks; h.lastDownMs = now; h.lastDownX = x; h.lastDownY = y; }   // the 2nd / 3rd press in a row: double / triple click
-  if (h.logEvs.size() < 512) h.logEvs.push_back({kind, x, y, shift ? 1u : 0u, clicks, 0});
-}
-void Hud::logWheel(double notches, double px, double py) { std::lock_guard<std::mutex> lk(m->logMu); if (m->logEvs.size() < 512) m->logEvs.push_back({3, (float)(px / m->uiScale), (float)(py / m->uiScale), 0, 0, notches}); }
-void Hud::Impl::pumpLog() {   // the mouse on the open text field: text_tf_pointer in layout px; the box draws and handles the log view, the close buttons and the field
-  std::vector<LogEv> evs; { std::lock_guard<std::mutex> lk(logMu); evs.swap(logEvs); }
-  if (!tf::state()) { logDrag = false; return; }   // no box open: the events are dropped
-  const double now = nowMs();
-  for (const LogEv& e : evs) {
-    lastX = e.x; lastY = e.y;
-    if (e.kind == 3) { text_tf_wheel(lastX, lastY, (float)(e.wheel * 3.0 * 20.0)); tf::flushEvents(); continue; }   // three lines a notch (a line is about 20 px)
-    if (e.kind == 0) btnDown = true; else if (e.kind == 2) btnDown = false; const uint32_t buttons = btnDown ? 1u : 0u;
-    uint32_t r = text_tf_pointer((uint32_t)e.kind, e.x, e.y, e.mods, buttons);
-    if (e.kind == 0) { if (e.clicks == 2) r |= text_tf_pointer(3, e.x, e.y, e.mods, buttons); else if (e.clicks == 3) r |= text_tf_pointer(4, e.x, e.y, e.mods, buttons); }
-    logDrag = e.kind != 2 && (r & TF_P_TICK);
-    tf::flushEvents();
-  }
+// The pointer, from any thread: only queued. Moves in a row become one; a press or release is never dropped for them.
+void Hud::pointer(int kind, int button, double px, double py, uint32_t mods, double wheel) {
+  Impl& h = *m; std::lock_guard<std::mutex> lk(h.pointerMu); const Impl::Pointer p = {(uint8_t)kind, (uint8_t)button, (uint8_t)mods, (float)px, (float)py, (float)wheel, nowMs()};
+  if ((kind == CR_POINTER_MOVE || kind == CR_POINTER_LEAVE) && !h.pointers.empty() && h.pointers.back().kind == kind) { h.pointers.back() = p; return; }   // (a hidden view says LEAVE on every pass and draws no frame)
+  if (h.pointers.size() < 1024 || kind == CR_POINTER_UP || kind == CR_POINTER_LEAVE) h.pointers.push_back(p);
 }
 
-// The hold-Tab information board is the render core's (text_tab_*): the host forwards the page's JSON, the held flag and the footer clock, and draws the panel last.
-static void tabClockTick() {   // the footer's right-hand time (the user's locale): handed to the core only when the minute changes
-  static long long lastMin = -1; const long long min = (long long)time(nullptr) / 60; if (min == lastMin) return; lastMin = min;
-  char tb[64] = {};
+// The hold-Tab information board's footer time, in the user's own format: handed to the core only when the minute changes.
+static bool tabClock(char (&tb)[64]) {
+  static long long lastMin = -1; const long long min = (long long)time(nullptr) / 60; if (min == lastMin) return false; lastMin = min; tb[0] = 0;
 #if defined(NC_WINDOWS)
   wchar_t w[64] = {}; if (GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, nullptr, nullptr, w, 64) > 0) WideCharToMultiByte(CP_UTF8, 0, w, -1, tb, (int)sizeof tb, nullptr, nullptr);
 #else
   time_t now = time(nullptr); struct tm lt; localtime_r(&now, &lt); strftime(tb, sizeof tb, "%H:%M", &lt);
 #endif
-  text_tab_set_clock((const uint8_t*)tb, (uint32_t)strlen(tb));
+  return true;
 }
-void Hud::tabSetJson(const std::string& json, bool tabDown) {   // tabDown: Tab is physically down, so a "held:false" the page sends mid-hold (its blur / key-up handlers) is ignored; Tab-up closes it
-  const bool was = (text_tab_state() & 1u) != 0;
-  text_tab_set_json((const uint8_t*)json.data(), (uint32_t)json.size());
-  if (tabDown && was && !(text_tab_state() & 1u)) text_tab_set_held(1);
-}
-void Hud::tabSetHeld(bool held) { text_tab_set_held(held ? 1u : 0u); }
-void Hud::tabClear() { text_tab_clear(); }
 uint32_t Hud::listBytes() const { return m->curBytes; }
 uint32_t Hud::drawCount() const { return (uint32_t)m->draws.size(); }
 
@@ -429,18 +254,7 @@ bool Hud::init(const Context& ctx, VkRenderPass renderPass, const std::string& f
   text_hud_init();
   if (!privateText) { s_textReady = true; s_uiScale = h.uiScale; }
   }
-  // the engine's constant tables and the player's layout (the game's defaults: render-core/text/hud-state.mjs textHudLayout of an untouched hud setting; the hud editor's settings will replace these)
-  { int32_t lows[9]; for (int i = 0; i < 9; ++i) lows[i] = BAR_LOWS[i]; text_hud_set_weapon_table(BAR_COLORS, lows, 9); }
-  { std::string labels; uint32_t lens[6]; for (int i = 0; i < 6; ++i) { lens[i] = (uint32_t)strlen(PU_LABELS[i]); labels += PU_LABELS[i]; } text_hud_set_powerup_table(PU_COLORS, PU_ICONS, 6, (const uint8_t*)labels.data(), lens); }
-  { TextHudLayout& L = h.hudLayout; memset(&L, 0, sizeof L);
-    L.crosshair = 0; L.crosshairSize = 20; L.crosshairThickness = 2; L.crosshairColor = 2583691263u; L.crosshairHidden = 0;
-    L.timerX = L.timerY = -1; L.timerScale = 1; L.timerHidden = 2; L.vitalsX = L.vitalsY = -1; L.vitalsScale = 1; L.vitalsFlags = 16;
-    L.speedBarMax = 1200; L.speedBarWidth = 190; L.speedBarHeight = 3; L.speedFlags = 0; L.speedX = L.speedY = -1; L.speedScale = 1;
-    L.fpsX = L.fpsY = -1; L.fpsScale = 1; L.fpsHidden = 0; L.wbLayout = 0; L.wbFlags = 0; L.wbOnlyOwned = 1; L.wbOnlyWithAmmo = 0; L.wbX = L.wbY = -1; L.wbScale = 1;
-    L.puLayout = 0; L.puFlags = 16; L.puX = L.puY = -1; L.puScale = 1;
-    memcpy(text_hud_layout_addr(), &L, sizeof L); }
-  text_hud_set_oled(0, 0);
-  text_hud_layout_view(0, 1);
+  if (!restart()) return false;
   // ---- the quad registry: hud-quads.table.bin ("HQT1", u32 count, then {u32 id; u16 w, h; u32 filter 0 nearest / 1 linear; char file[32]}); id 0 is the white texel
   FileSource assets; assets.root = assetsDir; std::vector<uint8_t> t;
   if (assets.read("hud-quads.table.bin", t) && t.size() >= 8 && !memcmp(t.data(), "HQT1", 4)) {
@@ -453,6 +267,13 @@ bool Hud::init(const Context& ctx, VkRenderPass renderPass, const std::string& f
   } else logf("HUD quad table not found in %s: icons and crosshair sheets will be missing", assetsDir.c_str());
   h.draws.reserve(privateText ? REPLAY_HUD_QUADS : 8192);
   h.ok = true; logf("HUD ready (ui scale %.2f)", h.uiScale); return true;
+}
+
+bool Hud::restart() {
+  Impl& h = *m; h.events.clear(); h.cur = nullptr; if (!h.privateText) s_over = false;
+  HudOp{CR_HUD_OP_RESET}; h.send(); h.exchange(); const bool ready = (h.answer.flags & CR_HUD_A_READY) != 0;
+  logCoreState(h.privateText ? "replay HUD rules" : "HUD rules", ready, "CR_HUD_LIST", "the core did not answer the HUD reset: no HUD");
+  return ready;
 }
 
 // per list, before the render pass: reset, atlas updates (copies), glyph defs (NATIVE-CLIENT.md 9.8)
@@ -605,132 +426,60 @@ void Hud::Impl::buildVertices(const uint8_t* wire) {
   nVerts = nv;
 }
 
-static void drawHudNumbers(int W, int H, const HudNumbers& n, const std::string& timerStatus) {
-  // the core-produced HUD (text_api.h): the player's layout and this frame's numbers are copied into the engine, which draws timer, vitals, crosshair, speedometer, fps, weapon bar and powerups
+static void numbersBlock(const HudNumbers& n, TextHudFrame& f) {   // the sim's numbers as the engine's block
   static_assert(sizeof(TextHudFrame) == 288, "TextHudFrame");
-  TextHudFrame f; memset(&f, 0, sizeof f); f.health = n.health; f.armor = n.armor; f.ammo = n.ammo;
+  memset(&f, 0, sizeof f); f.health = n.health; f.armor = n.armor; f.ammo = n.ammo;
   for (int i = 0; i < TEXT_HUD_MAX_BAR; ++i) f.barAmmo[i] = n.barAmmo[i];
   for (int i = 0; i < TEXT_HUD_MAX_PU; ++i) { f.puLeft[i] = n.puLeft[i]; f.puIndex[i] = n.puIndex[i]; }
-  f.fbWidth = (uint32_t)W; f.fbHeight = (uint32_t)H; f.timerMs = n.timerMs; f.held = n.held; f.speed = n.speed; f.fps = n.fps; f.barOwned = n.barOwned; f.puRaw = n.puCount; f.puCount = n.puCount;
-  { const bool switching = n.weaponState == 2 || n.weaponState == 3 || n.selected != n.weaponInHand; uint32_t clk = (uint32_t)((uint64_t)Hud::nowMs() & 0x3FFFFFFFu); if (!clk) clk = 1; f.wbClock = clk | (switching ? 0x80000000u : 0u); }   // the weapon bar's autoHide (layout bit 16): the engine hides it 1500 ms after the held weapon changes unless a switch is running
-  memcpy(text_hud_frame_addr(), &f, sizeof f);
-  if (!timerStatus.empty()) text_hud_timer_status((const uint8_t*)timerStatus.data(), (uint32_t)timerStatus.size());   // READY - CROSS THE CYAN LINE, CHECKPOINT 2 / 5 ... (shown when the layout asks for it)
-  text_hud_frame_go();
+  f.timerMs = n.timerMs; f.held = n.held; f.speed = n.speed; f.fps = -1; f.barOwned = n.barOwned; f.puRaw = n.puCount; f.puCount = n.puCount;
 }
+void Hud::Impl::show(VkCommandBuffer cb, const uint8_t* list, uint32_t bytes) { cur = nullptr; if (!bytes || !list) return; cur = list; curBytes = bytes; apply(cb, cur, bytes); }
 
-void Hud::Impl::drawTextField(int W, int H) {   // the open chat box / console, in the current HUD list
-    Impl& h = *this; const uint32_t st = tf::state();
-    const uint32_t boxW = (uint32_t)std::max(200, std::min(h.chatW ? (int)h.chatW : 640, W - 72)), boxH = (uint32_t)std::max(120, std::min(h.chatH ? (int)h.chatH : 440, H - 100));   // the chat box (default 640 x 440, bottom 90 px up) shrinks to fit a small window
-    if (h.conHeight != h.tfCfgH || h.conOpacity != h.tfCfgO || h.conScale != h.tfCfgS || boxW != h.tfCfgBW || boxH != h.tfCfgBH || h.chatFont != h.tfCfgFont || h.chatX != h.tfCfgX || h.chatY != h.tfCfgY) { h.tfCfgX = h.chatX; h.tfCfgY = h.chatY; h.tfCfgFont = h.chatFont; h.tfCfgH = h.conHeight; h.tfCfgO = h.conOpacity; h.tfCfgS = h.conScale; h.tfCfgBW = boxW; h.tfCfgBH = boxH; text_tf_config(h.chatX, h.chatY, boxW, boxH, h.chatFont, h.conHeight, h.conOpacity, h.conScale); }   // on change only
-    if (st & (TF_STATE_CHAT | TF_STATE_TEAM | TF_STATE_CONSOLE)) text_tf_draw((uint32_t)W, (uint32_t)H, nowMs());
-}
-
-void Hud::Impl::drawChatFeed(int W, int H) {   // the fading lines on screen while no box is open
-  Impl& h = *this; const uint32_t st = tf::state();
-    if (!(st & (TF_STATE_CHAT | TF_STATE_TEAM | TF_STATE_CONSOLE)) && !h.chat.empty() && !h.chatHidden) {   // the chat feed: the HUD layout's place and size, by default bottom-left at 36 / 90, the last lines in white / green
-      const float s = 1.f; const float left = h.chatX >= 0 ? std::round((float)(h.chatX * W)) : 36 * s, bottom = h.chatY >= 0 ? std::round((float)(h.chatY * H)) : (float)H - 90 * s; const uint32_t width = h.chatW ? h.chatW : (uint32_t)std::max(60.f, std::min(720.f * s, (float)W - 72.f * s));   // a bit wider than the open chat box (640), so wide tables such as !overalltop wrap the same in both
-      const uint32_t sz = text_size_for_px((uint32_t)(h.chatFont * s + .5f)); const uint8_t* ct = (const uint8_t*)h.chat.data(); const uint32_t cn = (uint32_t)h.chat.size();
-      if (h.chatOled) text_hud_alpha_begin(153);   // hud-editor.js HUD_OLED_ALPHA
-      if (h.chatHistory) {   // +chat held (hud-feed.mjs, ch.history): the same lines in a dark box, as tall as its wrapped lines (at most 440 px), padding 6 x 10, drawn with the same call inside it
-        const float hw = std::max(60.f, std::min(640.f, W / 2.f - 170.f)); text_lv_config(0, 100, 100, sz, 0, 3, 200); const uint32_t lh = text_lv_line_height(0);
-        const float bh = std::min(440.f * s, (float)(text_hud_chat(0, 0, (uint32_t)(hw - 20 * s), 0, sz, 0, ct, cn, 0, 2 | 0x100) & 0xFFFF) * (float)lh + 12 * s);
-        text_hud_rect(3, left, bottom - bh, hw, bh, 0xCC1C150Cu);
-        text_hud_chat(left + 10 * s, bottom - 6 * s, (uint32_t)(hw - 20 * s), (uint32_t)(428 * s), sz, 0xFFFFFFFFu, ct, cn, 0, 2);
-      } else text_hud_chat(left, bottom, width, h.chatH ? h.chatH : (uint32_t)(440 * s), sz, 0xFFFFFFFFu, ct, cn, 0, 2);   // bold (style 2), as the open chat box and the history view draw it
-      if (h.chatOled) text_hud_alpha_end();
-    }
-}
-
-void Hud::prepare(VkCommandBuffer cb, int W, int H, const HudNumbers& n) {
+void Hud::prepare(VkCommandBuffer cb, int W, int H, const HudNumbers& n, CrHudFacts& f) {
   Impl& h = *m; h.cur = nullptr; if (!h.ok) return;
-  W = std::max(1, (int)std::lround((double)W / h.uiScale)); H = std::max(1, (int)std::lround((double)H / h.uiScale));   // the list is laid out in layout pixels (the page's CSS pixels); record() scales it to the framebuffer: Windows display scaling
-  text_frame_begin(tf::state() ? 4096 : 64); text_hud_begin((uint32_t)W, (uint32_t)H);
-  TextHudLayout own;
-  if (n.hideVitals) { memcpy(&own, text_hud_layout_addr(), sizeof own); TextHudLayout L = own; L.vitalsFlags |= 1; L.wbFlags |= 4; memcpy(text_hud_layout_addr(), &L, sizeof L); }   // the engine's hidden bits
-  drawHudNumbers(W, H, n, h.timerStatus);
-  if (n.hideVitals) memcpy(text_hud_layout_addr(), &own, sizeof own);
-  for (const auto& kv : h.liveTpl) {   // the templates, filled with the client's own live data
-    const Element& e = kv.second; char b[32];
-    if (!h.playerHudVisible && (e.element == 5 || e.element == 12)) continue;
-    if (e.element == 6 && !h.liveSlick) { text_hud_el_clear(6); continue; }
-    if (e.element == 5) { snprintf(b, sizeof b, "%.1f\xC2\xB0", h.livePitch); elSet(e, e.flags, b); }
-    else if (e.element == 12) elSet(e, (e.flags & ~63u) | h.liveKeys, e.text);
-    else elSet(e, e.flags, e.text);
-  }
-  if (h.liveLiquid != h.liquidSent) { h.liquidSent = h.liveLiquid; if (h.liveLiquid) { TextRecipeIn in; memset(&in, 0, sizeof in); in.elX = in.elY = -1; in.flags = (uint32_t)h.liveLiquid; text_hud_el_set(19, 19, &in, nullptr, 0); } else text_hud_el_clear(19); }
-  text_hud_el_frame_part((uint32_t)W, (uint32_t)H, nowMs(), 0);   // the elements BELOW the chat box / console; part 1 (map info 16, loading 21, race panel 22 / invite 23) comes after them
-  if (h.playerHudVisible && h.speedoMode >= 1 && h.speedoMode <= 3) text_hud_ql_speedo((uint32_t)W, (uint32_t)H, h.speedoMode, (double)n.speed, h.speedoMax, nowMs());
-  h.pumpLog();
-  if (h.mmView) { h.mm.fbWidth = (uint32_t)W; h.mm.fbHeight = (uint32_t)H; text_hud_minimap_live(&h.mm, h.mmView, h.mmTrail, h.mmGhost); }
-  if (h.cgazOn) { TextCgazState* st = (TextCgazState*)h.cgazState; st->fbWidth = (uint32_t)W; st->fbHeight = (uint32_t)H; text_hud_cgaz(st); }
-  {   // the chat box and the console: the core's text field draws the whole box (chrome, log view, field, close buttons); the fading feed shows while the chat box is closed
-    const uint32_t st = tf::state();
-    chatLineSpacing(h.chatSpacing);   // before the chat box, the feed and the history box
-    h.drawTextField(W, H);
-    h.drawChatFeed(W, H);
-    if (st & TF_STATE_COMPOSING) { float cr[4] = {}; text_tf_caret_rect(cr); tf::setCaret(cr[0] * h.uiScale, cr[1] * h.uiScale, cr[2] * h.uiScale, cr[3] * h.uiScale); }   // framebuffer px, for the IME's candidate window
-  }
-  text_hud_el_frame_part((uint32_t)W, (uint32_t)H, nowMs(), 1);   // above the chat / console
-  {   // Clippy: the page decides when (24 h cooldown, 10 s); the core animates from the ms since he appeared. His rect is kept for click-to-dismiss.
-    std::string txt; double ms; { std::lock_guard<std::mutex> lk(h.hitMu); ms = h.clippyOn ? std::max(0.0, nowMs() - h.clippyMs) : -1; if (h.clippyTextNew) { txt = h.clippyText; h.clippyTextNew = false; } }
-    if (ms >= 0) { text_hud_clippy((uint32_t)W, (uint32_t)H, ms, (const uint8_t*)txt.data(), (uint32_t)txt.size()); float b4[4] = {}; const bool have = text_hud_box(HUD_BOX_CLIPPY, b4) != 0; std::lock_guard<std::mutex> lk(h.hitMu); if (have) memcpy(h.clippyRect, b4, sizeof b4); else memset(h.clippyRect, 0, sizeof b4); }
-    else { std::lock_guard<std::mutex> lk(h.hitMu); memset(h.clippyRect, 0, sizeof h.clippyRect); }
-  }
-  {   // where the clickable elements drew their buttons / links (run flag 512), for hit-testing a click
-    std::lock_guard<std::mutex> lk(h.hitMu);
-    for (int el : {16, 22, 23}) { float rb[6 * 65]; const uint32_t nr = text_hud_el_rects((uint32_t)el, rb, 64); auto it = h.hits.find(el);
-      if (nr == 0 && it == h.hits.end()) continue; auto& eh = h.hits[el]; eh.rects.clear();
-      for (uint32_t i = 0; i < nr; ++i) { const float* r = rb + 6 * (i + 1); if (((uint32_t)r[4]) & 512u) eh.rects.push_back({r[0], r[1], r[2], r[3]}); }
-      if (eh.rects.empty() && eh.links.empty()) h.hits.erase(el); }
-  }
-  tabClockTick(); text_tab_draw((uint32_t)W, (uint32_t)H);   // last: the top layer
-  const uint32_t bytes = text_hud_finish(); if (!bytes) return;
-  h.cur = text_hud_out(); h.curBytes = bytes; h.apply(cb, h.cur, bytes);
+  TextHudFrame block; numbersBlock(n, block);
+  f.nowMs = nowMs(); f.numbers = (uint64_t)(size_t)&block; f.width = (uint32_t)W; f.height = (uint32_t)H; f.uiScale = h.uiScale; f.speed = -1;
+  f.weapon = n.weaponInHand; f.selected = n.selected; f.weaponState = n.weaponState; f.speedometer = h.speedoMode; f.conHeight = h.conHeight; f.conOpacity = h.conOpacity; f.conScale = h.conScale;
+  if (h.chatHistory) f.flags |= CR_HUD_F_CHAT_HISTORY;
+  char clock[64]; const bool minute = tabClock(clock);
+  if (minute) { HudOp(CR_HUD_OP_TAB_CLOCK).str(clock); h.send(); }
+  h.frame(cb, f);
+}
+// Pointer events first (what the player saw is the last frame), then the changes, then the facts.
+void Hud::Impl::frame(VkCommandBuffer cb, const CrHudFacts& f) {
+  bool pointed = false;
+  { std::lock_guard<std::mutex> lk(pointerMu);
+    if (!pointers.empty()) { pointed = true;
+      static std::vector<uint8_t> later; later.swap(events); events.clear();
+      for (const Pointer& p : pointers) { uint8_t b[24]; CoreWriter w = {b, sizeof b, 0, 0}; core_w8(&w, p.kind); core_w8(&w, p.button); core_w8(&w, p.mods); core_w8(&w, 0); core_wfloat(&w, p.x); core_wfloat(&w, p.y); core_wfloat(&w, p.wheel); core_wdouble(&w, p.time); event(CR_POINTER, b, w.pos); }
+      events.insert(events.end(), later.begin(), later.end()); later.clear(); pointers.clear();
+    } }
+  event(CR_HUD_FRAME, (const uint8_t*)&f, sizeof f);
+  exchange();
+  if (!(answer.flags & CR_HUD_A_READY) && !answer.bytes) logCoreState("HUD rules", false, "CR_HUD_FRAME", "no list came back for this frame"); else logCoreState("HUD rules", true, "CR_HUD_LIST", "");
+  if (pointed) tf::afterPointer();   // what the pointer did in the text field: closed, a link, the clipboard
+  if (!privateText) s_over = (answer.flags & CR_HUD_A_OVER) != 0;
+  if (answer.flags & CR_HUD_A_CARET) tf::setCaret(answer.caret[0], answer.caret[1], answer.caret[2], answer.caret[3]);
+  show(cb, (const uint8_t*)(size_t)answer.list, answer.bytes);
 }
 
 void Hud::prepareReplay(VkCommandBuffer cb, int W, int H, ReplaySession& replay, double speed) {
-  Impl& h = *m;
-  h.cur = nullptr;
-  if (!h.ok || replay.viewHeight() == 0) return;
-  const uint32_t viewHeight = replay.viewHeight();   // layout pixels: the replay view sizes the session in them
-  W = std::max(1, (int)std::lround((double)W / h.uiScale)); H = std::max(1, (int)std::lround((double)H / h.uiScale));
-  text_frame_begin(tf::state() ? 4096 : 64);
-  text_hud_begin(W, H);
-  text_hud_frame_go();
-  if (h.speedoMode >= 1 && h.speedoMode <= 3) text_hud_ql_speedo(W, viewHeight, h.speedoMode, speed, h.speedoMax, nowMs());
-  text_hud_el_frame_part(W, viewHeight, nowMs(), 0);
-  text_hud_el_frame_part(W, viewHeight, nowMs(), 1);
+  Impl& h = *m; h.cur = nullptr;
   double t = 0; int flags = 0;
-  if (replay.time(std::chrono::steady_clock::now(), t, flags)) replay.drawBar(t);
-  h.pumpLog();
-  chatLineSpacing(h.chatSpacing);
-  h.drawTextField(W, H);
-  h.drawChatFeed(W, H);
-  const uint32_t bytes = text_hud_finish();
-  if (!bytes) return;
-  h.cur = text_hud_out();
-  h.curBytes = bytes;
-  h.apply(cb, h.cur, bytes);
+  if (!h.ok || replay.viewHeight() == 0 || !replay.time(std::chrono::steady_clock::now(), t, flags)) return;
+  if (const std::string* info = replay.newInfo()) { HudOp(CR_HUD_OP_REPLAY_INFO).str(*info); h.send(); }
+  CrHudFacts f{}; f.nowMs = nowMs(); f.width = (uint32_t)W; f.height = (uint32_t)H; f.uiScale = h.uiScale; f.followed = -1; f.speed = speed; f.speedometer = h.speedoMode;
+  f.conHeight = h.conHeight; f.conOpacity = h.conOpacity; f.conScale = h.conScale; f.flags = CR_HUD_F_REPLAY | (h.chatHistory ? CR_HUD_F_CHAT_HISTORY : 0);
+  const ReplayClock& clock = replay.pageClock();
+  f.viewHeight = replay.viewHeight(); f.replayFlags = clock.flags | (clock.playing ? uint32_t(TEXT_REPLAY_F_PLAYING) : 0u); f.replayTime = t; f.replayDuration = replay.info().duration; f.replaySpeed = clock.speed;
+  h.frame(cb, f);
 }
 
 void Hud::prepareLoading(VkCommandBuffer cb, int W, int H, const std::string& text, double fraction) {
   Impl& h = *m; h.cur = nullptr; if (!h.ok) return;
-  W = std::max(1, (int)std::lround((double)W / h.uiScale)); H = std::max(1, (int)std::lround((double)H / h.uiScale));
-  text_frame_begin(tf::state() ? 4096 : 64); text_hud_begin((uint32_t)W, (uint32_t)H);
   setLoading(text, fraction);
-  text_hud_el_frame_part((uint32_t)W, (uint32_t)H, nowMs(), 1);
-  const uint32_t bytes = text_hud_finish(); if (!bytes) return;
-  h.cur = text_hud_out(); h.curBytes = bytes; h.apply(cb, h.cur, bytes);
+  CrHudFacts f{}; f.nowMs = nowMs(); f.width = (uint32_t)W; f.height = (uint32_t)H; f.uiScale = h.uiScale; f.followed = -1; f.flags = CR_HUD_F_LOADING; f.speed = -1; h.frame(cb, f);
 }
-void Hud::setLoading(const std::string& text, double fraction) {
-  TextRecipeIn in{};
-  in.elX = in.elY = -1;
-  in.flags = fraction >= 0 ? 1u : 0u;
-  in.num = fraction >= 0 ? fraction : 0;
-  in.textLen = (uint32_t)text.size();
-  text_hud_el_set(21, 21, &in, (const uint8_t*)text.data(), 0);
-}
-void Hud::endLoading() { text_hud_el_clear(21); }
 
 void Hud::record(VkCommandBuffer cb, int W, int H) {
   Impl& h = *m; if (!h.ok || !h.cur) return; const hud::Header* hd = (const hud::Header*)h.cur;

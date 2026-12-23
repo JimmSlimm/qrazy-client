@@ -1,7 +1,8 @@
 'use strict';
 // Writes nc_core_table.gen.cpp: for every C function the contract headers declare, a pointer filled from the loaded core library plus a forwarding function of the same name,
 // so the rest of the client calls the core as if it were linked in. Both platforms bind them from the selected library. The headers stay the only description of the contract.
-// Usage: node src/nativeclient/gen-core-table.cjs <interface dir>        (writes next to this script; the same command with --check only compares)
+// Usage: node src/nativeclient/gen-core-table.cjs <interface dir>        (writes next to this script, and frozen-client.json into the interface dir; the same command with --check only compares)
+// Give it qlrace2's interface dir, then run sync-interface.cjs: the core's tests read frozen-client.json there.
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -32,16 +33,13 @@ function generate(dir) {
   for (const h of HEADERS) fns.push(...declarations(fs.readFileSync(path.join(dir, h), 'utf8')));
   // text_*_ptr return 32-bit wasm heap offsets; the native library leaves them out on purpose (text_api.h: use the text_*_addr twins), so they are not part of what a native client binds.
   fns.splice(0, fns.length, ...fns.filter((f) => !/^text_\w*_ptr$/.test(f.name)));
-  // Additive capabilities are bound as groups by nc_coreload.
-  fns.splice(0, fns.length, ...fns.filter((f) => f.name !== 'qc_ses_match' && f.name !== 'qc_ses_hud' && f.name !== 'qc_ses_hud_keys' && !f.name.startsWith('qc_ses_net_')));
-  // Replay exports are probed together by nc_coreload, including on interface 14.
-  fns.splice(0, fns.length, ...fns.filter((f) => !/^(qc_rp_|qc_route_|text_hud_replay(_|$)|text_hud_route(_|$)|qc_start_speed$)/.test(f.name)));
-  // These interface-12 additions are optional in older cores. The client does
-  // not call the weapon selectors; race flags are resolved in nc_coreload.
-  fns.splice(0, fns.length, ...fns.filter((f) => !['qc_sim_set_weapon_physics', 'qc_dry_weapon_physics', 'qc_ses_race_flags',
-    'rc_set_physics_mode', 'rc_set_physics_visible', 'rc_minimap_live_scratch', 'text_chat_line_spacing', 'rc_viewgun_look', 'rc_batch_sprite', 'rc_relief_v1', 'rc_relief_live_v1'].includes(f.name)));
-  // The split (INPUT / OWNER / VIEW) is required of the live core only: old replay cores are bound without it.
-  const isSplit = (f) => /^qc_(split|in|own|view|cmd)_/.test(f.name) && !/^qc_view_(movers|items)$/.test(f.name);
+  // Only what this client calls is required, so a core may drop or add anything else without a new interface version.
+  const declared = new Set(fns.map((f) => f.name)), used = usedNames(), all = [...declared, ...RECORD_ENTRY].filter((n) => used.has(n)).sort();
+  // Called on a replay's private copy through nc_coreload's own pointers: required, not forwarded.
+  const bound = all.filter((n) => RECORD_ENTRY.includes(n) || /^(qc_rp_|text_hud_replay_)/.test(n));
+  fns.splice(0, fns.length, ...fns.filter((f) => used.has(f.name) && !bound.includes(f.name)));
+  // Always the live core, also while a replay's copy is active on the calling thread: the split (INPUT / OWNER / VIEW), the match and the network.
+  const isSplit = (f) => /^qc_(split|in|own|view|cmd)_/.test(f.name) && !/^qc_view_(movers|items)$/.test(f.name) || /^qc_ses_(match|hud|hud_keys|race_flags|net_in)$/.test(f.name);
   const split = fns.filter(isSplit);
   fns.splice(0, fns.length, ...fns.filter((f) => !isSplit(f)));
   const seen = new Set();
@@ -57,33 +55,56 @@ function generate(dir) {
   o += '  };\n  CoreDispatch next;\n  next.functions.reserve(sizeof names / sizeof *names);\n';
   o += '  for (const char* name : names) {\n#if defined(_WIN32)\n    auto symbol = reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(library), name));\n#else\n    auto symbol = dlsym(library, name);\n#endif\n    if (!symbol) { missing = name; return false; }\n    next.functions.push_back(symbol);\n  }\n  out.functions.swap(next.functions);\n  out.module = library;\n  return true;\n}\n\n';
   o += 'bool bindCoreTable(void* library, std::string& missing, bool bind) {\n  static const char* const splitNames[] = {\n';
-  for (const f of split) o += `    "${f.name}",\n`;
+  for (const n of [...split.map((f) => f.name), ...bound]) o += `    "${n}",\n`;
   o += '  };\n  void* found[sizeof splitNames / sizeof *splitNames];\n  int n = 0;\n';
   o += '  for (const char* name : splitNames) {\n#if defined(_WIN32)\n    found[n] = reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(library), name));\n#else\n    found[n] = dlsym(library, name);\n#endif\n    if (!found[n++]) { missing = name; return false; }\n  }\n';
-  o += '  CoreDispatch probe;\n  if (!loadCoreDispatch(library, missing, bind ? live : probe)) return false;\n  if (bind) for (int i = 0; i < n; ++i) splitLive[i] = found[i];\n  return true;\n}\n}  // namespace nc\n\nextern "C" {\n';
+  o += '  CoreDispatch probe;\n  if (!loadCoreDispatch(library, missing, bind ? live : probe)) return false;\n  if (bind) for (int i = 0; i < ' + split.length + '; ++i) splitLive[i] = found[i];\n  return true;\n}\n}  // namespace nc\n\nextern "C" {\n';
   for (const [i, f] of fns.entries()) o += `${f.ret} ${f.name}(${f.params}) { return reinterpret_cast<decltype(&${f.name})>(nc::currentCoreDispatch().functions[${i}])(${f.names.join(', ')}); }\n`;
   for (const [i, f] of split.entries()) o += `${f.ret} ${f.name}(${f.params}) { return reinterpret_cast<decltype(&${f.name})>(nc::splitLive[${i}])(${f.names.join(', ')}); }\n`;
   o += '}  // extern "C"\n';
-  return { text: o, count: fns.length };
+  return { text: o, count: all.length, needs: JSON.stringify({ comment: 'GENERATED by qrazy-client/src/nativeclient/gen-core-table.cjs: what the released native client calls and the record types it runs. A core must keep every function; a record type not listed needs crClientVersion().', functions: all, records: announcedRecords() }, null, 1) + '\n' };
+}
+
+const RECORD_ENTRY = ['core_frame', 'core_capabilities'];   // interface/core_records.h
+// The record types the client announces (nc_coreload.cpp announceRecords, nc_gpuexec.cpp kExecTypes), all at version 1.
+function announcedRecords() {
+  const block = (file, re) => { const m = re.exec(fs.readFileSync(path.join(__dirname, file), 'utf8')); if (!m) throw new Error('no record list in ' + file); return m[0].replace(/\/\/[^\n]*/g, ''); };
+  const text = block('nc_gpuexec.cpp', /kExecTypes\[\][\s\S]*?\};/) + block('nc_coreload.cpp', /static void announceRecords\([^;{]*\) \{[\s\S]*?gpuExecutorCaps/);
+  return [...new Set(text.match(/\bCR_[A-Z_]+\b/g))].sort();
+}
+// Every core function named in the client's own sources (comments left out).
+function usedNames() {
+  const names = new Set();
+  const read = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory()) { if (!/^(interface|build.*|dist|node_modules)$/.test(entry.name)) read(file); continue; }
+      if (!/\.(cpp|h|inl|mm)$/.test(entry.name) || /\.gen\.cpp$/.test(entry.name)) continue;
+      const source = fs.readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+      for (const [name] of source.matchAll(/\b(?:qc|rc|text|core)_\w+/g)) names.add(name);
+    }
+  };
+  read(__dirname); read(path.join(__dirname, '..', 'sdlcef'));
+  return names;
 }
 
 if (require.main === module) {
   const args = process.argv.slice(2), check = args.includes('--check'), dir = args.find((a) => !a.startsWith('--'));
   if (!dir) { console.error('usage: node src/nativeclient/gen-core-table.cjs <interface dir> [--check]'); process.exit(2); }
-  const target = path.join(__dirname, 'nc_core_table.gen.cpp');
+  const target = path.join(__dirname, 'nc_core_table.gen.cpp'), needsFile = path.join(dir, 'frozen-client.json');
   try {
-    const { text, count } = generate(dir);
+    const { text, count, needs } = generate(dir);
     if (check) {
       const app = fs.readFileSync(path.join(__dirname, 'nc_app.cpp'), 'utf8');
       if (!/\brc_pickup_visual\s*\(/.test(app) || !/\brc_view_weapon_visual\s*\(/.test(app) ||
           /\b(?:kModels|kGuns)\b|"ammo_"|"(?:assets\/models\/)?[^"\n]+\.v\d+\.glb"/.test(app)) {
         throw new Error('Native pickup and view-weapon visuals must come from the core and resolve files through the model manifest');
       }
-      const same = fs.existsSync(target) && fs.readFileSync(target, 'utf8') === text;
+      const same = fs.existsSync(target) && fs.readFileSync(target, 'utf8') === text && fs.existsSync(needsFile) && fs.readFileSync(needsFile, 'utf8') === needs;
       console.log(same ? `up to date (${count} functions)` : 'OUT OF DATE: run the generator');
       process.exit(same ? 0 : 1);
     }
-    fs.writeFileSync(target, text); console.log(`${count} functions -> ${target}`);
+    fs.writeFileSync(target, text); fs.writeFileSync(needsFile, needs); console.log(`${count} functions -> ${target}`);
   } catch (e) { console.error(e.message); process.exit(1); }
 }
 module.exports = { generate };

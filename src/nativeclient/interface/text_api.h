@@ -73,7 +73,7 @@ typedef struct TextHudState {
   uint32_t sizeVitalsBase, sizeTimerBase;   /* pixel size at scale 1 (22 and 44 in the CSS defaults) */
   uint32_t healthColor, armorColor, ammoColor, ammoIcon;   /* RGBA8 tint of each icon and number (0 = the default colour); the ammo icon index (the held weapon's, hud_icons.hpp order) */
 } TextHudState;
-void text_hud_timer_status(const uint8_t* utf8, uint32_t len);   /* the timer's status line (READY, CHECKPOINT 2 / 5...) for the next text_hud_produce; drawn only with timerHidden bit 1; ASCII / UTF-8, cut at 47 bytes */
+void text_hud_timer_status(const uint8_t* utf8, uint32_t len);   /* the timer's status line (READY, CHECKPOINT 2 / 5...) for the next text_hud_produce; drawn only with timerHidden bit 1; ASCII / UTF-8, cut at 127 bytes */
 uint32_t text_hud_produce(const TextHudState* state);          /* adds the elements to the list being built (between text_hud_begin and text_hud_finish); returns 1 if a glyph was over budget */
 
 /* more producers. Same layout rules as TextHudState: x, y = element centre as a fraction of the framebuffer, negative = the CSS default position. */
@@ -165,7 +165,7 @@ int text_add_style_font(uint32_t style, const uint8_t* data, uint32_t len);   /*
 
 /* Generic styled text block (every HUD element that is just text: records, jump speeds, start speed, checkpoint split, pickup message, notices, clock...). Rows of runs; a run has its own size / colour / weight / letter-spacing and the
    runs of a row share a baseline; rows are stacked (rowGap) and aligned (rowAlign 0 left, 1 centre, 2 right) inside a box (padX / padY / minWidth, bg, 1 px border). The box sits with its (hAlign, vAlign) point at (x, y) in pixels,
-   or, with flags & 1, is centred on (x, y) (the HUD editor's placement). Everything scales with `scale`. runs[i].offset / len index `utf8`. At most 64 runs (a run is cut at 47 bytes) in 16 rows. */
+   or, with flags & 1, is centred on (x, y) (the HUD editor's placement). Everything scales with `scale`. runs[i].offset / len index `utf8`. At most 64 runs (a letter-spaced or tabular run is cut at 255 bytes) in 16 rows. */
 typedef struct TextRun { uint32_t offset, len, px, rgba, flags /* 1 bold, 2 no shadow, 4 starts a new row, 8 per character (tabular digits), 16 a colour square of px, 32 an icon (index in offset, px wide), 64 monospace face, 128 black face, 256 the analog clock face (px wide; hour / minute / second hand angles in degrees in track / padX / padY, second < 0: no seconds hand) */; float track /* letter-spacing px */, gap /* px before the run, not the first of a row */; uint32_t bg /* background box behind the run (alpha 0: none), grown by padX px each side and padY px above and below */; float padX, padY; float lineH /* line height px (0: the face's own); the text is centred in it */; } TextRun;
 typedef struct TextRowsBlock { uint32_t fbWidth, fbHeight, layer, hAlign, vAlign, rowAlign, flags /* 1 centre on x, y; 2 the border is only the top and bottom line */, runCount; float x, y, scale, rowGap, padX, padY, minWidth; uint32_t bg, border; } TextRowsBlock;
 uint32_t text_hud_rows(const TextRowsBlock* block, const TextRun* runs, const uint8_t* utf8);   /* 1 = a glyph was over budget */

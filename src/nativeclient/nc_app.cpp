@@ -30,6 +30,7 @@
 #include "nc_match.h"
 #include "nc_match_hud.h"
 #include "nc_coreload.h"
+#include "nc_gpuexec.h"
 #include "render_core.h"
 #include "frame_packet.hpp"
 #include "nc_json.h"
@@ -174,7 +175,7 @@ static std::array<std::string, 256> g_deferredTextJs;
 static nc::RunSender g_runs; static bool g_watchPaused = false;
 // The settings live in the core (qc_ses_settings): the page's settings message goes to it whole; the client reads what it draws and plays from g_set. Both outlive a match.
 static const QcSettings* g_set = nullptr; static bool g_settingsOk = false;
-static double g_ownShadow[2] = {0, 0}, g_speedoMax = 1200;   // page-only values (host.ownShadow: the accessory scale x, z of the own shadow, 0 0 = none; host.hud.speedBarMax)
+static double g_ownShadow[2] = {0, 0};   // page-only values (host.ownShadow: the accessory scale x, z of the own shadow, 0 0 = none)
 static bool coreSettings(const std::string& json) {   // render thread, on a change only; n = 0: all defaults and the default binds
   const int applied = json.size() > 0x7fffffff ? -1 : qc_ses_settings(json.empty() ? nullptr : json.data(), (int)json.size());
   if (applied == QC_E_FULL) { g_settingsDirty = true; return false; }   // the split core's command ring is full: the next frame tries again
@@ -220,23 +221,22 @@ bool appCaretRect(float out[4]) { nc::tf::caretRect(out); return out[3] > 0; }
 bool appTyping() { return g_input.typing.load(); }
 bool appCursor() { return g_input.mouseFree(); }   // the mouse is free: arrow cursor, no capture (typing implies it)
 static nc::Hud* g_hudPtr = nullptr;
-int appClickElement(int px, int py, int* element, int* index, char* url, int cap) {   // a click on a clickable element (map info 16, race panel 22, race invite 23): 0 nothing, 1 forward to the page (element, index), 2 open url
-  if (g_hudPtr && g_hudPtr->hitClippy(px, py)) { *element = 41; *index = 0; return 1; }   // Clippy (HUD_BOX_CLIPPY): the page may dismiss him (qrazyNativeClick element 41)
-  nc::Hud::Click c; if (!g_hudPtr || !g_hudPtr->hitClickable(px, py, &c)) return 0;
-  *element = c.element; *index = c.index; if (c.url.empty()) return 1; snprintf(url, (size_t)cap, "%s", c.url.c_str()); return 2;
+// The free mouse on the HUD (kind: CR_POINTER_*), from any thread: the core gets it with the next frame and says what it hit. 1 = the pointer is on something clickable, so a press is not the game's.
+int appPointer(int kind, int button, double px, double py, unsigned mods, double notches) {
+  if (!g_hudPtr) return 0;
+  if (kind != CR_POINTER_UP && kind != CR_POINTER_LEAVE && !g_input.mouseFree()) return 0;   // the game has the mouse
+  g_hudPtr->pointer(kind, button, px, py, mods, notches); return nc::Hud::pointerOver() ? 1 : 0;
 }
-void appLogMouse(int kind, int px, int py, bool shift) { if (g_hudPtr) g_hudPtr->logMouse(kind, px, py, shift); }   // the open chat box / console: down 0, move 1, up 2
-void appLogWheel(double notches, int px, int py) { if (g_hudPtr) g_hudPtr->logWheel(notches, px, py); }   // px / py: where the pointer is (the log scrolls only under it)
 
 // ---- the platform: window, event pump, size. Windows: Win32 window or the CEF host's HWND with a message-only window for raw input. Linux: an SDL3 (Wayland) window, or the host's SDL_Window with its events forwarded.
 #if defined(NC_WINDOWS)
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
-  if (g_input.typing.load()) {   // the pointer on the open chat box / console (the log view): selection, wheel
-    const int x = (short)LOWORD(l), y = (short)HIWORD(l); const bool shift = (w & MK_SHIFT) != 0;
-    if (m == WM_LBUTTONDOWN) { SetCapture(h); appLogMouse(0, x, y, shift); return 0; }
-    if (m == WM_MOUSEMOVE && GetCapture() == h) { appLogMouse(1, x, y, shift); return 0; }
-    if (m == WM_LBUTTONUP && GetCapture() == h) { ReleaseCapture(); appLogMouse(2, x, y, shift); return 0; }
-    if (m == WM_MOUSEWHEEL) { POINT at = {x, y}; ScreenToClient(h, &at); appLogWheel(GET_WHEEL_DELTA_WPARAM(w) / 120.0, at.x, at.y); return 0; }
+  if (g_input.mouseFree() && ((m >= WM_MOUSEFIRST && m <= WM_MOUSELAST) || m == WM_KILLFOCUS)) {   // the pointer on the HUD
+    const int k = m == WM_KILLFOCUS ? CR_POINTER_LEAVE : m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN || m == WM_MBUTTONDOWN ? CR_POINTER_DOWN : m == WM_LBUTTONUP || m == WM_RBUTTONUP || m == WM_MBUTTONUP ? CR_POINTER_UP : m == WM_MOUSEMOVE ? CR_POINTER_MOVE : m == WM_MOUSEWHEEL ? CR_POINTER_WHEEL : -1;
+    POINT at = {(short)LOWORD(l), (short)HIWORD(l)}; if (m == WM_MOUSEWHEEL) ScreenToClient(h, &at);
+    const int over = k < 0 ? 0 : appPointer(k, m == WM_RBUTTONDOWN || m == WM_RBUTTONUP ? 1 : m == WM_MBUTTONDOWN || m == WM_MBUTTONUP ? 2 : 0, at.x, at.y, (w & MK_SHIFT ? 1u : 0u) | (w & MK_CONTROL ? 2u : 0u), m == WM_MOUSEWHEEL ? GET_WHEEL_DELTA_WPARAM(w) / 120.0 : 0);
+    if (m == WM_LBUTTONDOWN) SetCapture(h); else if (m == WM_LBUTTONUP && GetCapture() == h) ReleaseCapture();
+    if (m != WM_KILLFOCUS && (g_input.typing.load() || (over > 0 && k == CR_POINTER_DOWN))) return 0;
   }
   if (m == WM_CHAR) { appTextUnit((unsigned)w); return 0; }   // standalone: the window's own text input (the embedded host's native view does the same, and the IME)
   if (g_input.handle(m)) return 0;
@@ -280,7 +280,6 @@ static std::atomic<int> g_hostInside{0};
 #if !defined(NC_WINDOWS)
 static nc::WaylandInput g_wayland;   // embedded: the INPUT thread; absent only if the compositor lacks a protocol
 static std::atomic<float> g_hostDensity{1.f};
-static std::atomic<bool> g_overElement{false};   // the pointer is on a clickable HUD element: tested on the host thread, as before
 // The INPUT thread: what the host's main thread would have kept from the game, kept here too.
 static void waylandEvent(const SDL_Event& e) {
   static bool alt[2] = {false, false};
@@ -292,7 +291,7 @@ static void waylandEvent(const SDL_Event& e) {
   }
   if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) alt[0] = alt[1] = false;
   if (!g_wayland.running()) return;   // still inside start(): the host thread forwards these
-  if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT && !g_input.captured() && g_overElement.load()) return;   // a click on the element, not the game
+  if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT && !g_input.captured() && nc::Hud::pointerOver()) return;   // a click on the element, not the game
   g_input.onSdlEvent(e);
 }
 #endif
@@ -306,13 +305,6 @@ void appInputService() {
   g_hostInside.fetch_sub(1);
 }
 void appOnSdlEvent(const SDL_Event& e) {
-#if !defined(NC_WINDOWS)
-  if (g_wayland.running() && e.type == SDL_EVENT_MOUSE_MOTION && !g_input.captured()) {
-    const float density = g_hostDensity.load();
-    int element = 0, index = 0; char url[1024] = {};
-    g_overElement = appClickElement(int(e.motion.x * density), int(e.motion.y * density), &element, &index, url, sizeof url) != 0;
-  }
-#endif
   switch (e.type) {
     case SDL_EVENT_TEXT_INPUT: if (e.text.text) nc::tf::queueCommit(e.text.text); break;   // the toolkit's text input (needs SDL_StartTextInput while a box is open: appTextInputWanted)
     case SDL_EVENT_TEXT_EDITING: if (e.edit.text) { const std::string t = e.edit.text; uint32_t from = 0, to = 0; if (e.edit.start >= 0) { size_t i = 0; int32_t cp = 0; while (i < t.size() && cp < e.edit.start) { ++i; while (i < t.size() && ((unsigned char)t[i] & 0xC0) == 0x80) ++i; ++cp; } from = to = (uint32_t)i; } nc::tf::queuePreedit(t, from, to, 0, 0); } break;
@@ -383,14 +375,19 @@ static void saveRecording() {
   fclose(file);
   nc::logf("recording saved");
 }
-static void platPointer(const SDL_Event& e) {   // the pointer on the open chat box / console (the log view): selection, wheel
-  if (!g_input.typing.load() || !g_platWin) return; const float d = SDL_GetWindowPixelDensity(g_platWin); const bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+int appPointerEvent(SDL_Window* window, const SDL_Event& e) {   // an SDL mouse event for the HUD (appPointer); the window lost the pointer or the focus: a drag ends
+  int kind = -1, button = 0; double x = 0, y = 0, notches = 0;
   switch (e.type) {
-    case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP: if (e.button.button == SDL_BUTTON_LEFT) appLogMouse(e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? 0 : 2, (int)(e.button.x * d), (int)(e.button.y * d), shift); break;
-    case SDL_EVENT_MOUSE_MOTION: if (e.motion.state & SDL_BUTTON_LMASK) appLogMouse(1, (int)(e.motion.x * d), (int)(e.motion.y * d), shift); break;
-    case SDL_EVENT_MOUSE_WHEEL: appLogWheel(e.wheel.y, (int)(e.wheel.mouse_x * d), (int)(e.wheel.mouse_y * d)); break;
-    default: break;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP:
+      kind = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? CR_POINTER_DOWN : CR_POINTER_UP; x = e.button.x; y = e.button.y;
+      button = e.button.button == SDL_BUTTON_LEFT ? 0 : e.button.button == SDL_BUTTON_RIGHT ? 1 : e.button.button == SDL_BUTTON_MIDDLE ? 2 : 3; break;
+    case SDL_EVENT_MOUSE_MOTION: kind = CR_POINTER_MOVE; x = e.motion.x; y = e.motion.y; break;
+    case SDL_EVENT_MOUSE_WHEEL: kind = CR_POINTER_WHEEL; x = e.wheel.mouse_x; y = e.wheel.mouse_y; notches = e.wheel.y; break;
+    case SDL_EVENT_WINDOW_MOUSE_LEAVE: case SDL_EVENT_WINDOW_FOCUS_LOST: kind = CR_POINTER_LEAVE; break;
+    default: return 0;
   }
+  const double d = SDL_GetWindowPixelDensity(window); const SDL_Keymod held = SDL_GetModState();
+  return appPointer(kind, button, x * d, y * d, (held & SDL_KMOD_SHIFT ? 1u : 0u) | (held & SDL_KMOD_CTRL ? 2u : 0u) | (held & SDL_KMOD_ALT ? 4u : 0u), notches);
 }
 static Plat platCreate(NativeWindow host, bool windowed, int w, int h) {
   Plat p; if (host) { p.win = g_platWin = host; return p; }
@@ -421,8 +418,7 @@ static void platPump(NativeWindow host) {
     }
     // Text-field keys may have been lost. The game's keys come from the input thread and are not affected, without it they are.
     if (overflow) { nc::logf("host event queue overflow"); g_input.releaseAllKeys(); }
-    for (const SDL_Event& e : q) {   // the render side only needs the pointer
-      platPointer(e);
+    for (const SDL_Event& e : q) {   // (the host's thread has already handed the pointer to the HUD)
       if (g_wayland.running() && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP)) g_input.hostKey(e);
       if (traceHitches && g_input.captureWanted()) hitchMouse(e);
     }
@@ -431,7 +427,7 @@ static void platPump(NativeWindow host) {
   SDL_Event e; while (SDL_PollEvent(&e)) {
     if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) g_quit = true;
     else if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED && optSim) (!optHidden && (g_input.setCapture(!g_input.mouseFree()), true));
-    else { platPointer(e); g_input.onSdlEvent(e); }
+    else { appPointerEvent(g_platWin, e); g_input.onSdlEvent(e); }
   }
   g_input.service();   // standalone Linux: this thread is also INPUT
   if (g_input.quitRequested) g_quit = true;
@@ -605,8 +601,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     else if (is("--shot")) optShot = argv[++i]; else if (is("--shotframe")) optShotFrame = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--orbit")) optOrbit = true; else if (!strcmp(argv[i], "--sim")) optSim = true; else if (!strcmp(argv[i], "--pql")) optPql = true; else if (!strcmp(argv[i], "--wmode") && i + 1 < argc) optWeaponS = argv[++i][0] == 's'; else if (!strcmp(argv[i], "--hook")) optHook = true;
   }
-  const bool networkMatch = optSim && nc::coreNet() && (host ? netFeed : !optHub.empty());
-  const bool sharedMatch = optSim && (pageHudFeed || (!host && networkMatch)) && nc::coreHasMatchHud();
+  const bool networkMatch = optSim && (host ? netFeed : !optHub.empty());
+  const bool sharedMatch = optSim && (pageHudFeed || (!host && networkMatch));
   auto& hub = nc::appHub();
   struct EndNetworkMap {
     nc::Hub& hub;
@@ -619,6 +615,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   };
   QcHudFrame sessionHud{};
   nc::MatchHudFeed matchFeed;
+  matchFeed.begin();
   nc::MatchChat matchChat;
   const auto setLoading = [](bool on, double fraction, std::string_view text = {}) {
     if (text.size() > 255) {
@@ -692,6 +689,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   VkRenderPass rp = nc::makeScreenRenderPass(c, VK_FORMAT_B8G8R8A8_UNORM, nc::ScreenPass::Scene);
   const VkRenderPass postPass = nc::makeScreenRenderPass(c, VK_FORMAT_B8G8R8A8_UNORM, nc::ScreenPass::Post);
   nc::buildSwapchain(c, sc, g_w, g_h, pm, rp);
+  nc::GpuExecutor gpuExec; gpuExec.init(c); gpuExec.setScreenPass(postPass);   // the generic executor: runs only what the core sends as CR_GPU_* records
   StopMatch stopMatch{optSim};
   nc::Split split;   // declared after stopMatch: the split ends before the match stops
   // ---- anti-aliasing (the "antialias" setting): the scene is drawn multisampled and resolved into the image it would otherwise be drawn into; the HUD follows in a single-sample pass
@@ -704,14 +702,15 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   // ---- the map (optional: without --root the loop just clears)
   nc::PostPass regularPost, aoPost, aoMsPost; aoMsPost.msDepth = true; aoMsPost.resolvedDepth = c.depthResolve; uint32_t pathRevision = 0;
   struct SceneTarget { VkFramebuffer fb; int rw, rh; bool usePost, useAa; nc::PostPass* post; };
-  // r_renderScale / r_gamma / r_contrast / antialias / image strength / ambient occlusion: where the scene is drawn (inPass: the HUD goes in the scene's own pass)
+  // This frame's raw post settings and depth image for the core's post passes: set by beginScene, sent by the executor's frame() after it, run by its post()
+  nc::GpuExecutor::PostInput postNow; nc::GpuExecutor::SceneImage postDepth;
+  // r_renderScale / r_gamma / r_contrast / antialias / ambient occlusion: where the scene is drawn (inPass: the HUD goes in the scene's own pass)
   const auto beginScene = [&](nc::World* scene, const QcSettings& s, uint32_t idx) {
     frameOcclusion=scene?qrazyOcclusion.load():0;
     const bool wantAa = s.antialias != 0;
     const bool msOcclusion = frameOcclusion && wantAa && aaSamples != VK_SAMPLE_COUNT_1_BIT;
     auto& post=msOcclusion?aoMsPost:frameOcclusion?aoPost:regularPost;
-    post.highAo = frameOcclusion && scene->highGraphics();
-    const bool usePost = scene && (frameOcclusion || qrazyImageStrength.load() != 0 || s.renderScale != 1 || s.gamma != 1 || s.contrast != 1);
+    const bool usePost = scene && (frameOcclusion || s.renderScale != 1 || s.gamma != 1 || s.contrast != 1);
     int rw = sc.w, rh = sc.h;
     if (usePost) {
       const double k = std::clamp(s.renderScale, 0.1, 2.0); const int cap = (int)c.props.limits.maxImageDimension2D;
@@ -723,9 +722,20 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     if (scene) {   // rebuilt only when the setting, the size or the image resolved into changes
       const VkRenderPass scenePass = msOcclusion ? aaAoScenePass : aaScenePass;
       aa.update(c, scenePass, samples, rw, rh, usePost ? &post.color.view : sc.views.data(), usePost ? 1 : sc.views.size(), usePost ? (uint64_t(msOcclusion ? 2 : 1) << 32) | post.generation : sc.generation, msOcclusion);
-      if (msOcclusion) post.bindDepth(c, post.resolvedDepth ? aa.depthResolve : aa.depth, aa.generation);
       scene->setSceneSamples(scenePass, samples);
       if (aaLogged != (wantAa ? 1 : 0)) { aaLogged = wantAa ? 1 : 0; nc::logf("anti-aliasing: %s, %d sample(s)%s", wantAa ? "on" : "off", (int)samples, wantAa && !useAa ? " (this GPU has no multisampling)" : ""); }
+    }
+    postNow = nc::GpuExecutor::PostInput(); postDepth = nc::GpuExecutor::SceneImage();
+    if (usePost) {
+      postNow.on = true; postNow.w = (uint16_t)std::min(rw, 65535); postNow.h = (uint16_t)std::min(rh, 65535); postNow.gamma = (float)s.gamma; postNow.contrast = (float)s.contrast;
+      postNow.ao = (uint8_t)std::clamp(frameOcclusion, 0, 255); postNow.high = frameOcclusion && scene->highGraphics() ? 1 : 0;
+      postNow.depth = msOcclusion ? (post.resolvedDepth ? 2 : 1) : 0;
+      if (frameOcclusion) {
+        const nc::Image& d = msOcclusion ? (post.resolvedDepth ? aa.depthResolve : aa.depth) : post.depth;
+        postDepth.img = d.img; postDepth.view = d.view; postDepth.format = VK_FORMAT_D32_SFLOAT; postDepth.w = rw; postDepth.h = rh;
+        postDepth.samples = (uint8_t)(msOcclusion && !post.resolvedDepth ? samples : 1);
+        postDepth.now = postDepth.home = postNow.depth == 2 ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+      }
     }
     return SceneTarget{useAa ? aa.fbs[usePost ? 0 : idx] : usePost ? post.fb : sc.fbs[idx], rw, rh, usePost, useAa, &post};
   };
@@ -758,8 +768,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   if (haveHud) g_hudPtr = &hud;
   struct HudPtrReset { ~HudPtrReset() { g_hudPtr = nullptr; } } hudPtrReset;   // declared after hud: gone before it
   if (haveHud) { nc::tf::reset(); hud.tabClear(); } g_input.textState = 0; g_input.textHint = false; g_input.textKeys = haveHud;
-  if (haveHud) g_input.textKey = [](uint32_t k, uint32_t mods, bool down, uint32_t id) {   // every key while the core's text field is open, and the console key always (Input::keyScan)
-    const uint32_t before = nc::tf::state(); const uint32_t r = nc::tf::key(k, mods, down, id); textSync(before); return r; };
+  if (haveHud) g_input.textFact = [](int scan, bool down, bool repeat, uint8_t use) { const uint32_t before = nc::tf::state(); const uint32_t did = g_input.keyFact(scan, down, repeat, use); textSync(before); return did; };
   VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO}; cai.commandPool = c.pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
   VkCommandBuffer cb; NC_CK(vkAllocateCommandBuffers(c.dev, &cai, &cb));
   VkQueryPool qpool = VK_NULL_HANDLE; if (optBench) { VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = 4; NC_CK(vkCreateQueryPool(c.dev, &qi, nullptr, &qpool)); }
@@ -779,7 +788,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     vkResetCommandBuffer(cb, 0); VkCommandBufferBeginInfo bi2 = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; vkBeginCommandBuffer(cb, &bi2);
     if (sharedMatch) {
       setLoading(true, fraction, text);
-      nc::matchHud(sessionHud);
+      qc_ses_hud(&sessionHud);
       hud.prepareLoading(cb, sc.w, sc.h, sessionHud.loadingText, sessionHud.loadFraction);
     } else hud.prepareLoading(cb, sc.w, sc.h, text, fraction);
     VkClearValue cv[2] = {}; cv[0].color = {{0.04f, 0.07f, 0.09f, 1}}; cv[1].depthStencil = {1.0f, 0};
@@ -799,10 +808,13 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     showLoading("Loading " + loadName + ": " + stage, f, false);
   };
   if (!optRunway && !optRoot.empty()) showLoading("Loading " + loadName + "â¦", -1, true);
-  if (optRunway) {   // the built-in runway: no map, the core builds its model (rc_model_build kind 16, the sim's own frame, identity placement)
+  const auto loadRunwayWorld = [&] {
     haveWorld = world.loadObjectsOnly(c, fs, rp); if (!haveWorld) nc::fatal("objects-only scene failed");
-    { const double* fog = rc_runway_fog(); const float clearSrgb[3] = {(float)fog[0], (float)fog[1], (float)fog[2]}, fogLinear[3] = {(float)fog[3], (float)fog[4], (float)fog[5]}; world.setFog(1, fogLinear, (float)fog[6], clearSrgb); }   // the core's FogExp2 and clear colour
-    const int runway = world.addCoreModel(16, 20000.0); if (runway < 0) nc::fatal("the runway model could not be built"); const double origin[3] = {0, 0, 0}; world.setObject(runway, origin, 0, true);
+    const int runway = world.addCoreModel(16, 20000.0);
+    if (runway < 0) nc::fatal("the runway model could not be built"); const double origin[3] = {0, 0, 0}; world.setObject(runway, origin, 0, true);
+  };
+  if (optRunway) {   // the built-in runway: no map, the core builds its model (rc_model_build kind 16, the sim's own frame, identity placement)
+    loadRunwayWorld();
   } else if (!optRunway && (!optRoot.empty() || !optPk3.empty())) {
     { std::string j; { std::lock_guard<std::mutex> g(g_pageMu); j = g_settingsJson; } if (!j.empty()) coreSettings(j); }   // the message that arrived since the start: picmip and mapFx are read by the load
     world.setLoadOptions((int)g_set->picmip, g_set->mapFx != 0);
@@ -835,26 +847,21 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   struct ResetRouteTrace { ~ResetRouteTrace() { nc::activeRouteTrace = nullptr; } } resetRouteTrace;
   std::vector<double> routeIntervals;
   if (traceMapLoad) routeIntervals.reserve(32768);
-  nc::FollowClock ghostClock; QcComposeOut compose{}; QcMinimapOut mmView{}; bool mmReset = true; static float mmGhost[QC_MINIMAP_TRACK_POINTS * 2];   // the world composition: the core decides, the client draws
+  nc::FollowClock ghostClock; ghostClock.clear(); QcComposeOut compose{}; QcMinimapOut mmView{}; bool mmReset = true; static float mmGhost[QC_MINIMAP_TRACK_POINTS * 2];   // the world composition: the core decides, the client draws
   std::map<int, int> ownGun; struct CustomItem { int handle; double pos[3]; }; std::vector<CustomItem> customItems;   // /custommodel (ownGun: the built-in handle a custom one replaced), /custompickup
   int64_t followClockBoundary = 0, ghostClockReceived = 0;
   const bool traceFollowHud = std::getenv("QRAZY_TRACE_FOLLOW_HUD") != nullptr;
-  int tracedCoreKeys = -2, tracedHudKeys = -1, tracedTemplate = -1;
+  int tracedCoreKeys = -2, tracedHudKeys = -1;
   double followShotSeen = -1e9; int followShotKey = -1;   // spectator POV: the followed player's last shot already given to the gun animation (per player and weapon)
   bool followLostSent = false;   // the page was told (reason 'core') that the accepted follow is gone
   int followN = -1; QcPeerPose followPose; bool haveFollow = false;   // op follow: -1 playing, 0 free fly, > 0 the followed player's number
-  std::string trailRun; double trailRunTime = 0, trailRunAt = 0; bool trailRunPaused = false;
-  std::string watchedKeysSender;
-  uint32_t watchedKeys = 0;
-  unsigned watchedKeysGeneration = 0;
   double pageChatView = QC_HUD_CHAT_FEED;   // the page's chat view; holding Tab shows the history instead (shared match)
   bool tabHeld = false;        // Tab is physically down: the only time the information board is drawn in a match
-  const bool coreProvidesHudKeys = nc::matchHudKeys(0) >= 0;
   double slickCheckAt = 0;
   bool slickBelow = false;
   std::map<int, int> gunHandle;
   std::map<std::string, RcPickupVisual> pickupVisuals;
-  std::vector<nc::RaceFlag> raceFlags;
+  std::vector<QcRaceFlag> raceFlags;
   std::vector<int> raceFlagHandles;
   bool emptyClicked = false;   /* one fire_empty per trigger pull */
   std::string simFixes, simName;   // what the sim was loaded from: a respawn loads it again (the core has no reset call)
@@ -935,8 +942,6 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     }
   };
   // the page's own models, kept so a rebuilt world gets them again
-  struct CustomGun { std::vector<uint8_t> glb; double scale; }; std::map<int, CustomGun> customGuns;
-  struct CustomGlb { std::vector<uint8_t> glb; double size; uint32_t glow; }; std::vector<CustomGlb> customGlbs;   // as customItems
   const bool sessionAudio = optSim && nc::soundEvent(QC_SOUND_RESET) == 0;
   if (optSim) {
     if (sharedMatch) nc::matchOp(QC_MATCH_MODE, !optPql, optWeaponS, optHook);
@@ -998,6 +1003,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   // Build enabled AO pipelines and targets during loading, before the first gameplay frame.
   if (haveWorld && qrazyOcclusion.load()) beginScene(&world, *g_set, 0);
   else if (haveWorld && g_set->antialias != 0) world.setSceneSamples(aaScenePass, aaSamples);
+  const auto warmGraphics = [&] { const double k = std::clamp(g_set->renderScale, 0.1, 2.0); world.warmGraphics(std::max(1, (int)lround(sc.w * k)), std::max(1, (int)lround(sc.h * k))); };   // the size beginScene draws at
+  if (haveWorld) warmGraphics();
   markLoad("pipeline-warm-return");
   if (haveHud && (haveWorld && !optRunway)) { world.onProgress = nullptr; showLoading("Loading " + loadName + ": starting", 0.98, true); hud.endLoading(); }
   nc::Audio audio; bool haveAudio = false;
@@ -1006,39 +1013,23 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     std::string json;
     { std::lock_guard<std::mutex> g(g_pageMu); json = g_settingsJson; }
     nc::J settings;
-    if (nc::parseJson(json, settings)) nc::applyHookStyle(settings.get("host"), &audio);
+    if (nc::parseJson(json, settings)) audio.setHost(settings.get("host"));
   }
   const bool pageSoundFeed = pageAudioFeed && sessionAudio && haveAudio;
   // what the client itself does with the settings values: once at the start and after each change
   const auto applyValues = [&]() {
-    if (haveAudio) audio.setVoice(g_set->voice);
-    nc::applyValues(*g_set, haveAudio ? &audio : nullptr, haveWorld ? &world : nullptr, haveHud ? &hud : nullptr, g_speedoMax);
+    nc::applyValues(*g_set, haveWorld ? &world : nullptr, haveHud ? &hud : nullptr);
   };
   applyValues();
-  // a change of the shown physics on a map whose brush models differ: the render world again, everything else stays. The caller places the pickups, spins and trigger overlay.
-  const auto rebuildWorld = [&] {
-    const int64_t started = nc::qpcNow();
-    world.unload();
-    world.onProgress = [&](const char*, double) { if (host) hub.service(); };
-    world.setLoadOptions((int)g_set->picmip, g_set->mapFx != 0);
-    world.setPhysics(renderVql);
-    if (!world.load(c, fs, optBsp, optScripts, optFiles, rp, readText(optFixes))) nc::fatal("map load failed");
-    world.onProgress = nullptr;
-    applyValues();
-    pickups.clear(); pickupHandles.clear(); gunHandle.clear(); ownGun.clear(); raceFlagHandles.clear();
-    const bool accessories = avatars.accessories; avatars = nc::AvatarView(); avatars.accessories = accessories;
-    peerFx = nc::PeerFxView();
-    pathRevision = UINT32_MAX; mmReset = true;
-    buildViewWeapons();
-    for (const auto& [weapon, gun] : customGuns) {
-      const int h = world.addViewWeaponGlb(gun.glb, gun.scale); if (h < 0) continue;
-      ownGun[weapon] = gunHandle.count(weapon) ? gunHandle[weapon] : -1; gunHandle[weapon] = h;
+  const auto addRunwayBoards = [&] {
+  if (optRunway && haveHud) {   // the runway's text boards: the core's rows (text, colour, place, size, turn)
+    RcRunwayBoard row;
+    for (int i = 0; rc_runway_board(i, &row); ++i) {
+      if (text_board_bake((const uint8_t*)row.text, (uint32_t)strnlen(row.text, sizeof row.text), row.rgba) != 1) { nc::logf("board \"%s\": bake failed", row.text); continue; }
+      const int h = world.addBoard(text_board_pixels(), TEXT_BOARD_W, TEXT_BOARD_H, row.z, row.y, row.width / 2, row.height / 2, row.yaw);   // addBoard copies the pixels (the next bake overwrites them)
+      nc::logf("board \"%s\" at z %.0f: handle %d", row.text, row.z, h);
     }
-    for (size_t i = 0; i < customItems.size() && i < customGlbs.size(); ++i) customItems[i].handle = world.addObjectGlb(customGlbs[i].glb, customGlbs[i].size, customGlbs[i].glow);
-    avatars.prepare(world);
-    world.warmPipelines();
-    if (g_set->antialias != 0) world.setSceneSamples(aaScenePass, aaSamples);
-    nc::logf("render world rebuilt for %s in %.1f ms", renderVql ? "VQL" : "PQL", double(nc::qpcNow() - started) * 1000.0 / (double)nc::qpcFrequency());
+  }
   };
   // true when the shown physics changed: the caller places the pickups and spins and builds the trigger overlay again
   const auto syncRenderPhysics = [&] {
@@ -1051,8 +1042,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     if (vql == renderVql) return false;
     renderVql = vql;
     if (haveWorld && !optRunway) {
-      if (nc::renderPhysicsInstant()) world.setPhysics(renderVql);
-      else if (nc::renderPhysicsSupported() && world.physicsMatters()) rebuildWorld();   // an older core
+      world.setPhysics(renderVql);
     }
     return true;
   };
@@ -1060,18 +1050,10 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   bool haveNet = false;
   if (networkMatch && !host) {
     const char* token = getenv("QRAZY_TOKEN");
-    hub.openStandalone(optHub, "{\"type\":\"hello\",\"name\":" + nc::jsonQuote(optName) +
-                               ",\"token\":" + (token ? nc::jsonQuote(token) : "null") + "}");
+    hub.openStandalone(optHub, optName, token);
   }
   int64_t nextTestSound = 0;
-  if (optRunway && haveHud) {   // the runway's text boards: the core's rows (text, colour, place, size, turn)
-    RcRunwayBoard row;
-    for (int i = 0; rc_runway_board(i, &row); ++i) {
-      if (text_board_bake((const uint8_t*)row.text, (uint32_t)strnlen(row.text, sizeof row.text), row.rgba) != 1) { nc::logf("board \"%s\": bake failed", row.text); continue; }
-      const int h = world.addBoard(text_board_pixels(), TEXT_BOARD_W, TEXT_BOARD_H, row.z, row.y, row.width / 2, row.height / 2, row.yaw);   // addBoard copies the pixels (the next bake overwrites them)
-      nc::logf("board \"%s\" at z %.0f: handle %d", row.text, row.z, h);
-    }
-  }
+  addRunwayBoards();
   int shownFps = -1; double p_listener[3] = {0, 0, 0}; std::array<QcCue, 128> cueBuf;
   // {op:'soundpack'}: sound archives added to the running match. A worker opens and indexes each one; this thread only appends the result.
   std::set<std::string> soundPacks;   // files mounted or being opened
@@ -1090,35 +1072,30 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       if (it->second.wait_for(std::chrono::seconds(0)) != std::future_status::ready) { ++it; continue; }
       if (auto pack = it->second.get()) {
         fs.append(std::move(*pack));
-        audio.forgetMissing();
+        audio.filesChanged();
         nc::logf("sound pack added: %s", it->first.c_str());
       } else soundPacks.erase(it->first);   // not stored (yet): a later request may succeed
       it = openingPacks.erase(it);
     }
   };
+  // Archives that were not stored yet when the match started may be by now.
+  audio.onLateSample([&] {
+    int64_t mountT0 = 0; bool mounted = false;
+    for (auto pack = funnyPacks.begin(); pack != funnyPacks.end();) {
+      std::error_code ec;
+      if (soundPacks.count(pack->first)) pack = funnyPacks.erase(pack);   // {op:'soundpack'} has it
+      else if (std::filesystem::is_regular_file(pack->first, ec) && (mountT0 = nc::qpcNow(), mounted = fs.mountZip(pack->first, nullptr, pack->second),
+                 (double(nc::qpcNow() - mountT0) * 1000.0 / double(nc::qpcFrequency()) > 1.0 ? nc::logf("QRAZY funny-pack mount %s: %.2f ms (main thread)", pack->first.c_str(), double(nc::qpcNow() - mountT0) * 1000.0 / double(nc::qpcFrequency())) : (void)0), mounted)) {
+        soundPacks.insert(pack->first);
+        audio.filesChanged();
+        pack = funnyPacks.erase(pack);
+      } else ++pack;
+    }
+  });
   const auto drainAudio = [&] {
     adoptSoundPacks();
-    if (!sessionAudio) return;
-    for (;;) {
-      const int count = qc_ses_cues(cueBuf.data(), int(cueBuf.size()));
-      if (count == -2) { nc::logf("session audio overflow; draining retained cues"); continue; }
-      if (count == -1) nc::logf("session audio drain rejected");
-      if (count <= 0) break;
-      // A backlog (back from the menu, a stalled frame) must not start dozens of one-shots at once: keep control cues and only the newest one-shots.
-      int shots = 0;
-      for (int i = 0; i < count; ++i) if (!(cueBuf[i].flags & (2 | 4 | 8 | 64 | QC_CUE_WORLD_MUTE | QC_CUE_STOP_FUNNY | QC_CUE_WR_CLIP | QC_CUE_UI))) ++shots;
-      int skip = std::max(0, shots - 16);
-      if (haveAudio) for (int i = 0; i < count; ++i) {
-        const QcCue& cue = cueBuf[i];
-        const int64_t cueStart = nc::qpcNow();
-        struct CueGuard { int64_t t0, f; const QcCue& c; ~CueGuard() {   // cue handling must stay well under 1 ms on the main thread
-          const double ms = double(nc::qpcNow() - t0) * 1000.0 / double(f);
-          if (ms > 1.0) nc::logf("QRAZY cue-slow: %.2f ms flags=%d name=%s", ms, c.flags, c.name ? c.name : ""); } } cueGuard{cueStart, nc::qpcFrequency(), cue};
-        if (skip > 0 && !(cue.flags & (2 | 4 | 8 | 64 | QC_CUE_WORLD_MUTE | QC_CUE_STOP_FUNNY | QC_CUE_WR_CLIP | QC_CUE_UI))) { --skip; continue; }
-        audio.cue(cue.name, cue.pos, cue.gain, cue.flags, cue.emitter,
-          cue.group == 1 ? nc::SoundGroup::Footstep : cue.group == 2 ? nc::SoundGroup::Ambient : nc::SoundGroup::Effects);
-      }
-    }
+    if (haveAudio) audio.service();
+    else if (sessionAudio) for (int n; (n = qc_ses_cues(cueBuf.data(), int(cueBuf.size()))) > 0 || n == -2;) {}   // no output: nobody hears them (-2: some were lost)
   };
   const auto inBackground = [&] {
       bool background = !g_input.focused();
@@ -1131,7 +1108,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       return background;
   };
   const auto soundMute = [&](bool active) {
-    if (haveAudio) audio.setMuted(g_set->muteBackground != 0 && inBackground());
+    if (haveAudio) audio.setBackground(inBackground());
     if (!sessionAudio) return;
     QcCue mute{};
     const bool chat = (nc::tf::state() & (TF_STATE_CHAT | TF_STATE_TEAM)) != 0;
@@ -1147,7 +1124,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   if (!networkMatch) qc_peer_reset();
   peerOptions(0);
   int64_t fakeAt = 0;
-  if (!networkMatch && nc::coreNet() && !optFakePeers.empty()) { std::string w = "{\"type\":\"welcome\",\"id\":\"me\",\"n\":1,\"peers\":["; for (size_t i = 0; i < optFakePeers.size(); ++i) { const FakePeer& f = optFakePeers[i]; if (i) w += ','; w += "{\"id\":\"fake" + std::to_string(i + 2) + "\",\"n\":" + std::to_string(i + 2) + ",\"name\":\"" + f.name + "\",\"color\":\"" + f.color + "\",\"x\":0,\"y\":0,\"z\":0,\"yaw\":0,\"spec\":false,\"loading\":false,\"phys\":\"pql\",\"wm\":\"s\",\"profileId\":\"\",\"paused\":false,\"lag\":false,\"g\":false}"; } w += "]}"; qc_peer_reset(); peerOptions(0); nc::coreNet().in(0, reinterpret_cast<const uint8_t*>(w.data()), int(w.size()), nc::inputSeconds(nc::qpcNow())); }
+  if (!networkMatch && !optFakePeers.empty()) { std::string w = "{\"type\":\"welcome\",\"id\":\"me\",\"n\":1,\"peers\":["; for (size_t i = 0; i < optFakePeers.size(); ++i) { const FakePeer& f = optFakePeers[i]; if (i) w += ','; w += "{\"id\":\"fake" + std::to_string(i + 2) + "\",\"n\":" + std::to_string(i + 2) + ",\"name\":\"" + f.name + "\",\"color\":\"" + f.color + "\",\"x\":0,\"y\":0,\"z\":0,\"yaw\":0,\"spec\":false,\"loading\":false,\"phys\":\"pql\",\"wm\":\"s\",\"profileId\":\"\",\"paused\":false,\"lag\":false,\"g\":false}"; } w += "]}"; qc_peer_reset(); peerOptions(0); qc_ses_net_in(0, reinterpret_cast<const uint8_t*>(w.data()), int(w.size()), nc::inputSeconds(nc::qpcNow())); }
   uint64_t chatRevision = 0;
   nc::LatencyLog latency;
   int64_t pumpEnd = 0;
@@ -1171,67 +1148,29 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   };
   unsigned netGeneration = hub.generation();
   unsigned soundMapRevision = hub.mapRevision();
-  nc::FollowSoundQueue followSounds;
   double peerPoseTime = 0;
-  uint32_t speedRevision[3]{};
+  hub.matchBegin();
+  std::string watchedLine;   // kept: these lines come often
   const auto advertiseMode = [&] {
-    // The hub uses the gameplay weapon mode. The profile ID identifies the Hook board.
-    if (networkMatch) hub.fact(QC_NET_PHYS, optPql ? 1 : 2,
-                               (optHook || optWeaponS) ? 's' : 'w', 0, profileId);
+    if (networkMatch) hub.mode(optPql, optHook, optWeaponS, profileId);
   };
   const auto netService = [&](bool suspended = false) {
     const double now = nc::inputSeconds(nc::qpcNow());
-    if (!networkMatch && nc::coreNet() && !optFakePeers.empty() && nc::qpcNow() >= fakeAt) { fakeAt = nc::qpcNow() + nc::qpcFrequency() * 66 / 1000; for (size_t i = 0; i < optFakePeers.size(); ++i) { const FakePeer& f = optFakePeers[i]; QcWireState ws; memset(&ws, 0, sizeof ws); ws.full = 1; ws.number = (int)i + 2; ws.x = f.x; ws.y = f.y; ws.z = f.z; ws.yaw = f.yawDeg * M_PI / 180.0; ws.weapon = f.weapon; uint8_t b[32]; const int n = qc_wire_encode_peer(&ws, ws.number, 1, b, sizeof b); if (n > 0) nc::coreNet().in(1, b, n, now); } }
+    if (!networkMatch && !optFakePeers.empty() && nc::qpcNow() >= fakeAt) { fakeAt = nc::qpcNow() + nc::qpcFrequency() * 66 / 1000; for (size_t i = 0; i < optFakePeers.size(); ++i) { const FakePeer& f = optFakePeers[i]; QcWireState ws; memset(&ws, 0, sizeof ws); ws.full = 1; ws.number = (int)i + 2; ws.x = f.x; ws.y = f.y; ws.z = f.z; ws.yaw = f.yawDeg * M_PI / 180.0; ws.weapon = f.weapon; uint8_t b[32]; const int n = qc_wire_encode_peer(&ws, ws.number, 1, b, sizeof b); if (n > 0) qc_ses_net_in(1, b, n, now); } }
     if (networkMatch) {
-      hub.fact(QC_NET_WATCH_VIEW, followN < 0, g_watchPaused || suspended || g_input.typing.load());
-      if (suspended) followSounds.clear();
-      const auto onFollow = [&](int bits, const std::string& text, double receivedAt) {
-        const bool watchedSound = (bits & QC_NET_FOLLOW_SOUND) && haveAudio && !suspended && followN > 0;
-        const bool legacyWatchedState = (bits & QC_NET_FOLLOW_STATE) && !coreProvidesHudKeys;
-        // Run and world updates only affect a followed player. Older cores still need key messages.
-        if (!traceFollowHud && !watchedSound && !legacyWatchedState &&
-            (!(bits & QC_NET_FOLLOW_STATE) || followN <= 0)) return;
-        nc::J message;
-        if (!nc::parseJson(text, message)) return;
-        if ((bits & QC_NET_FOLLOW_STATE) && followN > 0 && message.str("type") == "run" && nc::isFollowedSender(followN, message.str("id"))) {
-          const std::string state = message.str("r"); const double t = message.num("t", 0);
-          const double previous = trailRunTime + (trailRun == "running" && !trailRunPaused ? std::max(0.0, now - trailRunAt) : 0);
-          if (!trailRun.empty() && state != "finished" && (state != trailRun || (state == "running" && t < previous - 0.1))) qc_sim_trail_clear();
-          trailRun = state; trailRunTime = t; trailRunAt = now; const nc::J* paused = message.get("p"); trailRunPaused = paused && paused->t == nc::J::Bool && paused->b;
-        }
-        if ((bits & QC_NET_FOLLOW_STATE) && followN > 0 && message.str("type") == "world" && nc::isFollowedSender(followN, message.str("id"))) {
-          if (const nc::J* mv = message.get("m"); mv && mv->t == nc::J::Arr && mv->a.size() <= 512) {
-            watchedMovers.clear();
-            for (const nc::J& e : mv->a) {
-              if (e.t != nc::J::Arr || e.a.size() < 5) continue;
-              bool ok = true; for (int k = 0; k < 5; ++k) ok = ok && e.a[k].t == nc::J::Num;
-              if (ok) for (int k = 0; k < 5; ++k) watchedMovers.push_back(e.a[k].n);
-            }
-            watchedMoversFollow = followN; watchedMoversAt = nc::inputSeconds(nc::qpcNow());
-          }
-          if (const nc::J* it = message.get("it"); it && it->t == nc::J::Arr && it->a.size() <= 2048) {
-            watchedTaken.clear();
-            for (const nc::J& e : it->a)
-              if (e.t == nc::J::Arr && !e.a.empty() && e.a[0].t == nc::J::Num && e.a[0].n >= 0 && e.a[0].n < 65536) watchedTaken.push_back(int32_t(e.a[0].n));
-            watchedTakenFollow = followN; viewItemsDirty = true;
-          }
-        }
-        if (watchedSound) {
-          const int slot = nc::followedSenderSlot(followN, message.str("id"));
-          if (slot >= 0) followSounds.enqueue(std::move(message), nc::followSoundTime(slot, receivedAt));
-        } else if ((bits & QC_NET_FOLLOW_STATE) && message.str("type") == "keys") {
-          const double mask = message.num("k", -1);
-          const std::string sender = message.str("id");
-          if (!sender.empty() && mask >= 0 && mask <= 63 && std::floor(mask) == mask) {
-            if (traceFollowHud)
-              nc::logf("follow HUD net keys: mask=%d follow=%d senderMatches=%d coreKeys=%d",
-                       int(mask), followN, nc::isFollowedSender(followN, sender), nc::matchHudKeys(followN));
-            if (legacyWatchedState) {
-              watchedKeysSender = sender;
-              watchedKeys = static_cast<uint32_t>(mask);
-              watchedKeysGeneration = hub.generation();
-            }
-          }
+      hub.view(followN, g_watchPaused || suspended || g_input.typing.load(), suspended);
+      if (suspended) audio.watchedClear();
+      const auto onFollow = [&](const CrHubRow& r) {
+        if (r.what == CR_HUB_WATCHED) {
+          if (haveAudio) audio.watched(watchedLine.assign(nc::hubData<char>(r)), r.a, r.value);
+        } else if (r.what == CR_HUB_MOVERS) {
+          watchedMovers.resize(r.size);
+          if (r.size) std::memcpy(watchedMovers.data(), nc::hubData<char>(r).data(), r.size * sizeof(double));
+          watchedMoversFollow = r.a; watchedMoversAt = r.value;
+        } else if (r.what == CR_HUB_ITEMS) {
+          watchedTaken.resize(r.size);
+          if (r.size) std::memcpy(watchedTaken.data(), nc::hubData<char>(r).data(), r.size * sizeof(int32_t));
+          watchedTakenFollow = r.a; viewItemsDirty = true;
         }
       };
       // service invokes the callback synchronously. Borrow the closure instead of copying its captures.
@@ -1239,29 +1178,29 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       haveNet = hub.connected();
       if (soundMapRevision != hub.mapRevision()) {
         soundMapRevision = hub.mapRevision();
-        followSounds.clear();
+        audio.watchedClear();
       }
       if (netGeneration != hub.generation()) {
         netGeneration = hub.generation();
-        followSounds.clear();
+        audio.watchedClear();
         watchedMoversFollow = 0;
         watchedTakenFollow = 0; viewItemsDirty = true;
         followClockBoundary = nc::qpcNow();
-        ghostClock = {};
+        ghostClock.clear();
         if (traceFollowHud) nc::logf("follow HUD clock cleared: hub generation %u", netGeneration);
         resetPeerSound();
         haveFollow = false;
         slickBelow = false;
         slickCheckAt = 0;
         peerOptions(followN);
-        if (haveNet && !host) hub.fact(QC_NET_LOADED, int(optMapName.size()), 0, 0, optMapName);
+        if (haveNet && !host) hub.loaded(optMapName);
         advertiseMode();
       }
       if (followN > 0 && haveFollow) {
         QcPeerPose pose{};
         const bool got = qc_peer_pose(followN, &pose) != 0;
         if (!got || (pose.flags & 4)) {   // target left or went loading again (a paused / lagging target keeps its pose and is not lost)
-          followSounds.clear();
+          audio.watchedClear();
           if (!followLostSent && g_pageJs) { followLostSent = true; g_pageJs(("if(window.qrazyNativeFollow)window.qrazyNativeFollow({n:" + std::to_string(followN) + ",ok:false,reason:'core'})").c_str()); }
           if (!got) { if (sessionAudio) nc::soundEvent(QC_SOUND_FOLLOW_END); haveFollow = false; }
         } else followLostSent = false;
@@ -1285,21 +1224,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     else if (op == "soundpack") addSoundPack(j.str("file"));
     else if (op == "soundfact") {
       if (pageSoundFeed) {
-        const int kind = nc::soundInt(j.num("kind"));
-        if (kind == QC_SOUND_FUNNY || kind == QC_SOUND_WR_CLIP) {
-          // Funny packs may finish downloading after the match starts.
-          int64_t mountT0 = 0; bool mounted = false;
-          for (auto pack = funnyPacks.begin(); pack != funnyPacks.end();) {
-            std::error_code ec;
-            if (soundPacks.count(pack->first)) pack = funnyPacks.erase(pack);   // {op:'soundpack'} has it
-            else if (std::filesystem::is_regular_file(pack->first, ec) && (mountT0 = nc::qpcNow(), mounted = fs.mountZip(pack->first, nullptr, pack->second),
-                       (double(nc::qpcNow() - mountT0) * 1000.0 / double(nc::qpcFrequency()) > 1.0 ? nc::logf("QRAZY funny-pack mount %s: %.2f ms (main thread)", pack->first.c_str(), double(nc::qpcNow() - mountT0) * 1000.0 / double(nc::qpcFrequency())) : (void)0), mounted)) {
-              soundPacks.insert(pack->first);
-              pack = funnyPacks.erase(pack);
-            } else ++pack;
-          }
-        }
-        nc::pageSound(j);
+        audio.fact(j);
       }
     }
     else return false;
@@ -1335,7 +1260,9 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       nc::matchOp(QC_MATCH_CHAT_RESET);
       nc::matchOp(QC_MATCH_CHAT_VIEW, QC_HUD_CHAT_FEED);
       setLoading(false, -1);
-      nc::matchHud(matchFeed.sent);
+      QcHudFrame told{};
+      qc_ses_hud(&told);
+      matchFeed.told(told);
       nc::logf("match HUD: Stage 3b");
     }
   }
@@ -1413,7 +1340,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     if (g_pageJs) {
       for (size_t i = 0; i < g_deferredTextCount; ++i) g_pageJs(g_deferredTextJs[i].c_str());
       if (sharedMatch) {
-        const std::string delta = matchFeed.delta(sessionHud, optMapName);
+        const std::string_view delta = matchFeed.delta(sessionHud, optMapName);
         if (!delta.empty() || !simPush.empty()) {
           if (simPush.empty()) simPush = "{";
           else if (!delta.empty()) simPush += ',';
@@ -1464,14 +1391,20 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) nc::fatal("acquire: %d", (int)ar);
     return true;
   };
-  const auto endScene = [&](const SceneTarget& target, const QcSettings& s, uint32_t idx, const std::function<void(VkCommandBuffer)>& overlay) {
-    if (target.usePost) target.post->record(cb, postPass, sc.fbs[idx], sc.w, sc.h, s.gamma, s.contrast, overlay);
-    else if (target.useAa && overlay) nc::recordOverlayPass(cb, aaOverlayPass, sc.fbs[idx], sc.w, sc.h, overlay);
-  };
   const auto clearFrame = [&](uint32_t idx, const VkClearColorValue& color, const std::function<void(VkCommandBuffer)>& overlay) {   // no scene: loading
     VkClearValue cv[2] = {}; cv[0].color = color; cv[1].depthStencil = {1.0f, 0};
     VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO}; rb.renderPass = rp; rb.framebuffer = sc.fbs[idx]; rb.renderArea = {{0, 0}, {(uint32_t)sc.w, (uint32_t)sc.h}}; rb.clearValueCount = 2; rb.pClearValues = cv;
     vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE); if (overlay) overlay(cb); vkCmdEndRenderPass(cb);
+  };
+  const auto endScene = [&](nc::GpuExecutor& executor, const SceneTarget& target, uint32_t idx, const std::function<void(VkCommandBuffer)>& overlay) {
+    if (target.usePost) {   // the core's post passes, sent for this frame's settings
+      nc::GpuExecutor::SceneImage colour; colour.img = target.post->color.img; colour.view = target.post->color.view; colour.format = VK_FORMAT_B8G8R8A8_UNORM;
+      colour.w = target.post->w; colour.h = target.post->h; colour.now = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+      const bool corePost = executor.post(cb, sc.fbs[idx], sc.w, sc.h, postNow, colour, postDepth, overlay);
+      nc::logCoreState("post passes", corePost, "CR_GPU_PHASE 1 / CR_POST_INPUT", "the core sent no phase records for this frame; only the HUD is shown");
+      if (!corePost) clearFrame(idx, {{0, 0, 0, 1}}, overlay);
+    }
+    else if (target.useAa && overlay) nc::recordOverlayPass(cb, aaOverlayPass, sc.fbs[idx], sc.w, sc.h, overlay);
   };
   const auto submitFrame = [&](uint32_t idx, bool measure) {   // ends the command buffer and presents it
     vkEndCommandBuffer(cb);
@@ -1531,7 +1464,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           const bool on = loading->t == nc::J::Obj;
           setLoading(on, on ? std::clamp(loading->num("fraction", -1), -1.0, 1.0) : -1, loading->str("text"));
           if (haveHud) {
-            nc::matchHud(sessionHud);
+            qc_ses_hud(&sessionHud);
             if (sessionHud.matchFlags & QC_MATCH_LOADING_FLAG) hud.setLoading(sessionHud.loadingText, sessionHud.loadFraction);
             else hud.endLoading();
           }
@@ -1574,12 +1507,11 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           hud.setElement(e); }
       }
       if (r.t == nc::J::Obj) { if (const nc::J* wp = r.get("watchPaused")) if (wp->t == nc::J::Bool) g_watchPaused = wp->b;
-        if (const nc::J* gc = r.get("ghostClock"); (gc || !sharedMatch) && msg.receivedAt >= followClockBoundary) {
-          ghostClock.set(gc, nc::inputSeconds(msg.receivedAt));
+        if (msg.receivedAt >= followClockBoundary && ghostClock.set(msg.json, nc::inputSeconds(msg.receivedAt), !sharedMatch)) {
           ghostClockReceived = msg.receivedAt;
-          if (traceFollowHud && gc)
+          if (traceFollowHud)
             nc::logf("follow HUD clock delta: present=%d running=%d paused=%d t=%.3f",
-                     gc->t == nc::J::Obj, ghostClock.running, ghostClock.paused, ghostClock.t);
+                     ghostClock.present, ghostClock.running, ghostClock.paused, ghostClock.t);
         }
         if (haveHud) {
           const nc::J* ck = r.get("clippy");
@@ -1601,14 +1533,14 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   };
   const auto applyFollow = [&](int n, int64_t receivedAt) {
     if (followN != n) {
-      followSounds.clear();
+      audio.watchedClear();
       watchedMoversFollow = 0;
       watchedTakenFollow = 0; viewItemsDirty = true;
-      qc_sim_trail_clear(); trailRun.clear();
+      qc_sim_trail_clear();
       // HUD deltas and sim ops drain separately. Keep a clock received after this follow op.
       followClockBoundary = std::max(followClockBoundary, receivedAt);
-      if (n <= 0 || ghostClockReceived < followClockBoundary) ghostClock = {};
-      tracedCoreKeys = -2; tracedHudKeys = -1; tracedTemplate = -1;
+      if (n <= 0 || ghostClockReceived < followClockBoundary) ghostClock.clear();
+      tracedCoreKeys = -2; tracedHudKeys = -1;
       if (sessionAudio) nc::soundEvent(QC_SOUND_FOLLOW_END); followN = n; followLostSent = false; haveFollow = false; slickBelow = false; slickCheckAt = 0; cur = sim.player(); poseDirty = true; pushRun = -1; }
     if (n > 0 && g_pageJs) g_pageJs(("if(window.qrazyNativeFollow)window.qrazyNativeFollow({n:" + std::to_string(n) + ",ok:true})").c_str());
     const bool pov = n > 0;
@@ -1635,7 +1567,6 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
             evs.push_back(nc::Sim::convert(batch[i].event));
             // Cut the previous life's sounds once, before this batch plays the death voice.
             const auto& e = evs.back();
-            if (e.type == QC_EV_RESET && e.id >= 1 && e.id <= 3 && haveAudio) audio.discardShots();
           }
         drainAudio();
         if (!total) break;
@@ -1680,7 +1611,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           std::string reason;
           bool opened = false;
           try {
-            opened = replay->open(c, rp, *message.files, message.open, optFonts, optHudAssets, platDensity(hwnd), reason);
+            opened = replay->open(c, rp, postPass, *message.files, message.open, optFonts, optHudAssets, platDensity(hwnd), reason);
             if (opened) replay->prepareWorld(aaScenePass, aaSamples);   // during the load, not in the first frame
           } catch (const std::exception& e) {
             reason = e.what();
@@ -1764,7 +1695,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       if (networkMatch) netService(true); else nc::appHub().service();
       applyPageHud();
       if (sharedMatch) {
-        nc::matchHud(sessionHud);
+        qc_ses_hud(&sessionHud);
         matchChat.join(sessionHud, replayChat);
         replay->setChat(replayChat, sessionHud.chatView == QC_HUD_CHAT_HISTORY);
       }
@@ -1817,13 +1748,16 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       bool drawn = false;
       const auto replayHud = [&](VkCommandBuffer b) { replay->drawHud(b, sc.w, sc.h); };
       try {
-        drawn = replay->update(cb, sc.w, sc.h, now, replayTime);
-        if (drawn) {
+        SceneTarget target{};
+        if (replay->playable()) {
           nc::CoreDispatchScope dispatch(replay->session().core().dispatch());   // beginScene may build the replay world's pipelines
-          const QcSettings& s = *replay->settings();
-          const SceneTarget target = beginScene(&replay->world(), s, image);
+          target = beginScene(&replay->world(), *replay->settings(), image);
+          drawn = replay->update(cb, sc.w, sc.h, now, postNow, replayTime);
+        }
+        if (drawn) {
           replay->record(cb, target.fb, target.rw, target.rh, target.usePost || target.useAa ? std::function<void(VkCommandBuffer)>() : replayHud);
-          endScene(target, s, image, replayHud);
+          nc::ResourceScope own(&replay->executorResources());
+          endScene(replay->executor(), target, image, replayHud);
         } else replay->prepareLoading(cb, sc.w, sc.h, replayProgress);
       } catch (const std::exception& e) {
         NC_CK(vkResetCommandBuffer(cb, 0));
@@ -1842,8 +1776,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     }
     markStep(__LINE__);
     if (latency.active()) latency.begin(ticksRun);
-    if (host && g_input.tabEdge) { const int edge = g_input.tabEdge; g_input.tabEdge = 0; for (int step = 0, steps = edge == 3 ? 2 : 1; step < steps; ++step) { const bool down = edge == 3 ? step == 0 : edge == 1; tabHeld = down; nc::logf("Tab %s", down ? "down" : "up"); if (!down && haveHud) hud.tabSetHeld(false); if (g_tabCb) g_tabCb(down); } }   // a Tab tapped between two looks (edge 3 = down then up) still shows the board for a moment; embedded: the page owns the information data, ask it
-    if (g_boardDirty.exchange(false)) { std::string j; { std::lock_guard<std::mutex> g(g_boardMu); j = g_boardJson; } if (haveHud) { hud.tabSetJson(j, host && tabHeld); if (host && !tabHeld) hud.tabSetHeld(false); } }   // the page's JSON goes straight to the core; a late "held" after Tab-up stays hidden
+    if (host && g_input.tabEdge) { const int edge = g_input.tabEdge; g_input.tabEdge = 0; for (int step = 0, steps = edge == 3 ? 2 : 1; step < steps; ++step) { const bool down = edge == 3 ? step == 0 : edge == 1; tabHeld = down; nc::logf("Tab %s", down ? "down" : "up"); if (g_tabCb) g_tabCb(down); } }   // a Tab tapped between two looks (edge 3 = down then up) still shows the board for a moment; embedded: the page owns the information data, ask it
+    if (g_boardDirty.exchange(false)) { std::string j; { std::lock_guard<std::mutex> g(g_boardMu); j = g_boardJson; } if (haveHud) { hud.tabSetJson(j); } }   // the page's JSON goes straight to the core; a late "held" after Tab-up stays hidden
     markStep(__LINE__);
     if (g_settingsDirty.exchange(false)) {   // the player's settings from the page (qrazyNativeSettings): look, view, audio, binds
       std::string j; { std::lock_guard<std::mutex> g(g_pageMu); j = g_settingsJson; } nc::J r;
@@ -1857,7 +1791,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         const nc::J* ho = r.get("host");   // what only the page can work out
         const auto part = [&](const char* k) { const nc::J* v = ho ? ho->get(k) : nullptr; return v && v->t == nc::J::Obj ? v : nullptr; };
         nc::logf("settings: page dpr %.3f", ho ? ho->num("dpr", 0) : 0.0);
-        nc::applyPageHost(ho, haveAudio ? &audio : nullptr, haveHud ? &hud : nullptr, g_speedoMax);
+        nc::applyPageHost(ho, haveAudio ? &audio : nullptr, haveHud ? &hud : nullptr);
         if (const nc::J* mj = part("minimap")) {
           MmCfg c; c.have = true; c.zoom = (uint32_t)mj->num("zoom", 0); c.flags = (uint32_t)mj->num("flags", 0); c.boxPx = (uint32_t)mj->num("boxPx", 0); c.trailColor = (uint32_t)mj->num("trailColor", 0); c.ghostColor = (uint32_t)mj->num("ghostColor", 0);
           c.range = mj->num("range", 0); c.speedScale = mj->num("speedScale", 0); c.x = (float)mj->num("x", -1); c.y = (float)mj->num("y", -1); c.scale = (float)mj->num("scale", 1);
@@ -1876,7 +1810,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       const uint32_t tb = nc::tf::state(); nc::tf::frame(tdt); textSync(tb); chatOpen = (nc::tf::state() & (TF_STATE_CHAT | TF_STATE_TEAM)) != 0; consoleOpen = (nc::tf::state() & TF_STATE_CONSOLE) != 0; }   // queued characters / IME text, the drag tick, the field's events
 
     { const bool tp = g_input.typing.load(), free = g_input.mouseFree(); static bool prevFree = false; if (free != prevFree) { prevFree = free; syncCapture(); nc::logf("mouse %s (typing %d [chat %d, console %d], page cursor flag %d, captured %d)", free ? "free" : "taken", (int)tp, (int)chatOpen, (int)consoleOpen, (int)g_input.cursor.load(), (int)g_input.captured()); }   // a text box open: the mouse is free; closed: the view takes it back
-      if (tp) g_input.typingRepeat(nc::qpcNow() * 1000000 / nc::qpcFrequency()); }
+ }
     markStep(__LINE__);
     if (host && g_input.menuRequested) {
       g_input.menuRequested = false;
@@ -1887,7 +1821,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     }   // embedded: Esc asks the host for the menu
     if (g_quit) break;
     if (host) {
-      if (!hostVisible->load()) yieldSurface();
+      if (!hostVisible->load()) { appPointer(CR_POINTER_LEAVE, 0, 0, 0, 0, 0); yieldSurface(); }
       if (sharedMatch && !g_hudReady) {
         const double now = nc::inputSeconds(nc::qpcNow());
         nc::matchOp(QC_MATCH_CLOCK, now);
@@ -1913,11 +1847,11 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         if (sharedMatch && g_pageJs) g_runs.service(nc::inputSeconds(nc::qpcNow()), g_pageJs);
         if (optSim && g_simOut && (!wasHidden || nc::inputSeconds(nc::qpcNow()) - hiddenPushAt >= 0.25)) {   // behind the menu the page draws the background: it keeps the run's timer, not 00:00.000
           hiddenPushAt = nc::inputSeconds(nc::qpcNow()); nc::HudNumbers tn;
-          if (sharedMatch) { nc::matchHud(sessionHud); nc::Sim::hudNumbers(sessionHud.numbers, tn); } else sim.hudFrame(tn);
+          if (sharedMatch) { qc_ses_hud(&sessionHud); nc::Sim::hudNumbers(sessionHud.numbers, tn); } else sim.hudFrame(tn);
           char hp[160]; snprintf(hp, sizeof hp, "{\"t\":%d,\"speed\":%d,\"tainted\":%s,\"run\":%d,\"events\":[]}", tn.timerMs, tn.speed, sim.tainted() ? "true" : "false", sim.runState());
           g_simOut(hp);
         }
-        if (!wasHidden) { wasHidden = true; const uint32_t tb = nc::tf::state(); if (haveHud) nc::tf::keepConsole(); nc::tf::close(6); textSync(tb); g_input.setCapture(false); } nc::sleepMs(4); continue; }
+        if (!wasHidden) { wasHidden = true; const uint32_t tb = nc::tf::state(); if (haveHud) nc::tf::hideView(); textSync(tb); g_input.setCapture(false); } nc::sleepMs(4); continue; }
       reclaimSurface();
       if (wasHidden) { wasHidden = false; last = nc::qpcNow(); syncCapture(); }
       if (haveHud) { const uint32_t tb = nc::tf::state(); nc::tf::restoreConsole(); textSync(tb); }
@@ -2049,7 +1983,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           const nc::J* mj = j.get("mode"); uint32_t mode = TF_CHAT; if (mj && mj->t == nc::J::Str) mode = mj->s == "team" ? TF_TEAM : mj->s == "console" ? TF_CONSOLE : TF_CHAT; else if (mj && mj->t == nc::J::Num) mode = (uint32_t)mj->n;
           const uint32_t tb = nc::tf::state(); nc::tf::open(mode, 0); textSync(tb); }
         else if (op == "closeText") { const uint32_t tb = nc::tf::state(); nc::tf::close(6); textSync(tb); }   // the page closes the box (menu opened, a map load)
-        else if (op == "ghost") ghost.set(j);
+        else if (op == "ghost") ghost.set(opJson);
         else if (op == "follow") { const int n = (int)j.num("n", -1);
           if (n > 0 && n != followN) {   // no POV of a player who is unspawned, loading or downloading the map (no visible pose yet)
             QcPeerPose target{};
@@ -2065,13 +1999,13 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           if (id > 0) pending[id] = {QC_CMD_FOLLOW, n, message.receivedAt};
           else if (n > 0 && g_pageJs) g_pageJs(("if(window.qrazyNativeFollow)window.qrazyNativeFollow({n:" + std::to_string(n) + ",ok:false,reason:'core'})").c_str()); }
         else if (op == "custommodel") { const int w = (int)j.num("weapon", 0); const nc::J* cl = j.get("clear");
-          if (cl && cl->t == nc::J::Bool && cl->b) { customGuns.erase(w); auto f = ownGun.find(w); if (f != ownGun.end()) { if (f->second < 0) gunHandle.erase(w); else gunHandle[w] = f->second; ownGun.erase(f); } }
-          else if (haveWorld && w >= 1 && w <= 10) { CustomGun gun{nc::unbase64(j.str("glb")), j.num("scale", 1)}; const int h = world.addViewWeaponGlb(gun.glb, gun.scale); if (h >= 0) { customGuns[w] = std::move(gun); if (!ownGun.count(w)) ownGun[w] = gunHandle.count(w) ? gunHandle[w] : -1; gunHandle[w] = h; } nc::logf("custommodel weapon %d: %s", w, h >= 0 ? "loaded" : "refused"); } }
+          if (cl && cl->t == nc::J::Bool && cl->b) { auto f = ownGun.find(w); if (f != ownGun.end()) { if (f->second < 0) gunHandle.erase(w); else gunHandle[w] = f->second; ownGun.erase(f); } }
+          else if (haveWorld && w >= 1 && w <= 10) { const int h = world.addViewWeaponGlb(nc::unbase64(j.str("glb")), j.num("scale", 1)); if (h >= 0) { if (!ownGun.count(w)) ownGun[w] = gunHandle.count(w) ? gunHandle[w] : -1; gunHandle[w] = h; } nc::logf("custommodel weapon %d: %s", w, h >= 0 ? "loaded" : "refused"); } }
         else if (op == "custompickup") { const nc::J* cl = j.get("clear");
-          if (cl && cl->t == nc::J::Bool && cl->b) { const double away[3] = {0, -1e5, 0}; for (const CustomItem& c2 : customItems) world.setObject(c2.handle, away, 0, false); customItems.clear(); customGlbs.clear(); spins.resize(pickups.size()); }
+          if (cl && cl->t == nc::J::Bool && cl->b) { const double away[3] = {0, -1e5, 0}; for (const CustomItem& c2 : customItems) world.setObject(c2.handle, away, 0, false); customItems.clear(); spins.resize(pickups.size()); }
           else if (haveWorld && customItems.size() < CUSTOM_ITEMS) { double size = j.num("size", 0); const auto visual = pickupVisuals.find(j.str("classname")); if (!(size > 0)) size = visual == pickupVisuals.end() ? 26 : visual->second.size;
             const uint32_t glow = visual == pickupVisuals.end() ? 0xffffffu : visual->second.glow;
-            CustomGlb item{nc::unbase64(j.str("glb")), size, glow}; const int h = world.addObjectGlb(item.glb, size, glow); if (h >= 0) customGlbs.push_back(std::move(item)); if (h >= 0) customItems.push_back({h, {cur.pos[0] + 40 * sin(g_input.yaw), cur.pos[1] + 15, cur.pos[2] + 40 * cos(g_input.yaw)}}); if (h >= 0) addSpin(customItems.back().pos); nc::logf("custompickup: %s", h >= 0 ? "placed" : "refused"); } }
+            const int h = world.addObjectGlb(nc::unbase64(j.str("glb")), size, glow); if (h >= 0) customItems.push_back({h, {cur.pos[0] + 40 * sin(g_input.yaw), cur.pos[1] + 15, cur.pos[2] + 40 * cos(g_input.yaw)}}); if (h >= 0) addSpin(customItems.back().pos); nc::logf("custompickup: %s", h >= 0 ? "placed" : "refused"); } }
         else if (op == "spray") {   // the page's sprays (it decides which exist and computes their geometry): {id, mv, pos, normal, right, up, size, verts, w, h, rgba} | {id, remove} | {clear}
           const nc::J* cl = j.get("clear"); const nc::J* rm = j.get("remove"); const int id = (int)j.num("id", 0);
           if (!haveWorld) continue;
@@ -2111,7 +2045,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           syncRenderPhysics();
           if (sharedMatch && nc::matchOp(QC_MATCH_RELOAD, nc::inputSeconds(nc::qpcNow())) < 0)
             nc::fatal("sim: match reload refused");
-          followSounds.clear();
+          audio.watchedClear();
           advertiseMode();
           syncPickups();
           resetPickupSpins();
@@ -2144,10 +2078,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           g_input.quitRequested = true;
         } else if (name == "taunt" && (pageSoundFeed || (!host && haveAudio))) {
           if (followN >= 0) continue;
-          QcCue cue{};
-          cue.gain = nc::inputSeconds(nc::qpcNow());
-          if (nc::soundEvent(QC_SOUND_TAUNT, cue) == 0 && haveNet)
-            hub.sendText("{\"type\":\"taunt\",\"voice\":" + nc::jsonQuote(g_set->voice) + "}");
+          hub.taunt(g_set->voice);
         } else if (name == "chat" || name == "teamChat") {
           nc::logf("chat: %s key, hud %d", name == "chat" ? "chat" : "team chat", int(haveHud));
           if (!haveHud) continue;
@@ -2225,16 +2156,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       viewItemsDirty = false;
     }
     if (followN > 0 && haveFollow) { for (int k = 0; k < 3; ++k) { cur.pos[k] = followPose.pos[k]; cur.vel[k] = followPose.vel[k]; } cur.crouched = followPose.crouched != 0; g_input.yaw = followPose.yaw; g_input.pitch = followPose.pitch; qc_sim_trail_push(cur.pos[0], cur.pos[2]); }   // the camera, speedometer and minimap are the followed player's
-    if (sharedMatch) nc::matchHud(sessionHud);
-    if (haveNet && sharedMatch) {
-      const int board = (optPql ? 0 : 3) + (optHook ? 2 : optWeaponS ? 0 : 1);
-      for (int kind = 0; kind < 3; ++kind) {
-        if (speedRevision[kind] == sessionHud.boardRevision[kind]) continue;
-        speedRevision[kind] = sessionHud.boardRevision[kind];
-        hub.fact(QC_NET_SPEED, board, kind | ((sessionHud.boardCarried & (1u << kind)) ? 4 : 0),
-                 sessionHud.boardSpeed[kind]);
-      }
-    }
+    if (sharedMatch) qc_ses_hud(&sessionHud);
+    if (haveNet && sharedMatch) hub.speeds(sessionHud);
     const auto liveNumbers = [&](nc::HudNumbers& n) {
       if (sharedMatch) nc::Sim::hudNumbers(sessionHud.numbers, n);
       else sim.hudFrame(n);
@@ -2246,18 +2169,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
             e.type == QC_EV_IMPACT || e.type == QC_EV_WEAPON_PICKUP || e.type == QC_EV_PICKUP))
           routeTrace.add("simulation-event", 1, "type=%d weapon=%d id=%d", e.type, e.weapon, e.id);
         if (e.type == QC_EV_SHOT) { const auto g = gunHandle.find(e.weapon); if (followN < 0 && g != gunHandle.end()) world.viewGunFired(g->second); }
-        if (haveNet && followN < 0) {
-          if (e.type == QC_EV_FIRE) {
-            hub.effect(QC_NET_FIRE, e.surface, e.weapon, optPql ? 1 : 2,
-                       e.pos, e.dir[0], e.dir[1]);
-          } else if (e.type == QC_EV_MAP_SHOOTER) {
-            const bool aimed = (e.surface & QC_MAP_SHOOTER_AIMED) != 0;
-            hub.effect(QC_NET_SHOT, aimed, e.id, optPql ? 1 : 2, aimed ? e.to : nullptr);
-          } else if (e.type == QC_EV_HOOK_UPDATE)
-            hub.effect(QC_NET_HOOK, e.id ? 2 : 1, 0, 0, e.id ? e.pos : nullptr);
-          else if (e.type == QC_EV_HOOK_END)
-            hub.effect(QC_NET_HOOK, 0, 0, 0, nullptr);
-        }
+        if (haveNet) hub.event(nc::Sim::record(e));
         if (e.type == QC_EV_RESET) pushRun = -1;
       }
       if (g_simOut) {   // the page's state push: events (all but the per-tick weapon flight updates: pickups, start speed, checkpoints, jump speeds ...) plus the core's taint and run state, which follow the core even without events. Sent with events, when taint or run change, and 4 times a second while the clock runs
@@ -2295,15 +2207,17 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
                  | (followN > 0 ? QC_COMPOSE_FOLLOWING : 0) | (ghostClock.running ? QC_COMPOSE_FOLLOW_RUNNING : 0) | (ghostClock.paused ? QC_COMPOSE_FOLLOW_PAUSED : 0);
       qc_ses_compose(&in, &compose);
     }
-    MmCfg mc;
+    MmCfg mc; CrHudFacts hudFacts{}; uint32_t mapWanted = 0;
     if (optSim && haveHud && haveWorld) {
       { std::lock_guard<std::mutex> lk(g_mmMu); mc = g_mm; }
       mmView = QcMinimapOut{};
       if (mc.have && g_set->minimap != 0) {
-        if (!(mc.flags & 1u)) {   // the view and the ghost track window (the core's), on the whole map's bounds
+        hudFacts.flags |= CR_HUD_F_MINIMAP; hudFacts.minimapFlags = mc.flags; hudFacts.followed = followN < 0 ? -1 : followN;
+        bool rotate = false; mapWanted = hud.minimapWanted(rotate);
+        if (mapWanted & 1u) {   // the view and the ghost track window (the core's), on the whole map's bounds
           QcMinimapIn in{}; in.cx = mmCx; in.cz = mmCz; in.S = mmSide; in.px = cur.pos[0]; in.pz = cur.pos[2]; in.yaw = g_input.yaw; in.speed = hypot(cur.vel[0], cur.vel[2]); in.dt = std::min(0.1, ft); in.range = mc.range; in.speedScale = mc.speedScale;
           in.zoom = (int32_t)mc.zoom; in.ghostSample = compose.track ? compose.pathSample : -1;
-          in.flags = (mc.flags & 2u ? 0 : QC_MINIMAP_ROTATE) | (mmReset ? QC_MINIMAP_RESET : 0);
+          in.flags = (rotate ? QC_MINIMAP_ROTATE : 0) | (mmReset ? QC_MINIMAP_RESET : 0);
           if (qc_ses_minimap(&in, &mmView, mmGhost, QC_MINIMAP_TRACK_POINTS) != 0) mmView = QcMinimapOut{};
           else mmReset = false;
         }
@@ -2313,10 +2227,10 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     markStep(__LINE__);
     if (haveWorld) {
       if (optSim) {
-        const int count = nc::raceFlags(nullptr, 0);
+        const int count = qc_ses_race_flags(nullptr, 0);
         if (count >= 0 && count <= 1024) {
           raceFlags.resize((size_t)count);
-          if (!count || nc::raceFlags(raceFlags.data(), count) == count) {
+          if (!count || qc_ses_race_flags(raceFlags.data(), count) == count) {
             while (raceFlagHandles.size() < raceFlags.size()) { const int h = world.addRaceFlag(); if (h < 0) break; raceFlagHandles.push_back(h); }
             for (size_t i = 0; i < raceFlags.size() && i < raceFlagHandles.size(); ++i) { const auto& f = raceFlags[i]; const double dx = f.origin[0] - camera.eye[0], dy = f.origin[1] + 150 - camera.eye[1], dz = f.origin[2] - camera.eye[2];
               world.setRaceFlag(raceFlagHandles[i], f.origin, f.kind, f.taken != 0, f.expected == 1, std::max(1.0, sqrt(dx*dx + dy*dy + dz*dz) / 700.0)); }
@@ -2340,7 +2254,9 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       }
     }
     const bool following = followN > 0 && haveFollow;
-    if (haveHud) hud.setPlayerHudView(followN < 0, following);
+    { static bool wasFree = false; const bool now = g_input.mouseFree(); if (wasFree && !now) appPointer(CR_POINTER_LEAVE, 0, 0, 0, 0, 0); wasFree = now; }   // the game took the mouse back
+    hudFacts.followed = followN < 0 ? -1 : followN;   // the HUD's raw facts of this frame: what they mean is the core's to decide
+    hudFacts.flags |= (following ? CR_HUD_F_FOLLOW_POSE : 0) | (host ? CR_HUD_F_EMBEDDED : 0) | (tabHeld ? CR_HUD_F_TAB_DOWN : 0);
     nc::HudNumbers gunState{};
     if (optSim && !gunHandle.empty()) liveNumbers(gunState);
     if (sharedMatch && haveHud) {
@@ -2411,13 +2327,18 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     markStep(__LINE__);
     vkResetCommandBuffer(cb, 0); VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; vkBeginCommandBuffer(cb, &bi);
     if (optBench) { vkCmdResetQueryPool(cb, qpool, 0, 4); vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool, 0); }
-    bool poseReady = false;
-    markStep(__LINE__);
     const SceneTarget target = beginScene(haveWorld ? &world : nullptr, *g_set, idx);
+    nc::GpuExecutor::ViewInput viewNow;   // this frame's raw pass switches + camera clips; the core answers with its projection / far plane / switches (gpuExec.view)
+    if (haveWorld) {
+      world.viewInput(viewNow, *g_set, sc.w, sc.h, optSim && haveCamera ? camera.fovY : fov);
+      world.setExecutor(&gpuExec); world.syncScenePass();   // the in-scene phase's pass (pipelines of colour format CR_GPU_FORMAT_SCENE are built against it)
+    }
+    gpuExec.frame(cb, sc.w, sc.h, &postNow, &viewNow);   // the core's own passes (offscreen; before the scene), from its records
+    bool poseReady = false;
     std::function<void(VkCommandBuffer)> overlay;
     const auto drawHud = [&](VkCommandBuffer b) {
       float box[4];
-      if (mmView.w > 0 && hud.minimapBox(sc.w, sc.h, box)) {
+      if (mmView.w > 0 && hud.minimapBox(box)) {
         const int64_t start = optBench ? nc::qpcNow() : 0;
         uint64_t allocs = 0;
         struct AllocationScope {
@@ -2442,9 +2363,10 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       if (optSim && haveCamera) {
         memcpy(p_listener, camera.eye, sizeof camera.eye);
         fov = camera.fovY;
-        cam = nc::makeCameraView(camera.eye, camera.quaternion, (double)sc.w / sc.h, camera.fovY, world.farPlane());
+        cam = nc::makeCameraView(camera.eye, camera.quaternion);
         poseReady = true;
-      } else cam = nc::makeCamera(eye, yaw0 + (optOrbit ? t * 20.0 : 0.0), pitch, (double)sc.w / sc.h, fov, world.farPlane());
+      } else cam = nc::makeCamera(eye, yaw0 + (optOrbit ? t * 20.0 : 0.0), pitch);
+      world.useFrameView(gpuExec.view(), cam);   // the core's projection + pass switches
       if (optSim) {
         if (haveHud && !sharedMatch) {
           const bool showHistory = chatHistory || (camera.inputFlags & 1u);   // Tab held shows the history too
@@ -2471,12 +2393,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           if (followN >= 0) {
             hudKeys = 0;
             if (following) {
-              if (coreProvidesHudKeys) {
-                coreKeys = nc::matchHudKeys(followN);
-                if (coreKeys >= 0) hudKeys = static_cast<uint32_t>(coreKeys);
-              }
-              else if (watchedKeysGeneration == hub.generation() &&
-                       nc::isFollowedSender(followN, watchedKeysSender)) hudKeys = watchedKeys;
+              coreKeys = qc_ses_hud_keys(followN);
+              if (coreKeys >= 0) hudKeys = static_cast<uint32_t>(coreKeys);
             }
           }
           const double* feet = followN < 0 ? cur.pos : following && !(followPose.flags & (4 | 8)) ? followPose.pos : nullptr;
@@ -2488,17 +2406,15 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
             slickBelow = qc_dry_slick_below(feet) == 1;
             slickCheckAt = ta + 0.1;
           }
-          hud.setLive(g_input.pitch * 180.0 / M_PI, slickBelow, hudKeys, sim.liquid());
+          hudFacts.pitch = g_input.pitch; hudFacts.keys = hudKeys; hudFacts.contents = (uint32_t)sim.liquid(); if (slickBelow) hudFacts.flags |= CR_HUD_F_SLICK;
           if (traceFollowHud && followN > 0) {
-            const int hasTemplate = hud.hasInputCmdsTemplate();
-            if (coreKeys != tracedCoreKeys || int(hudKeys) != tracedHudKeys || hasTemplate != tracedTemplate) {
-              nc::logf("follow HUD element 12: follow=%d pose=%d template=%d coreKeys=%d liveKeys=%u",
-                       followN, following, hasTemplate, coreKeys, hudKeys & 63u);
-              tracedCoreKeys = coreKeys; tracedHudKeys = int(hudKeys); tracedTemplate = hasTemplate;
+            if (coreKeys != tracedCoreKeys || int(hudKeys) != tracedHudKeys) {
+              nc::logf("follow HUD keys: follow=%d pose=%d coreKeys=%d liveKeys=%u",
+                       followN, following, coreKeys, hudKeys & 63u);
+              tracedCoreKeys = coreKeys; tracedHudKeys = int(hudKeys);
             }
           }
         }
-        if (haveHud && host && !tabHeld) hud.tabSetHeld(false);   // embedded: the board shows only while Tab is physically down
         if (haveWorld) {   // the other players and the leaderboard ghost: the core's node records for this frame's camera
           QcPeerCamera pc; for (int k = 0; k < 3; ++k) { pc.eye[k] = cam.pos[k]; pc.forward[k] = -cam.view[k * 4 + 2]; }
           memcpy(pc.quat, camera.quaternion, sizeof pc.quat);
@@ -2525,21 +2441,24 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           }
         }
         if (optSim && haveHud && haveWorld) {
-          TextMinimapState st{};
-          st.px = cur.pos[0]; st.pz = cur.pos[2];
-          st.flags = mc.flags; st.boxPx = mc.boxPx; st.trailColor = mc.trailColor; st.ghostColor = mc.ghostColor;
-          st.fovTenths = (uint32_t)lround(g_set->fov * 10); st.x = mc.x; st.y = mc.y; st.scale = mc.scale;
+          CrHudFacts& st = hudFacts;
+          st.playerX = cur.pos[0]; st.playerZ = cur.pos[2]; st.fovSetting = g_set->fov;
+          st.minimapBox = mc.boxPx; st.minimapTrailColor = mc.trailColor; st.minimapGhostColor = mc.ghostColor; st.minimapX = mc.x; st.minimapY = mc.y; st.minimapScale = mc.scale;
           static float trailBuf[2000];
-          if (followN != 0 && mmView.w > 0 && (mc.flags & 4u)) st.trailCount = (uint32_t)sim.trail(trailBuf, 1000);
-          hud.setMinimap(st, mmView, trailBuf, mmGhost);
+          if (mmView.w > 0) st.minimapView = (uint64_t)(size_t)&mmView;
+          if (mmView.w > 0 && (mapWanted & 2u)) { st.trailCount = (uint32_t)sim.trail(trailBuf, 1000); st.trail = (uint64_t)(size_t)trailBuf; }
+          st.ghost = (uint64_t)(size_t)mmGhost;
         }
-        if (optSim && haveHud) { uint8_t cg[136]; const bool have = sim.cgaz(cg); hud.setCgaz(g_cgazOn && have, cg, g_input.yaw * 180.0 / M_PI, 2 * atan(tan(fov * M_PI / 360) * ((double)sc.w / sc.h)) * 180 / M_PI, g_cgazY, g_set->cgazFull != 0 ? 2u : 0u); }   // the strafe HUD: this frame's view angle and horizontal fov
+        alignas(8) uint8_t cgazState[136];
+        if (optSim && haveHud) {   // the strafe HUD: the sim's snapshot, this frame's view angle and vertical fov
+          if (sim.cgaz(cgazState)) hudFacts.cgaz = (uint64_t)(size_t)cgazState;
+          hudFacts.yaw = g_input.yaw; hudFacts.fovY = fov; hudFacts.cgazY = g_cgazY; if (g_cgazOn) hudFacts.flags |= CR_HUD_F_CGAZ; if (g_set->cgazFull != 0) hudFacts.flags |= CR_HUD_F_CGAZ_FULL;
+        }
         if (haveHud) {
           nc::HudNumbers hn;
           liveNumbers(hn);
-          hn.fps = g_set->showFps != 0 ? shownFps : -1;
-          hn.hideVitals = followN == 0;
-          hud.prepare(cb, sc.w, sc.h, hn);
+          hudFacts.fps = shownFps; if (g_set->showFps != 0) hudFacts.flags |= CR_HUD_F_SHOW_FPS;
+          hud.prepare(cb, sc.w, sc.h, hn, hudFacts);
           overlay = [&drawHud](VkCommandBuffer b) { drawHud(b); };
         }
         if (optSim && haveWorld) {   // the sim's weapon events -> the effects: shots kick the gun, hits leave marks and sparks, projectiles fly, explosions flash, the rail draws its beam
@@ -2597,7 +2516,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
 #if !defined(NC_WINDOWS)
       writeWorldReport();
 #endif
-      endScene(target, *g_set, idx, overlay);
+      endScene(gpuExec, target, idx, overlay);
     } else {
       const float k = optRunway ? 0.12f : 0.15f + 0.1f * (float)((frames / 30) & 1);   // no world: a steady dark colour for the runway (not drawn yet), the diagnostic flash otherwise
       clearFrame(idx, optRunway ? VkClearColorValue{{0.12f, 0.14f, 0.18f, 1}} : VkClearColorValue{{k, 0.05f, 0.1f, 1}}, nullptr);
@@ -2647,13 +2566,13 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       audio.setListener(p_listener, g_input.yaw);
       if (!optSound.empty() && nowQ >= nextTestSound) {
         nextTestSound = nowQ + 2 * freq;
-        audio.play(optSound, nullptr);
+        audio.test(optSound);
       }
     }
     markStep(__LINE__);
     // The camera uses the pose sampled by the preceding peer frame.
     if ((pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) && following && !(followPose.flags & (4 | 8)))
-      followSounds.playThrough(followedFrameTime, followN);
+      audio.watchedDue(followedFrameTime, followN);
     drainAudio();
     if (presentReturned) latency.present(ticksRun, presentReturned);
     if (optSim && bool(camera.inputFlags & 1u) != inputHistory) {
@@ -2724,6 +2643,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   if (replayId) clearReplay();
   replay.reset();
   world.stopGraphics();
+  gpuExec.destroy();
   nc::destroyMatchGraphics(c, sc); gpuGuard.done = true;   // release all match resources before the next match
   stopStep("graphics-freed");
   stopStep("window-released");

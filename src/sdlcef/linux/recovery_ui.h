@@ -1,7 +1,7 @@
 // Independent native-drawn recovery card, available even without a renderer.
 // No borrowed CEF resources and no foreign recovery document/native bridge.
 // Draws BGRA pixels of size w x h; lw x lh is the window's logical size, which mouse clicks use.
-void RecoveryCard(uint32_t* pixels,int w,int h,int lw,int lh,const char* title,const char* action,bool confirmation=false) {
+void RecoveryCard(uint32_t* pixels,int w,int h,int lw,int lh,const char* title,const char* action,bool confirmation=false,const char* update="CHECK FOR UPDATE") {
   const char* alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789- .";
   const uint64_t glyphs[]={
     0x1f111f110e,0x0f110f110f,0x0e1101010e,0x0f1111110f,0x1f011f011f,0x01011f011f,
@@ -24,7 +24,7 @@ void RecoveryCard(uint32_t* pixels,int w,int h,int lw,int lh,const char* title,c
   color=rgb(.85f,.9f,1);text(action,w/2,h/2+15,std::max(2,std::min(3,w/220)));
   text(confirmation?"ESC CANCEL - ENTER INSTALL":"ALT-F4 TO CLOSE",w/2,h/2+65,2);
   if(lw<=0||lh<=0)return;
-  auto button=[&](int x,int width,const char* label){color=rgb(.18f,.24f,.33f);fill(x*w/lw,(lh/2+85)*h/lh,width*w/lw,40*h/lh);
-    color=rgb(.98f,.75f,.14f);text(label,(x+width/2)*w/lw,(lh/2+98)*h/lh,2);};
-  if(confirmation){button(lw/2-250,240,"CANCEL");button(lw/2+10,240,"CLOSE AND INSTALL");}else button(lw/2-130,260,"RETRY NOW");
+  auto button=[&](int x,int width,const char* label,int down=0){color=rgb(.18f,.24f,.33f);fill(x*w/lw,(lh/2+85+down)*h/lh,width*w/lw,40*h/lh);
+    color=rgb(.98f,.75f,.14f);text(label,(x+width/2)*w/lw,(lh/2+98+down)*h/lh,2);};
+  if(confirmation){button(lw/2-250,240,"CANCEL");button(lw/2+10,240,"CLOSE AND INSTALL");}else{button(lw/2-130,260,"RETRY NOW");button(lw/2-250,320,update,50);button(lw/2+80,170,"QUIT",50);}
 }

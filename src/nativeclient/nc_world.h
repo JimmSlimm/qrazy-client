@@ -1,8 +1,9 @@
-// The map: loads it into the render core, compiles the core's programs, owns the GPU side of the world (vertex/index buffers, textures, materials, pipelines, mirror/portal targets)
-// and draws the frame plan's passes exactly as the core lists them. Nothing here decides what is visible, in what order, or which GLSL runs.
+// The map: loads it into the render core, owns the GPU side of the world and draws the passes and rows of the core's scene tables exactly as it lists them.
+// Nothing here decides what is visible, in what order, or which shaders run.
 #pragma once
 #include "nc_vk.h"
 #include "nc_assets.h"
+#include "nc_gpuexec.h"
 #include <functional>
 #include <memory>
 #include <string>
@@ -11,39 +12,25 @@
 struct QcMinimapOut;
 struct QcShadow;
 struct QcPeerNode;
+struct QcSettings;
 
 namespace nc {
 
 struct CameraIn { double view[16], proj[16], pos[3]; double fovY = 100, nearZ = 1, farZ = 20000; };   // the live camera takes its clips from the core (rc_camera_clips); the defaults are the diagnostic camera's
 
 struct WorldStats {
-  int batches = 0, vertices = 0, indices = 0, programs = 0, materials = 0, surfaces = 0;
-  int passes = 0, worldDraws = 0, objectDraws = 0, objectEntriesSkipped = 0, pipelines = 0, texturesLoaded = 0, texturesMissing = 0;
+  int batches = 0, programs = 0;
+  int passes = 0, worldDraws = 0, objectDraws = 0, pipelines = 0, texturesLoaded = 0, texturesMissing = 0;
   double loadSeconds = 0, planMs = 0, recordMs = 0;   // planMs / recordMs: CPU time of the last frame
 };
 
 // r_renderScale / r_gamma / r_contrast (nc_post.inl): resize() only when the wanted size differs (the GPU is idle then), record() after the scene is in `fb`.
 struct PostPass {
-  bool highAo = false;
-  // Matches the fragment shader's std430 push constants. Fits Vulkan's 128-byte minimum.
-  struct Parameters {
-    float exponent, contrast, strength, ao;
-    int32_t offsets[12][2], margin[2], size[2];
-  } params{};
-  static_assert(sizeof(Parameters) == 128);
-  Image color, depth; VkFramebuffer fb = VK_NULL_HANDLE; int w = 0, h = 0; VkPipeline pipe = VK_NULL_HANDLE; VkPipelineLayout layout = VK_NULL_HANDLE; VkDescriptorSet set = VK_NULL_HANDLE; VkSampler sampler = VK_NULL_HANDLE;
+  Image color, depth; VkFramebuffer fb = VK_NULL_HANDLE; int w = 0, h = 0;
   uint32_t generation = 0;   // counts resizes: `color.view` is a new image after each
-  Image halfAo;
-  VkRenderPass aoPass = VK_NULL_HANDLE;
-  VkFramebuffer aoFb = VK_NULL_HANDLE;
-  VkPipeline aoPipe = VK_NULL_HANDLE;
   bool msDepth = false;   // ambient occlusion with MSAA: reads the scene's multisampled depth. Set before the first resize().
   bool resolvedDepth = false;   // msDepth only: the scene pass hands over a one-sample depth already in the read layout
-  VkImage msImage = VK_NULL_HANDLE; uint32_t msBound = 0;
-  void bindDepth(const Context& c, const Image& sceneDepth, uint32_t sceneGeneration);   // msDepth only, after SceneTargets::update
   void resize(const Context& c, VkRenderPass screenPass, int w, int h);
-  void record(VkCommandBuffer cb, VkRenderPass screenPass, VkFramebuffer target, int sw, int sh, double gamma, double contrast,
-              const std::function<void(VkCommandBuffer)>& overlay = nullptr);
 };
 
 class World {
@@ -79,18 +66,15 @@ class World {
   const char* takeGraphicsNotice();
   void updateGraphics();
   void setPicmip(int level);
-  bool physicsMatters() const;   // the loaded map's brush models differ between PQL and VQL
   void unload();   // frees the GPU side and every handle; load() again afterwards (settings and objects are the caller's to set again; onProgress stays)
-  void setPhysics(bool vql);   // which physics version is shown: before load(), or on a loaded map when renderPhysicsInstant() (else unload and load again)
+  void setPhysics(bool vql);   // which physics version is shown: before load(), or on a loaded map (shown from the next frame)
   void refreshPicmip();   // render thread, after the previous frame's fence and before recording
-  void setRender(bool sortTranslucent, bool volumeFog, bool fastSky);   // r_sortTranslucent, r_volumeFog, r_fastSky: any time after load
   // cg_ghostPath: the ghost's route as two lines (ghost-path.js). Build once per track (rows = stride 14: t x y z ... teleport counter in 13); draw every frame (no allocation). k = the sample the ghost is at; resW / resH in layout pixels.
   void buildGhostPath(const double* rows, int n);
   void drawGhostPath(bool on, int k, double width, double opacity, const double linearRgb[3], double resW, double resH);
   // Anti-aliasing: how the pass to the screen is drawn from the next record() on. samples > 1: record() gets a framebuffer of scenePass and no overlay; samples 1: the screen pass given to load().
-  // Mirror / portal targets and the minimap stay single sample. A change builds the pipelines already in use for the new count.
+  // Mirror / portal targets and the minimap stay single sample. A change builds the pipelines for the new count at once.
   void setSceneSamples(VkRenderPass scenePass, VkSampleCountFlagBits samples);
-  void setMirrors(bool on);   // r_mirrors: off = no mirror / portal passes (the surfaces draw their ordinary material)
   // Weapon effects (the sim reports them as events): impact marks (style 0 bullet, 1 rail burn, 2 rail glow, 3 scorch, 4 plasma, 5 plasma burn; radius <= 0 = the style's own), bullet sparks, an explosion's expanding sphere,
   // projectiles (weapon 5 rocket, 4 grenade, 8 plasma, 9 BFG) and the rail beam. Call fxUpdate once per frame with the frame's time step and camera.
   void fxMark(int style, const double pos[3], const double normal[3], double radius, bool runway);
@@ -98,7 +82,6 @@ class World {
   // The page's sprays, drawn as it computed them (its op "spray"): a textured square laid on a surface, or the cut triangle list in the square's own -0.5..0.5 coordinates.
   // mover > 0: pos / normal / right / up are in that BSP model's local frame and the spray rides its pose. One spray per id; a repeated id replaces it, the oldest goes when all slots are taken.
   struct SprayIn { int id = 0, mover = 0; double pos[3] = {}, normal[3] = {}, right[3] = {}, up[3] = {}, size = 64; std::vector<float> verts; /* x y per vertex; empty = the whole square */ std::vector<uint8_t> rgba; int w = 0, h = 0; };
-  static constexpr int SPRAY_SLOTS = 64, SPRAY_VERTICES = 4608;
   bool spray(const SprayIn& in);
   void removeSpray(int id);   // 0 = all
   void fxBlast(int weapon, const double pos[3], double radius, const double* normal = nullptr, bool ghost = false);   // normal: the surface (the plasma splash faces it; null = the camera)
@@ -129,16 +112,13 @@ class World {
   void viewGunEmptied(int handle);   // the trigger pulled with no ammo
   // Each frame: which weapon node is held (-1 none) and the rig numbers for rc_viewgun_place (cg_drawGun, cg_gunX/Y/Z, the walk bob scale, the switch drop 0..1, the bob 0..1, the recoil 0..1).
   void placeViewGun(int heldHandle, const double* p);
-  // Each frame with cg_drawGun: the core's view weapon look (rc_viewgun_look). Nothing with a core without it.
+  // Each frame with cg_drawGun: the core's view weapon look (rc_viewgun_look).
   void setViewGunLook(double drawGun);
   void setGunGlow(uint32_t mask, double time);   // the view weapons' powerup bands: 1 quad, 2 battle suit, 4 haste
   // A flat text board facing -z at (0, yCentre, z), 2 halfW x 2 halfH, textured with an RGBA bitmap, unlit and transparent (the runway's START / FINISH / checkpoint boards). Needs the objects-only scene.
   int addBoard(const uint8_t* rgba, int w, int h, double z, double yCentre, double halfW, double halfH, double yaw);
-  // The scene fog of an objects-only scene, set BEFORE adding models (the program variants depend on it): mode 0 none / 1 exponential (FogExp2), colour in linear rgb, density, and the clear colour (sRGB).
-  void setFog(int mode, const float linearRgb[3], float density, const float clearSrgb[3]);
   // Where to stand: the first info_player_start / deathmatch (three.js axes). false = the map has none.
   bool spawn(double eye[3], double& yawDeg) const;
-  std::string entityClass(int index) const;   // classname of BSP entity `index` (lump order), "" when none
   // Plans the frame, records every pass (mirror/portal targets first, then the world into `mainFb`). The command buffer is in the recording state. time in seconds.
   // poses: fp::Pose records (64 bytes) indexed by BSP model index, nPoses of them; null/0 = every mover at rest.
   void record(VkCommandBuffer cb, VkFramebuffer mainFb, int w, int h, const CameraIn& cam, double time, const uint8_t* poses = nullptr, int nPoses = 0,
@@ -149,8 +129,15 @@ class World {
                      double time, const uint8_t* poses, int nPoses, VkQueryPool timestamps);
   const WorldStats& stats() const;
   const double* mapBounds() const;   // min xyz and max xyz in scene axes
-  double farPlane() const;
+  // The raw values of the core's CR_VIEW_INPUT (camera clips, the map's bounds; zeros = none), and its answer: cam then carries the core's projection, clips and fov, and
+  // this frame's pass switches come from the core. False = the core sent no view (logged).
+  void viewInput(GpuExecutor::ViewInput& in, const QcSettings& s, int width, int height, double fovY) const;
+  bool useFrameView(const gpu::FrameViewDesc* view, CameraIn& cam);
+  // Step 3 (in-scene phase): the executor whose in-scene draws (GpuExecutor::sceneFlush) are merged into the main view's draw list, and the sync of its scene pass before each frame().
+  void setExecutor(GpuExecutor* exec);
+  void syncScenePass();
   void warmPipelines();
+  void warmGraphics(int width, int height);   // end of a load: builds the bloom / relief the settings want, so nothing compiles in play
   void prepareReplayEffects();
 
   // Fit the pickup to size, or create its marker. setObject places the resulting handle each frame.
@@ -168,7 +155,8 @@ class World {
 };
 
 // A look-from camera in the game's three.js axes (yaw 0 looks along +x, 90 along -z). Perspective, vertical fov in degrees.
-CameraIn makeCamera(const double eye[3], double yawDeg, double pitchDeg, double aspect, double fovYDeg, double farZ);
-CameraIn makeCameraView(const double eye[3], const double quat[4], double aspect, double fovYDeg, double farZ);
+// The projection, fov and clips are the core's (World::useFrameView).
+CameraIn makeCamera(const double eye[3], double yawDeg, double pitchDeg);
+CameraIn makeCameraView(const double eye[3], const double quat[4]);
 
 }  // namespace nc

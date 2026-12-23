@@ -1,5 +1,6 @@
 #pragma once
 
+#include "nc_gpuexec.h"
 #include "nc_hud.h"
 #include "nc_audio.h"
 #include "nc_json.h"
@@ -14,12 +15,15 @@ namespace nc {
 class ReplayView {
 public:
   ~ReplayView();
-  bool open(const Context& context, VkRenderPass pass, const FileSource& files,
+  bool open(const Context& context, VkRenderPass pass, VkRenderPass postPass, const FileSource& files,
             const ReplayOpen& run, const std::string& fonts, const std::string& hudAssets,
             float pixelDensity, std::string& error);
-  // This frame's simulation, effects, sound and HUD (outside any render pass). False before the first clock.
+  bool playable() const;   // prepared, and the page's clock came
+  // This frame's simulation, effects, sound and HUD, and the core's records for the scene that follows (outside any render pass; post: what the scene's target was set up for). False = nothing to draw.
   bool update(VkCommandBuffer command, uint32_t width, uint32_t height,
-              ReplayClock::Clock::time_point now, double& time);
+              ReplayClock::Clock::time_point now, const GpuExecutor::PostInput& post, double& time);
+  GpuExecutor& executor() { return *executor_; }
+  ResourceSet& executorResources() { return executorResources_; }   // what the executor makes outside update()
   // The scene of the last update() into the shared frame's target of targetWidth x targetHeight; overlay is null when the HUD goes in a later pass.
   void record(VkCommandBuffer command, VkFramebuffer target, int targetWidth, int targetHeight,
               const std::function<void(VkCommandBuffer)>& overlay);
@@ -41,17 +45,16 @@ public:
 
 private:
   ReplaySession replay_;
-  void playCue(const QcCue& cue);
   void applyClient(const std::string& json);
   CameraIn camera_{};
-  double frameTime_ = 0, speedMax_ = 1200;
+  double frameTime_ = 0;
   uint32_t height_ = 0, viewPixels_ = 0;
   int poseCount_ = 0;
   FileSource files_;
   Audio audio_;
-  std::vector<QcCue> cues_;
-  bool audioReady_ = false, preloaded_ = false;
-  ResourceSet hudResources_;
+  bool audioReady_ = false, asked_ = false, preloaded_ = false;
+  ResourceSet hudResources_, executorResources_;
+  std::unique_ptr<GpuExecutor> executor_;   // of the replay's core; null while none is open
   World world_;
   Hud hud_;
   Context context_{};

@@ -1,5 +1,6 @@
 #pragma once
 #include <string_view>
+#include "../../nativeclient/nc_loopback_routes.h"
 
 #ifndef QRAZY_DEV_MODE
 #define QRAZY_DEV_MODE 0
@@ -19,7 +20,7 @@ constexpr bool ParseLaunch(std::wstring_view args, bool& local) {
   local = QRAZY_DEV_MODE || args == LocalhostSwitch;
   return true;
 }
-constexpr const char* Origin(bool local) { return local ? LocalOrigin : LiveOrigin; }
+constexpr const char* Origin(bool local, bool privateServer = false) { return !local ? LiveOrigin : privateServer ? nc::privateServer::home : LocalOrigin; }
 constexpr const wchar_t* Profile(bool local) {
   return local ? L"profile-sdlcef-windows-dev" : L"profile-sdlcef-windows";
 }

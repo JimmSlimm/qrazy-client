@@ -4,6 +4,7 @@
 #pragma once
 #include "nc_coretable.h"
 #include "qrazy_core_api.h"
+#include "core_records.h"
 #include "render_core.h"
 #include "text_api.h"
 #include <string>
@@ -11,27 +12,6 @@
 #include <vector>
 
 namespace nc {
-struct CoreNet {
-  decltype(&qc_ses_net_in) in = nullptr;
-  decltype(&qc_ses_net_out) out = nullptr;
-  decltype(&qc_ses_net_state) state = nullptr;
-  decltype(&qc_ses_net_fact) fact = nullptr;
-  decltype(&qc_ses_net_effect) effect = nullptr;
-  explicit operator bool() const { return in && out && state && fact && effect; }
-};
-const CoreNet& coreNet();
-double followSoundTime(int slot, double receivedAt);
-struct RaceFlag { double origin[3]; int32_t kind, taken, expected, reserved; };
-int raceFlags(RaceFlag* out, int capacity);
-using BatchSpriteReader = const float* (*)(int);
-using ReliefV1 = decltype(&rc_relief_live_v1);
-ReliefV1 reliefReader();
-BatchSpriteReader batchSpriteReader();
-bool renderPhysicsSupported();
-void setRenderPhysicsMode(bool vql);
-bool renderPhysicsInstant();   // the core builds both modes into one world and only switches what it shows
-void setRenderPhysicsVisible(bool vql);   // after the world is prepared; nothing with a core without that   // before the world is batched; nothing with a core that lacks the optional export
-
 struct CoreCandidate { std::string path, name, sha; long long build = 0; };
 
 // Every well-named file in `dirs`, best (highest build) first. Does not check hashes.
@@ -41,13 +21,7 @@ std::vector<CoreCandidate> listCores(const std::vector<std::string>& dirs);
 // On success `used` names what is loaded. On failure `why` says what to tell the player.
 bool loadCore(const std::vector<std::string>& dirs, const std::string& devPath, int interfaceVersion, std::string& used, std::string& why);
 void* coreModule();   // the loaded library (windows: HMODULE), for the delay-load hook
-// A second instance of the loaded core, used only as the view weapon's clip player (rc_clips_*: one player per instance). Null when it cannot be opened. First use loads it.
-struct ClipCore {
-  decltype(&rc_reset) reset; decltype(&rc_alloc) alloc; decltype(&rc_clips_load) load; decltype(&rc_clips_reset) restart;
-  decltype(&rc_clips_fired) fired; decltype(&rc_clips_emptied) emptied; decltype(&rc_clips_update) update; decltype(&rc_clips_out) out;
-};
-const ClipCore* clipCore();
-// Optional interface-14 replay exports. The live core is probed without loading a copy.
+// The replay exports, called on a private copy of the core (ReplayCoreInstance).
 struct ReplayCore {
   decltype(&qc_rp_log) log = nullptr;
   decltype(&qc_rp_begin) begin = nullptr;
@@ -62,13 +36,9 @@ struct ReplayCore {
   decltype(&qc_rp_fx_commands) fx_commands = nullptr;
   decltype(&qc_rp_shots) shots = nullptr;
   decltype(&qc_rp_end) end = nullptr;
-  decltype(&text_hud_replay_bar) bar = nullptr;
   decltype(&text_hud_replay_hit) hit = nullptr;
   decltype(&text_hud_replay_strip) strip = nullptr;
 };
-bool coreHasReplay();
-bool coreHasReplayTracks();
-bool bindReplayCore(void* module, ReplayCore& out);
 struct ReplaySetup {
   decltype(&qc_ses_settings) settings = nullptr;
   decltype(&qc_sim_set_voice) voice = nullptr;
@@ -103,12 +73,12 @@ private:
   std::wstring copy_;
 #endif
 };
-bool coreHasMatchHud();
-const double* viewGunLook(double drawGun);   // rc_viewgun_look: 8 doubles, or nullptr with a core without the optional export (no override)
-void chatLineSpacing(uint32_t percent);   // nothing with a core without the optional export
+bool coreFrameExchange(const uint8_t* records, uint32_t len, uint8_t* out, uint32_t cap, uint32_t& outLen);   // core_frame of the core this thread uses now (the live one, or the open replay's copy); false = no answer
+// The same on the live core whichever core the renderer uses (a replay has its own): the hub and the match go on behind it. False = no answer. Only from the thread that owns the live core.
+bool coreLiveExchange(const uint8_t* records, uint32_t len, uint8_t* out, uint32_t cap, uint32_t& outLen);
+bool pageCoreExchange(const uint8_t* records, uint32_t len, uint8_t* out, uint32_t cap, uint32_t& outLen);   // on the host thread's own instance of the core; false = none, another thread, or no answer
+bool pagePlan(std::string_view message, CrPageAnswer& plan);   // what a message of the page asks for (core_records.h, CR_PAGE_*); its rows stay valid until the next call. False as above
 int matchOp(QcMatchOp op, double a = 0, double b = 0, double c = 0, std::string_view text = {});
-int matchHud(QcHudFrame& out);
-int matchHudKeys(int followed);  // -1 if the optional core export is unavailable.
 
 // Background retrieval of a newer core from the selected channel.
 void startCoreUpdate(const std::string& cacheDir, const std::vector<std::string>& installed, bool staging, int interfaceVersion);

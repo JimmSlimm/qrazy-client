@@ -126,7 +126,9 @@ struct SlowCall {
 };
 TimerBeginClock pacing_clock;
 DesktopWorker desktop_worker,update_worker;
-static void ResetWorkers(){desktop_worker.Reset();update_worker.Reset();}
+constexpr int CardUpdateId=0x3fffffff;   /* the recovery card's own update command: works without the page */
+std::string card_update="CHECK FOR UPDATE";
+static void ResetWorkers(){desktop_worker.Reset();update_worker.Reset();if(card_update=="CHECKING...")card_update="CHECK FOR UPDATE";}
 #include "profile_lock.h"
 #include "desktop_policy.h"
 #include "window_state.h"
@@ -347,7 +349,7 @@ class App final : public CefApp, public CefRenderProcessHandler, public CefBrows
     native->SetValue("pacing", CefV8Value::CreateBool(CefCommandLine::GetGlobalCommandLine()->HasSwitch("qrazy-frame-pacing")), V8_PROPERTY_ATTRIBUTE_READONLY);
     context->GetGlobal()->SetValue("__qrazyBootstrap", native, V8_PROPERTY_ATTRIBUTE_NONE);
     CefRefPtr<CefV8Value> dispatch; CefRefPtr<CefV8Exception> exception;
-    bool ok = context->Eval(bridge_source + "(__qrazyBootstrap)", "qrazy-native-bridge", 1, dispatch, exception);
+    bool ok = context->Eval(bridge_source + "(__qrazyBootstrap,'linux')", "qrazy-native-bridge", 1, dispatch, exception);
     context->GetGlobal()->DeleteValue("__qrazyBootstrap");
     if (ok && dispatch && dispatch->IsFunction()) {
       bindings[browser->GetIdentifier()] = {context, dispatch};
@@ -477,13 +479,22 @@ class Client final :
     composing=false;
     if(browser)browser->GetHost()->ImeCancelComposition();
   }
-  bool install_confirmation=false;
+  bool install_confirmation=false,card_install=false;   /* card_install: asked from the recovery card */
   int install_reply=0;
+  bool MayClose() const {return DesktopPolicy::AllowCloseAction(closing,recovering&&!card_install,loading&&!card_install,captured,PageFocused(),hidden_check);}
+  void CardUpdate() {
+    if(card_update=="CHECKING..."||install_confirmation)return;
+    if(card_update=="INSTALL UPDATE"){card_install=install_confirmation=true;install_reply=CardUpdateId;return;}
+    auto request=Dict();request->SetString("op","update-check");request->SetList("args",CefListValue::Create());auto value=CefValue::Create();value->SetDictionary(request);
+    card_update=update_worker.Submit(CardUpdateId,update_worker.epoch.load(),CefWriteJSON(value,JSON_WRITER_DEFAULT))?"CHECKING...":"UPDATER BUSY - TRY AGAIN";
+  }
+  void CardQuit(){closing=true;}
   void ConfirmInstall(bool accepted) {
     if(!install_confirmation)return;
     install_confirmation=false;
     auto result=Dict();result->SetBool("ok",true);
-    if(!accepted||!DesktopPolicy::AllowCloseAction(closing,recovering,loading,captured,PageFocused(),hidden_check)){
+    if(!accepted||!MayClose()){
+      card_install=false;
       auto data=Dict();data->SetString("phase","cancelled");data->SetString("message","Installation cancelled. Qrazy remains open.");result->SetDictionary("data",data);Reply(install_reply,result);return;
     }
     auto request=Dict();request->SetString("op","update-install");request->SetList("args",CefListValue::Create());auto value=CefValue::Create();value->SetDictionary(request);
@@ -667,6 +678,11 @@ class Client final :
     if(server_retry.Due(now))Retry(true);
   }
   void Reply(int id,CefRefPtr<CefDictionaryValue> result,CefRefPtr<CefBinaryValue> binary=nullptr) {
+    if(id==CardUpdateId){
+      auto data=result->GetDictionary("data");const auto phase=data?data->GetString("phase").ToString():std::string();
+      card_update=!result->GetBool("ok")?"UPDATE FAILED - TRY AGAIN":phase=="ready"||phase=="cancelled"?"INSTALL UPDATE":"NO UPDATE - CHECK AGAIN";
+      return;
+    }
     auto data=Dict();data->SetString("type","reply");data->SetInt("id",id);data->SetDictionary("value",result);Send(data,binary);
   }
   void PumpDesktop() {
@@ -680,7 +696,7 @@ class Client final :
         auto data=response->GetDictionary("data");
         if(command&&response->GetBool("ok")&&data&&data->GetString("phase")=="close-required"&&
            (command->GetString("op")=="update-install")) {
-          if(DesktopPolicy::AllowCloseAction(closing,recovering,loading,captured,PageFocused(),hidden_check)) {
+          if(MayClose()) {
             close_action="install";closing=true;
           }else{response->SetBool("ok",false);response->SetString("error","Installation cancelled: return to the focused menu and select it again");}
         }
@@ -915,8 +931,12 @@ class Client final :
       auto args=msg->GetArgumentList();
       if(args->GetSize()==1 && args->GetType(0)==VTYPE_INT){
         int v=args->GetInt(0);
-        if(v==-1) qrazyOcclusionAvailable.store(false); else if(v>=200 && v<=300) qrazyOcclusionAvailable.store(true);
-        if(v>=0 && v<=100) qrazyImageStrength.store(v); else if(v>=200&&v<=300)qrazyOcclusion.store(v-200);
+        // Keep the 200 offset compatible with existing AO bridges.
+        if(v==-1) qrazyOcclusionAvailable.store(false);
+        else if(v>=200 && v<=300){
+          qrazyOcclusion.store(v-200);
+          qrazyOcclusionAvailable.store(true);
+        }
       }
       return true;
     }
@@ -944,7 +964,8 @@ class Client final :
     }
 #endif
     if (args->GetSize() != 3 || args->GetType(2)!=VTYPE_STRING || args->GetString(2).length()>1500000 || args->GetType(0) != VTYPE_STRING || args->GetType(1) != VTYPE_INT) return true;
-    const auto op = args->GetString(0).ToString(); int id = args->GetInt(1); if (id < 0) return true;
+    const int id = args->GetInt(1); if (id < 0 || id >= CardUpdateId) return true;
+    const auto op = args->GetString(0).ToString();
     auto result = Dict(); result->SetBool("ok", true);
     auto payload=CefParseJSON(args->GetString(2),JSON_PARSER_RFC);
     auto data_payload=payload&&payload->GetType()==VTYPE_DICTIONARY?payload->GetDictionary():nullptr;
@@ -1193,10 +1214,10 @@ class Client final :
   MenuPresenter::Result DrawCard(const char* title, const char* action, bool confirmation) {
     int w = 0, h = 0, lw = 0, lh = 0; SDL_GetWindowSizeInPixels(window, &w, &h); SDL_GetWindowSize(window, &lw, &lh);
     if (w <= 0 || h <= 0) return MenuPresenter::Result::Skipped;
-    const std::string key = std::string(title) + '|' + action + '|' + (confirmation ? '1' : '0') + '|' + std::to_string(w) + 'x' + std::to_string(h);
+    const std::string key = std::string(title) + '|' + action + '|' + (confirmation ? '1' : '0') + '|' + std::to_string(w) + 'x' + std::to_string(h) + card_update;
     if (key != card_key) {
       card_pixels.resize(static_cast<size_t>(w) * h);
-      RecoveryCard(card_pixels.data(), w, h, lw, lh, title, action, confirmation);
+      RecoveryCard(card_pixels.data(), w, h, lw, lh, title, action, confirmation, card_update.c_str());
       if (!menu_presenter.Upload(MenuPresenter::kCard, card_pixels.data(), w, h)) return MenuPresenter::Result::Failed;
       card_key = key; card_dirty = true;
     }
@@ -1310,6 +1331,7 @@ void Keyboard(Client* client, const SDL_KeyboardEvent& event) {
     if (down && !event.repeat) SDL_SetWindowFullscreen(window, !(SDL_GetWindowFlags(window)&SDL_WINDOW_FULLSCREEN));
     return;
   }
+  if((client->recovering||client->loading)&&down&&!event.repeat){if(event.scancode==SDL_SCANCODE_U)client->CardUpdate();else if(event.scancode==SDL_SCANCODE_Q)client->CardQuit();}
   if(client->recovering){if(down&&!event.repeat&&event.scancode==SDL_SCANCODE_R)client->Retry();return;}
   if(client->loading)return;
   if(down&&!event.repeat&&(event.mod&SDL_KMOD_CTRL)&&!(event.mod&(SDL_KMOD_ALT|SDL_KMOD_GUI))&&!captured&&PageFocused()) {
@@ -1507,8 +1529,8 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
     CefBrowserSettings bs; bs.windowless_frame_rate = pacing.active ? pacing.Target(render_rate) : render_rate; bs.background_color = CefColorSetARGB(255,0,0,0);
     auto preferences = CefDictionaryValue::Create();
 #ifdef QRAZY_NATIVE_VULKAN
-    preferences->SetBool("nativeReplay", nc::coreHasReplay());
-    preferences->SetBool("nativeReplayTracks", nc::coreHasReplayTracks());
+    preferences->SetBool("nativeReplay", true);
+    preferences->SetBool("nativeReplayTracks", true);
 #endif
     preferences->SetInt("desktopClock", QrazyDate::DesktopClock());
     if (!CefBrowserHost::CreateBrowser(info, client, Origin(), bs, preferences, nullptr)) return 7;
@@ -1648,6 +1670,10 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
           continue;
         }
         if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) Keyboard(client.get(),event.key);
+        if((client->recovering||client->loading)&&event.type==SDL_EVENT_MOUSE_BUTTON_UP&&event.button.button==SDL_BUTTON_LEFT&&SDL_GetKeyboardFocus()==window){ /* the card's lower row */
+          int w,h;SDL_GetWindowSize(window,&w,&h);const float x=event.button.x-w/2,y=event.button.y-h/2;
+          if(y>=135&&y<=175){if(x>=-250&&x<=70)client->CardUpdate();else if(x>=80&&x<=250)client->CardQuit();}
+        }
         if((client->recovering||client->loading)&&event.type==SDL_EVENT_MOUSE_BUTTON_UP&&event.button.button==SDL_BUTTON_LEFT&&!server_retry.pending&&SDL_GetKeyboardFocus()==window){
           int w,h;SDL_GetWindowSize(window,&w,&h);
           if(event.button.x>=w/2-130&&event.button.x<=w/2+130&&event.button.y>=h/2+85&&event.button.y<=h/2+125)client->Retry();

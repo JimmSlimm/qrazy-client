@@ -1,6 +1,9 @@
 bool Trusted(const CefString& url) {
   CefURLParts parts;
   if (!CefParseURL(url, parts) || !CefString(&parts.username).empty() || !CefString(&parts.password).empty()) return false;
+  if (localhost_mode && private_mode)
+    return CefString(&parts.scheme) == "https" && CefString(&parts.host) == "qrazy.localhost" &&
+      CefString(&parts.port) == "5173";
   if (localhost_mode) {
     return CefString(&parts.scheme) == "http" && CefString(&parts.host) == "localhost" &&
       CefString(&parts.port) == "5173";
@@ -114,6 +117,7 @@ class App final : public CefApp, public CefRenderProcessHandler {
     const int id = browser->GetIdentifier();
     // The browser host selects the origin. Sandboxed renderers need not inherit its environment.
     localhost_mode = extra_info && extra_info->GetBool("localhostMode");
+    private_mode = extra_info && extra_info->GetBool("privateMode");
     native_browsers[id] = extra_info && extra_info->GetBool("nativeWindow");
     hub_browsers[id] = extra_info && extra_info->GetBool("nativeHub");
     replay_browsers[id] = extra_info && extra_info->GetBool("nativeReplay");
@@ -132,6 +136,18 @@ class App final : public CefApp, public CefRenderProcessHandler {
     // Deliberately no user-controlled switches in the browser process launch path.
     // Extensions are outside this game's trust boundary, including distro auto-installed ones.
     line->AppendSwitch("disable-extensions");
+    /* Three minutes after the start Chromium launches a process that measures the GPU for its on-device AI models, which this client never uses.
+       Its sandbox needs a function Wine does not have, and the missing function ends the whole client. No feature switch stops it (154.0.8037.98,
+       PerformanceClassifier); a given result does: 8 is kGpuBlocked, "no such models on this machine". */
+    if (process_type.empty()) line->AppendSwitchWithValue("optimization-guide-performance-class", "8");
+#ifdef QRAZY_NATIVE_CLIENT
+    if (process_type.empty() && localhost_mode && private_mode) {   // the private dev server: this machine only, and only its exact key
+      line->AppendSwitchWithValue("host-resolver-rules", "MAP qrazy.localhost 127.0.0.1");
+      line->AppendSwitch("no-proxy-server");
+      line->AppendSwitchWithValue("ignore-certificate-errors-spki-list", nc::privateServer::identity().keyPin);
+      line->AppendSwitchWithValue("user-data-dir", private_profile.wstring());   // Chromium honours the key list only with an explicit profile folder
+    }
+#endif
     /* Windowed mode: no VSync switch at all, so the VSync setting applies at runtime (the bridge picks rAF-paced or hop-driven frames). Chromium 154 presents through DirectComposition, which sets no DXGI sync interval, so disable-gpu-vsync showed no effect on presentation (2026-10-15 captures; the same capture without it is the check). Tried and rejected: disable-frame-rate-limit (presents decayed from 250/s to about 70/s) and disable-direct-composition ("Composed: Copy with GPU GDI", about 260 ms present-to-display). */
 
     /* Native mode only: a 64 MB V8 young generation (min and max; V8 caps min at max) makes scavenge (minor GC) pauses rarer: with the game allocating ~25 MB/s, heap drops went from ~21 MB every second to ~45 MB every ~4.4 s (2026-10-15 log). It costs memory (not measured). */
@@ -184,7 +200,7 @@ class App final : public CefApp, public CefRenderProcessHandler {
     const bool native_mode = mode != native_browsers.end() && mode->second;
     if (native_mode) context->GetGlobal()->SetValue("__qrazyNativeWindow", CefV8Value::CreateBool(true), V8_PROPERTY_ATTRIBUTE_NONE);
     CefRefPtr<CefV8Value> dispatch; CefRefPtr<CefV8Exception> exception;
-    bool ok = context->Eval(bridge_source + "(__qrazyBootstrap)", "qrazy-native-bridge", 1, dispatch, exception);
+    bool ok = context->Eval(bridge_source + "(__qrazyBootstrap,'windows')", "qrazy-native-bridge", 1, dispatch, exception);
     context->GetGlobal()->DeleteValue("__qrazyBootstrap");
     if (native_mode) context->GetGlobal()->DeleteValue("__qrazyNativeWindow");
     if (ok && dispatch && dispatch->IsFunction()) {

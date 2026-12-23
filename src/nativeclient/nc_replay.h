@@ -56,8 +56,7 @@ public:
   // Coordinates use the same pixels as text_hud_begin. Call on open and resize.
   void resize(uint32_t width, uint32_t height);
   uint32_t viewHeight() const { return viewHeight_; }
-  // Draw between text_hud_begin and text_hud_finish.
-  void drawBar(double time);
+  const std::string* newInfo();   // the control bar's text when it changed since the last call
   int hit(double x, double y, double& fraction) const;
   bool track() const { return track_; }
   const QcReplayInfo& info() const { return info_; }
@@ -77,7 +76,7 @@ private:
   ReplayClock clock_{};
   int id_ = 0;
   uint32_t width_ = 0, height_ = 0, viewHeight_ = 0;
-  bool infoDirty_ = true, barDrawn_ = false;
+  bool infoDirty_ = true;
   bool begun_ = false, ready_ = false, clocked_ = false;
 };
 

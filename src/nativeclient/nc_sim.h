@@ -56,11 +56,10 @@ class Sim {
   struct Event { int type = 0, weapon = 0; double pos[3] = {}, dir[3] = {}, to[3] = {}, vel[3] = {}; int id = 0, surface = 0; double radius = 0; };
   void drainEvents(std::vector<Event>& out);
   static Event convert(const QcEvent& q);
+  static QcEvent record(const Event& e);   // back again, for the hub session
   void noteCommand(const double* state);   // a command reply of the split core: the countdown freeze
   // The CGaz strafe HUD numbers the last tick took (a 136-byte QcCgaz = TextCgazState); false when it took no snapshot (draw nothing).
   bool cgaz(void* out136) const;
-  // The player is on a slick surface (the last tick).
-  bool slick() const;
   int liquid() const;   // the eye point's liquid contents bits (32 water, 16 slime, 8 lava) when the eyes are under, else 0
   int trail(float* xz, int maxPoints) const;   // the minimap trail the sim keeps: x, z pairs, oldest first
   // The HUD numbers the sim owns (hud_frame.hpp): health, armor, ammo, the weapon bar, powerups, timer, speed. Call after a tick.

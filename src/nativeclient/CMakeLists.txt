@@ -27,8 +27,6 @@ add_library(qrazy-native-runtime STATIC ${NC_SOURCES} ${NC_C_SOURCES})
 if(UNIX)
   target_link_libraries(qrazy-native-runtime PRIVATE wayland-client)
 endif()
-include(weapon-audio-cmake.txt)
-qrazy_native_weapon_audio(qrazy-native-runtime)
 add_executable(qrazy-native nc_main.cpp)
 target_link_libraries(qrazy-native PRIVATE qrazy-native-runtime)
 add_custom_command(TARGET qrazy-native POST_BUILD

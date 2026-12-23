@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -6,6 +7,7 @@ namespace nc {
 
 struct CoreDispatch {
   void* module = nullptr;
+  uint32_t (*frame)(const uint8_t*, uint32_t, uint8_t*, uint32_t) = nullptr;   // a replay core's core_frame, after it was told what this client runs
   std::vector<void*> functions;
 };
 

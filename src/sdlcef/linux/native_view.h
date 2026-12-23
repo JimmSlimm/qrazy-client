@@ -157,7 +157,6 @@ class View {
   void ReplayMessage(SDL_Window* window, CefRefPtr<CefFrame> frame,
                      const std::filesystem::path& profile, const std::string& json,
                      bool vsync, int cap) {
-    if (!nc::coreHasReplay()) return;
     QrazyNativeReplay::Request request;
     using Operation = QrazyNativeReplay::Request::Operation;
     if (!QrazyNativeReplay::Parse(json, nc::ReplayClock::Clock::now(), request)) {
@@ -369,23 +368,8 @@ class View {
       }
       return;
     }
-    if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT &&
-        !SDL_GetWindowRelativeMouseMode(window)) {
-      const float density = SDL_GetWindowPixelDensity(window);
-      int element = 0, index = 0;
-      char url[1024] = {};
-      const int result = appClickElement(static_cast<int>(event.button.x * density),
-          static_cast<int>(event.button.y * density), &element, &index, url, sizeof(url));
-      if (result == 1) {
-        Queue("window.qrazyNativeClick&&window.qrazyNativeClick({element:" +
-            std::to_string(element) + ",index:" + std::to_string(index) + "})");
-        return;
-      }
-      if (result == 2) {
-        if (!std::strncmp(url, "https://", 8) || !std::strncmp(url, "http://", 7)) SDL_OpenURL(url);
-        return;
-      }
-    }
+    const int hud = appPointerEvent(window, event);   // the core says what a click hits; the click itself reaches the page through its script queue
+    if (hud > 0 && event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) return;
     appOnSdlEvent(event);
   }
 

@@ -16,7 +16,7 @@ ReplayView::~ReplayView() {
   if (context_.dev) hudResources_.release(context_.dev);
 }
 
-bool ReplayView::open(const Context& context, VkRenderPass pass, const FileSource& files,
+bool ReplayView::open(const Context& context, VkRenderPass pass, VkRenderPass postPass, const FileSource& files,
                       const ReplayOpen& run, const std::string& fonts,
                       const std::string& hudAssets, float pixelDensity, std::string& error) {
   close();
@@ -30,6 +30,13 @@ bool ReplayView::open(const Context& context, VkRenderPass pass, const FileSourc
   // are kept with the view until the host's swapchain device is destroyed.
   CoreDispatchScope dispatch(replay_.core().dispatch());
   context_ = context;
+  {
+    ResourceScope resources(&executorResources_);
+    executor_ = std::make_unique<GpuExecutor>();
+    executor_->init(context_);
+    executor_->setScreenPass(postPass);
+  }
+  world_.setExecutor(executor_.get());
   runway_ = run.runway;
   settings_ = qc_ses_settings_values();
   world_.setLoadOptions(int(settings_->picmip), settings_->mapFx != 0);
@@ -44,10 +51,6 @@ bool ReplayView::open(const Context& context, VkRenderPass pass, const FileSourc
     return false;
   }
   if (runway_) {
-    const double* fog = rc_runway_fog();
-    const float color[] = {float(fog[0]), float(fog[1]), float(fog[2])};
-    const float linear[] = {float(fog[3]), float(fog[4]), float(fog[5])};
-    world_.setFog(1, linear, float(fog[6]), color);
     const int model = world_.addCoreModel(16, 20000);
     if (model < 0) {
       error = "Could not build the replay runway.";
@@ -78,21 +81,19 @@ bool ReplayView::open(const Context& context, VkRenderPass pass, const FileSourc
   if (!hudReady_) {
     ResourceScope resources(&hudResources_);
     hudReady_ = hud_.init(context, pass, fonts, hudAssets, pixelDensity, true);
-  }
+  } else hud_.restart();
   if (!hudReady_) {
     error = "Could not initialize the replay HUD.";
     close();
     return false;
   }
-  hud_.clearAllElements();
+  tf::reset();
   audioReady_ = audio_.init(&files_, mapArchive);
-  if (audioReady_) audio_.setVoice(run.voice);
   {
     std::string stem = run.map.substr(run.map.find_last_of('/') == std::string::npos ? 0 : run.map.find_last_of('/') + 1);
     stem = stem.substr(0, stem.find_last_of('.'));
     world_.buildTriggerOverlay(run.fixes, stem, run.vql, runway_);
   }
-  speedMax_ = 1200;
   applyClient(run.settings);
   return true;
 }
@@ -102,10 +103,10 @@ void ReplayView::applyClient(const std::string& json) {
   J parsed;
   const J* host = nullptr;
   if (parseJson(json, parsed)) host = parsed.get("host");
-  applyPageHost(host, audioReady_ ? &audio_ : nullptr, &hud_, speedMax_);
+  applyPageHost(host, audioReady_ ? &audio_ : nullptr, &hud_);
   const J* triggers = host ? host->get("showTriggers") : nullptr;
   world_.showTriggerOverlay(triggers && triggers->t == J::Bool && triggers->b);
-  applyValues(*settings_, audioReady_ ? &audio_ : nullptr, &world_, &hud_, speedMax_);
+  applyValues(*settings_, &world_, &hud_);
 }
 
 void ReplayView::applySettings(const std::string& json) {
@@ -144,23 +145,20 @@ int ReplayView::hit(double x, double y, double& fraction) const {
 
 int ReplayView::prepare() {
   const int remaining = replay_.prepare();
-  if (remaining || replay_.track() || !audioReady_ || preloaded_) return remaining;
-  CoreDispatchScope dispatch(replay_.core().dispatch());
-  cues_.resize(256);
-  const int count = replay_.core().api().preload_cues(cues_.data(), int(cues_.size()));
-  for (int i = 0; i < count; ++i) {
-    // The list keeps only the voice bit: "character/clip" names another character's folder.
-    if ((cues_[i].flags & 16 /* voice */) && std::strchr(cues_[i].name, '/')) cues_[i].flags |= QC_CUE_EXPLICIT_VOICE;
-    audio_.preloadCue(cues_[i]);
+  if (remaining || !audioReady_ || preloaded_) return remaining;
+  // The core now knows every sound of the run: this pass asks for them, and the clock starts once they are decoded.
+  if (!asked_) {
+    CoreDispatchScope dispatch(replay_.core().dispatch());
+    audio_.service();
+    asked_ = true;
   }
-  // Room for every cue one frame can hold: a dropped loop stop would leave its loop sounding.
-  cues_.resize(2048);
+  if (!audio_.loaded()) { sleepMs(1); return 1; }
   preloaded_ = true;
   return 0;
 }
 
 void ReplayView::setBackground(bool background) {
-  if (audioReady_ && settings_) audio_.setMuted(settings_->muteBackground != 0 && background);
+  if (audioReady_) audio_.setBackground(background);
 }
 
 void ReplayView::prepareLoading(VkCommandBuffer command, uint32_t width, uint32_t height, double fraction) {
@@ -171,8 +169,14 @@ void ReplayView::prepareLoading(VkCommandBuffer command, uint32_t width, uint32_
   wasLoading_ = true;
 }
 
+bool ReplayView::playable() const {
+  double t;
+  int flags;
+  return settings_ && hudReady_ && replay_.time(ReplayClock::Clock::now(), t, flags);
+}
+
 bool ReplayView::update(VkCommandBuffer command, uint32_t width, uint32_t height,
-                        ReplayClock::Clock::time_point now, double& time) {
+                        ReplayClock::Clock::time_point now, const GpuExecutor::PostInput& post, double& time) {
   if (!settings_ || !hudReady_) return false;
   // The bar and the HUD are laid out in layout pixels (the page's CSS pixels), as the live HUD is.
   const double scale = hud_.uiScale();
@@ -214,8 +218,15 @@ bool ReplayView::update(VkCommandBuffer command, uint32_t width, uint32_t height
   const auto& frame = apply_.frame;
   time = frame.t;
 
-  const CameraIn camera = makeCamera(apply_.eye, apply_.yaw - 90, apply_.pitch,   // the sim's yaw 0 faces +Z, makeCamera's +X
-                                     double(width) / viewPixels_, apply_.fovY, world_.farPlane());
+  CameraIn camera = makeCamera(apply_.eye, apply_.yaw - 90, apply_.pitch);   // the sim's yaw 0 faces +Z, makeCamera's +X
+  {
+    ResourceScope own(&executorResources_);
+    GpuExecutor::ViewInput view;
+    world_.viewInput(view, *settings_, int(width), int(viewPixels_), apply_.fovY);
+    world_.syncScenePass();
+    executor_->frame(command, int(width), int(height), &post, &view);
+    world_.useFrameView(executor_->view(), camera);
+  }
   const int gun = frame.weapon >= 0 && size_t(frame.weapon) < guns_.size() ? guns_[frame.weapon] : -1;
   world_.placeViewGun(gun, apply_.gun);
   world_.setViewGunLook(settings_ ? settings_->drawGun : 0);
@@ -240,8 +251,7 @@ bool ReplayView::update(VkCommandBuffer command, uint32_t width, uint32_t height
 
   if (audioReady_) {
     audio_.setListener(apply_.eye, frame.yaw);
-    const int count = api.apply_cues(cues_.data(), int(cues_.size()));
-    for (int i = 0; i < count; ++i) playCue(cues_[i]);
+    audio_.service();   // the sounds of the instant qc_rp_apply was just given
   }
 
   for (int i = 0; i < apply_.nEnded; ++i) world_.fxProjectileEnd(apply_.ended[i]);
@@ -290,20 +300,18 @@ void ReplayView::log(const J& message) {
   }
 }
 
-void ReplayView::playCue(const QcCue& cue) {
-  const auto group = cue.group == 1 ? SoundGroup::Footstep :
-                     cue.group == 2 ? SoundGroup::Ambient : SoundGroup::Effects;
-  audio_.cue(cue.name, cue.pos, cue.gain, cue.flags, cue.emitter, group);
-}
-
 void ReplayView::close() {
   if (audioReady_) {
-    audio_.cue("", nullptr, 0, 64, 0, SoundGroup::Effects);
     audio_.shutdown();
   }
   audioReady_ = false;
-  preloaded_ = false;
-  if (context_.dev) world_.unload();
+  preloaded_ = asked_ = false;
+  if (context_.dev) world_.unload();   // (the device is idle after it)
+  if (executor_) {
+    executor_->destroy();
+    executor_.reset();
+    executorResources_.release(context_.dev);
+  }
   files_ = FileSource{};
   replay_.close();
   settings_ = nullptr;

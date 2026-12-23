@@ -86,7 +86,7 @@ bool tc_prepare_core() {
   return true;
 }
 
-bool tc_hub_ready() { return tc_prepare_core() && bool(nc::coreNet()); }
+bool tc_hub_ready() { return tc_prepare_core(); }
 void tc_hub_service() { nc::appHub().service(); }
 void tc_hub_shutdown() { nc::appHub().shutdown(); }
 
@@ -194,9 +194,7 @@ bool tc_take_pose_request() { return appTakePoseRequest(); }
 void tc_sim_op(const char* json) { appSimOp(json ? json : ""); }
 bool tc_typing() { return appTyping(); }
 bool tc_cursor() { return appCursor(); }
-int tc_click(int x, int y, int* element, int* index, char* url, int cap) { return appClickElement(x, y, element, index, url, cap); }
-void tc_log_mouse(int kind, int x, int y, bool shift) { appLogMouse(kind, x, y, shift); }
-void tc_log_wheel(double notches, int x, int y) { appLogWheel(notches, x, y); }
+int tc_pointer(int kind, int button, int x, int y, unsigned mods, double notches) { return appPointer(kind, button, x, y, mods, notches); }
 void tc_set_sim_out(void (*f)(const char*)) { appSetSimOut(f); }
 void tc_set_js_out(void (*f)(const char*)) { appSetJsOut(f); }
 void tc_text_unit(unsigned unit) { appTextUnit(unit); }

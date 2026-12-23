@@ -1,5 +1,6 @@
 #pragma once
 // Linux private mode only. No changes to the system or browser trust stores.
+#include "nc_loopback_routes.h"
 #include <curl/curl.h>
 #include <openssl/ssl.h>
 #include <openssl/pem.h>
@@ -12,11 +13,6 @@
 #include <string_view>
 
 namespace nc::privateServer {
-inline constexpr char origin[] = "https://qrazy.localhost:5173";
-inline constexpr char home[] = "https://qrazy.localhost:5173/";
-inline constexpr char hub[] = "wss://qrazy.localhost:5173/mp";
-inline constexpr char test[] = "wss://qrazy.localhost:5173/mp/rooms/test";
-
 inline std::string readFile(int dir, const char* name, bool secret = false) {
   int fd = openat(dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
   if (fd < 0) return {};

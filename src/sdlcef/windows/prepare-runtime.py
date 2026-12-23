@@ -18,7 +18,7 @@ shutil.copyfile(a.sdl_root/'lib/x64/SDL3.dll',runtime/'SDL3.dll')
 for item in (a.cef_root/'Resources').iterdir():
     if item.is_dir():shutil.copytree(item,runtime/item.name)
     else:shutil.copyfile(item,runtime/item.name)
-shutil.copyfile(source/'bridge-production.js',runtime/'bridge.js')
+shutil.copyfile(source.parent/'bridge.js',runtime/'bridge.js')
 shutil.copyfile(source.parent/'update-notice.cjs',runtime/'update-notice.cjs')
 shutil.copyfile(source.parent/'update-download.cjs',runtime/'update-download.cjs')
 for name in ('SYSTEM-REQUIREMENTS.txt','CHANGES.txt'):

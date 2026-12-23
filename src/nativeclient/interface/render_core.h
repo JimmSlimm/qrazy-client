@@ -211,7 +211,7 @@ int rc_map_fog(int cap);
    in place. Return 1 for Low / linear RGBA8 normal XY, 0 Off, negative for neutral fallback.
    US_DIFFUSE arg 1 requests this companion to arg 0. No packet layout changes. */
 int rc_relief_v1(int op, uint8_t* pixels, int len, int width, int height);
-/* Optional live companion to an ordinary Vulkan load. 0 returns the renderer mode, not the public cvar. Off returns 0. Preset 1 selects mode 3 with a>=3, otherwise mode 2.
+/* Optional live companion to an ordinary Vulkan load. 0 returns the renderer mode, not the public cvar. Off returns 0. Preset 1 selects mode 4 with a>=4, mode 3 with a=3, otherwise mode 2.
    1 fills data[len=material count] with recipe IDs (0 skips the material), a/b are per-stage sampled image/sampler limits.
    Returns the rc_variant_ptr record length, zero for no matches, negative for unsupported.
    1 + recipe ID derives in place like rc_relief_v1(2), a/b = width/height. Worker-local usage[2]
@@ -220,6 +220,8 @@ int rc_relief_v1(int op, uint8_t* pixels, int len, int width, int height);
    7 builds the mask program for material a at rc_variant_ptr. 8/9 copy horizontal/vertical
    filter GLSL into data[len] and return the byte length. Negative means unsupported.
    High: 13 is like 1 with a material probe (US_STAGE_DATA arg 1) and a shared shadow block.
+   14 adds current-view color and depth samplers (US_DIFFUSE args 2,3) to 13.
+   15 fills data[len=material count] with allowed opaque reflection sources.
    10 fills 7 vec4s (112 bytes) for batch a. 11 fills up to 32 int32 candidate IDs (128 bytes).
    12 after rc_plan_run fills 68 vec4s (1088 bytes) from usage[a] candidate IDs.
    10-12 require 4-byte alignment. Return count or negative for unsupported. */

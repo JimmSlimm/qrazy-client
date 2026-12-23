@@ -105,18 +105,6 @@ bool FileSource::exists(const std::string& rel) const {
   const std::string key = normName(rel); for (const VFile& v : vfiles_) if (v.name == key) return true; for (const auto& z : zips_) if (z->index.count(key)) return true;
   if (root.empty()) return false; FILE* f = fopen((root + "/" + rel).c_str(), "rb"); if (!f) return false; fclose(f); return true;
 }
-std::vector<std::string> FileSource::listArchives() const {
-  std::vector<std::string> out;
-  for (const auto& z : zips_) for (const auto& entry : z->entries) out.push_back(entry.first);
-  for (const VFile& v : vfiles_) out.push_back(v.name);
-  if (!root.empty()) {
-    std::error_code ec;
-    for (std::filesystem::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-      if (it->is_regular_file(ec)) out.push_back(it->path().lexically_relative(root).generic_string());
-    }
-  }
-  return out;
-}
 
 std::vector<std::string> FileSource::listArchiveEntries(int archive) const {
   std::vector<std::string> out;
@@ -125,17 +113,17 @@ std::vector<std::string> FileSource::listArchiveEntries(int archive) const {
   return out;
 }
 
-std::vector<std::string> FileSource::funnyClips(const std::string& clip) const {
-  const std::string prefix = "sound/funny-sounds-", wanted = normName(clip);
+std::vector<std::string> FileSource::numbered(const std::string& stem, const std::vector<std::string>& exts) const {
+  const std::string path = normName(stem); const size_t mark = path.find('#'); if (mark == std::string::npos) return {};
+  const std::string prefix = path.substr(0, mark), wanted = path.substr(mark + 1);
   std::vector<std::string> out;
   for (const auto& z : zips_) for (const auto& entry : z->index) {
     const std::string& name = entry.first;
     if (name.compare(0, prefix.size(), prefix) != 0) continue;
-    const size_t slash = name.find_first_not_of("0123456789", prefix.size()), dot = name.rfind('.');
-    if (slash == prefix.size() || slash == std::string::npos || name[slash] != '/' || dot == std::string::npos || dot <= slash) continue;
-    if (name.compare(slash + 1, dot - slash - 1, wanted) != 0) continue;
-    const std::string ext = name.substr(dot);
-    if (ext == ".wav" || ext == ".ogg" || ext == ".mp3") out.push_back(name.substr(6, dot - 6));
+    const size_t rest = name.find_first_not_of("0123456789", prefix.size()), dot = name.rfind('.');
+    if (rest == prefix.size() || rest == std::string::npos || dot == std::string::npos || dot <= rest) continue;
+    if (name.compare(rest, dot - rest, wanted) != 0) continue;
+    if (std::find(exts.begin(), exts.end(), name.substr(dot)) != exts.end()) out.push_back(name.substr(0, dot));
   }
   return out;
 }

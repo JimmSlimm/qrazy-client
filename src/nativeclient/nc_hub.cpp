@@ -1,13 +1,12 @@
 #include "nc_hub.h"
 #include "qrazy_core_api.h"
-#include "nc_json.h"
+#include "nc_gpuexec.h"   // logCoreState
 #include "nc_platform.h"
 #include "nc_vk.h"
 #include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <cstdlib>
-#include <limits>
 #include <utility>
 
 namespace nc {
@@ -26,350 +25,296 @@ void Hub::post(HubRequest request) {
   requests_.push_back(std::move(request));
 }
 
-void Hub::reset() {
-#if defined(NC_PRIVATE_ROOM) && !defined(NC_WINDOWS)
-  room_.reset();
-#endif
-  ++generation_;
-  helloSent_ = loadedSent_ = spectating_ = orderedFacts_ = false;
-  inputCount_ = inputOffset_ = outputOffset_ = outputSize_ = 0;
-  retryFacts_.clear();
-  retryEffects_.clear();
-  loaded_ = {};
-  phys_ = {};
-  coreNet().fact(QC_NET_RESET, 0, 0, 0, nullptr, 0);
-  qc_peer_reset();
-}
-
-void Hub::closed(const NetClose& info) {
-  bool emitError = !info.clean;
-#if defined(NC_PRIVATE_ROOM) && !defined(NC_WINDOWS)
-  // The private channel handles one terminal close. An earlier error event
-  // would be rejected as an unexpected frame before it sees the retry code.
-  if (room_) emitError = false;
-#endif
-  socket_.close();
-  live_ = false;
-  reset();
-  if (sink_ && sid_) {
-    if (emitError) sink_({sid_, "error", info.reason});
-    sink_({sid_, "close", info.reason, info.code, info.clean});
+void Hub::takeRequests() {
+  std::lock_guard<std::mutex> lock(requestsMutex_);
+  if (work_.empty()) work_.swap(requests_);
+  else if (!requests_.empty()) {
+    work_.insert(work_.end(), std::make_move_iterator(requests_.begin()),
+                 std::make_move_iterator(requests_.end()));
+    requests_.clear();
   }
-  sid_ = 0;
 }
 
-void Hub::shutdown() {
-  if (opening_.valid()) live_ = opening_.get();
-  if (live_) closed({1000, {}, true});
-}
-
-void Hub::openStandalone(const std::string& url, std::string hello) {
-  post({HubRequest::Open, 0, 0, 0, 0, 0, url});
-  post({HubRequest::Text, 0, 0, 0, 0, 0, std::move(hello)});
-}
-
-static uint32_t frameHeader(const uint8_t* p) {
-  return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
-}
-
-static bool mapStateFrame(bool binary, const uint8_t* data, size_t size) {
-  if (binary) return true;
-  const std::string_view text(reinterpret_cast<const char*>(data), size);
-  return text.rfind("{\"type\":\"keys\"", 0) == 0 || text.rfind("{\"type\":\"run\"", 0) == 0 ||
-         text.rfind("{\"type\":\"snd\"", 0) == 0 || text.rfind("{\"type\":\"inv\"", 0) == 0 ||
-         text.rfind("{\"type\":\"world\"", 0) == 0;
-}
-
-// A passed map vote: everyone is loading until the hub says otherwise. Done on
-// arrival, because a fast peer's "loaded" can come before our old map closes.
-static bool passedMapVote(std::string_view text) {
-  if (text.rfind("{\"type\":\"voteend\"", 0) != 0) return false;
-  J msg;
-  if (!parseJson(std::string(text), msg) || msg.str("kind") != "map") return false;
-  const J* passed = msg.get("passed");
-  return passed && passed->t == J::Bool && passed->b;
-}
-
-bool Hub::sendPending() {
-  while (outputOffset_ < outputSize_) {
-    const uint8_t* p = output_.data() + outputOffset_;
-    const uint32_t header = frameHeader(p);
-    const size_t size = header & 0x7fffffffU;
-    const bool binary = (header >> 31) != 0;
-#if defined(NC_PRIVATE_ROOM) && !defined(NC_WINDOWS)
-    if (room_) {
-      if (!room_->forward(p + 4, size, binary)) return false;
-    } else
-#endif
-    if (!socket_.send(binary, p + 4, size, mapStateFrame(binary, p + 4, size))) return false;
-    outputOffset_ += 4 + size;
-  }
-  return true;
-}
-
-bool Hub::drain() {
-  while (helloSent_ && socket_.sendable() && sendPending() && socket_.sendable()) {
-    const int size = coreNet().out(now(), output_.data(), int(output_.size()));
-    if (size <= 0) {
-      if (size < 0) logf("session network output returned %d", size);
-      if (!size && retryFacts_.empty()) orderedFacts_ = false;
-      return size == 0;
+// ---- the core's session
+bool HubCall::run() {
+  uint8_t message[CORE_RECORD_HEADER + sizeof in], answer[CORE_RECORD_HEADER + 64];
+  uint32_t n = 0, got = 0;
+  if (!core_record_put(message, sizeof message, &n, CR_HUB_INPUT, 1, &in, sizeof in) ||
+      !coreLiveExchange(message, n, answer, sizeof answer, got)) return false;
+  CoreRecordReader reader = {answer, got, 0};
+  CoreRecord c;
+  while (core_record_next(&reader, &c))
+    if (c.type == CR_HUB_LIST && c.version == 1) {
+      std::memcpy(&out, c.payload, std::min<size_t>(c.size, sizeof out));
+      const bool ready = (out.flags & CR_HUB_READY) != 0;
+      logCoreState("hub", ready, "CR_HUB_LIST", "the core has no hub session");
+      return ready;
     }
-    outputOffset_ = 0;
-    outputSize_ = size;
-  }
+  logCoreState("hub", false, "CR_HUB_INPUT", "the core did not answer");
   return false;
 }
 
-void Hub::mapLoading() {
-  ++mapRevision_;
-  readyMap_.clear();
-  loadedSent_ = false;
-  if (!coreNet()) return;
-  dropMapState();
-  retryFacts_.erase(std::remove_if(retryFacts_.begin(), retryFacts_.end(), [](const HubRequest& r) {
-    return r.kind == QC_NET_LOADED || r.kind == QC_NET_SPEED;
-  }), retryFacts_.end());
-  retryEffects_.clear();
+CrHubRow HubCall::row(uint32_t i) const {
+  CrHubRow r{};
+  std::memcpy(&r, reinterpret_cast<const uint8_t*>(uintptr_t(out.rows)) + size_t(i) * out.stride, std::min<size_t>(sizeof r, out.stride));
+  return r;
 }
 
-void Hub::dropMapState() {
-  coreNet().fact(QC_NET_WATCH_VIEW, 0, 0, 0, nullptr, 0);
-  coreNet().fact(QC_NET_DROP_POSE, 0, 0, 0, nullptr, 0);
-  socket_.discardUnsentMapState();
-  size_t write = 0;
-  for (size_t at = outputOffset_; at < outputSize_;) {
-    const uint8_t* p = output_.data() + at;
-    const uint32_t header = frameHeader(p);
-    const size_t size = header & 0x7fffffffU;
-    if (!mapStateFrame((header >> 31) != 0, p + 4, size)) {
-      std::memmove(output_.data() + write, p, size + 4);
-      write += size + 4;
-    }
-    at += size + 4;
-  }
-  outputOffset_ = 0;
-  outputSize_ = write;
-}
-
-void Hub::mapReady(std::string_view map) {
-  readyMap_ = map;
-  // The hub can deliver the roster and loaded notices while the local map is
-  // opening. Clearing here would mark those peers as loading again.
-  submitLoaded();
-}
-
-void Hub::submitLoaded() {
-  if (readyMap_.empty() || loaded_.a != int(readyMap_.size()) ||
-      loaded_.text.compare(0, loaded_.a, readyMap_) != 0) return;
-  fact(QC_NET_LOADED, loaded_.a, 0, 0, loaded_.text);
-  loaded_ = {};
-}
-
-int Hub::viewState(int64_t nowNs) {
-  if (connected() && loadedSent_ && !spectating_) return qc_view_net_state(nowNs);
-  return 0;
-}
-
-void Hub::fact(int kind, int a, int b, double value, std::string_view text) {
-  if (!connected() || text.size() > 1024) return;
-  if (kind == QC_NET_PHYS) phys_ = {HubRequest::Fact, sid_, kind, a, b, value, std::string(text)};
-  if (kind == QC_NET_WATCH_VIEW) {
-    coreNet().fact(kind, loadedSent_ && !spectating_ && a, b, 0, nullptr, 0);
-    return;
-  }
-  if (kind == QC_NET_SPEC && (a == 0 || a == 1)) {
-    if (a && !spectating_) dropMapState();
-    spectating_ = a != 0;
-  }
-  if (retryFacts_.empty()) {
-    const int result = coreNet().fact(kind, a, b, value, text.data(), int(text.size()));
-    if (result != -2) {
-      if (kind == QC_NET_LOADED && result == 1) loadedSent_ = true;
-      if (result == 1) orderedFacts_ = true;
-      return;
-    }
-  }
-  orderedFacts_ = true;
-  retryFacts_.push_back({HubRequest::Fact, sid_, kind, a, b, value, std::string(text)});
-}
-
-void Hub::effect(int kind, int flags, int id, int mode, const double* pos, double yaw, double pitch) {
-  if (!connected() || !loadedSent_ || spectating_) return;
-  const Effect e{kind, flags, id, mode, pos ? pos[0] : 0, pos ? pos[1] : 0,
-                 pos ? pos[2] : 0, yaw, pitch, kind == QC_NET_FIRE ? now() : 0};
-  if (retryEffects_.empty() &&
-      coreNet().effect(kind, flags, id, mode, e.x, e.y, e.z, yaw, pitch, e.now) != -2) return;
-  retryEffects_.push_back(e);
-}
-
-void Hub::service(const std::function<void(int, const std::string&, double)>& follow) {
-  if (!coreNet()) return;
-  if (opening_.valid()) {
-    if (opening_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
-    live_ = opening_.get();
-    if (live_) {
-      ++generation_;
-      if (sink_ && sid_) sink_({sid_, "open", {}});
-    } else closed({1006, socket_.error(), false});
-  }
-  {
-    std::lock_guard<std::mutex> lock(requestsMutex_);
-    if (work_.empty()) work_.swap(requests_);
-    else if (!requests_.empty()) {
-      work_.insert(work_.end(), std::make_move_iterator(requests_.begin()),
-                   std::make_move_iterator(requests_.end()));
-      requests_.clear();
-    }
-  }
-  while (!work_.empty()) {
-    auto& r = work_.front();
-    if (r.op == HubRequest::Open) {
-      if (live_) {
-        if (sid_ == r.sid) sid_ = 0;
-        closed({1000, {}, true});
-      } else reset();
-      sid_ = r.sid;
+// Runs one op and carries out its rows in order.
+bool Hub::call(HubCall& c, const Follow* follow) {
+  if (!c.run()) return false;
+  if (c.out.flags & CR_HUB_PUMP) pump();
+  if (c.out.flags & CR_HUB_NEW_SESSION) ++generation_;
+  if (c.out.flags & CR_HUB_NEW_MAP) ++mapRevision_;
+  bool refuse = false, room = false;
 #if defined(NC_PRIVATE_ROOM) && !defined(NC_WINDOWS)
-      if (r.room && r.localLaunch && r.sid > 0) {
+  room = room_ != nullptr;
+#endif
+  for (uint32_t i = 0; i < c.out.count; ++i) {
+    const CrHubRow r = c.row(i);
+    const std::string_view data = hubData<char>(r);
+    if (r.what == CR_HUB_CONNECT) {
+#if defined(NC_PRIVATE_ROOM) && !defined(NC_WINDOWS)
+      if (offeredRoom_ > 0 && localLaunch_) {
+        roomSid_ = offeredRoom_;
         room_ = std::make_unique<PrivateRoom>(socket_);
         opening_ = std::async(std::launch::async, [this] {
           const char* port = std::getenv("QRAZY_FIXTURE_PORT");
           return port && room_->open(std::strtoul(port, nullptr, 10), std::getenv("QRAZY_FIXTURE_CA"));
         });
-        work_.pop_front();
-        return;
-      }
-#endif
-      if (!approvedHub(r.text, r.localLaunch)) {
-        work_.pop_front();
-        closed({1006, "unapproved hub", false});
         continue;
       }
-      opening_ = std::async(std::launch::async, [this, url = std::move(r.text), local = r.localLaunch] {
-        return socket_.connect(url, local);
-      });
-      work_.pop_front();
-      return;
-    } else if (r.sid == sid_ && live_) {
+#endif
+      refuse = !approvedHub(data, localLaunch_);
+      if (!refuse) opening_ = std::async(std::launch::async, [this, url = std::string(data), local = localLaunch_] { return socket_.connect(url, local); });
+    } else if (r.what == CR_HUB_DISCONNECT) {
+      socket_.close();
+      live_ = false;
+      inputCount_ = inputOffset_ = 0;
 #if defined(NC_PRIVATE_ROOM) && !defined(NC_WINDOWS)
-      if (room_) {
-        if (r.op == HubRequest::Text) { work_.pop_front(); continue; }
-        if (r.op == HubRequest::RoomText) {
-          if (socket_.connected() && !socket_.sendable()) break;
-          if (!room_->sendText(r.text)) closed({1008, {}, false});
-          else helloSent_ = true;
-        } else if (r.op == HubRequest::RoomInput && helloSent_) {
-          if (room_->projected.size() >= 256) closed({1008, {}, false});
-          else room_->projected.push_back({r.a != 0, std::move(r.text)});
-        }
-      }
+      room_.reset();
+      roomSid_ = 0;
 #endif
-      if (r.op == HubRequest::Close) closed({1000, {}, true});
-      if (r.op == HubRequest::Text && socket_.connected() &&
-          ((helloSent_ && orderedFacts_ && (!drain() || !retryFacts_.empty())) ||
-           !socket_.send(false, reinterpret_cast<const uint8_t*>(r.text.data()), r.text.size()))) {
-        // A replacement or explicit close supersedes a blocked send.
-        const auto replacement = std::find_if(work_.begin() + 1, work_.end(), [&](const HubRequest& next) {
-          return next.op == HubRequest::Open || (next.op == HubRequest::Close && next.sid == sid_);
-        });
-        if (replacement == work_.end()) break;
-        work_.erase(work_.begin(), replacement);
-        continue;
+    } else if (r.what == CR_HUB_DROP) socket_.discardUnsentMapState();
+    else if (r.what == CR_HUB_PAGE) {
+      // A private channel takes one terminal close: an "error" before it would be refused as an unexpected frame.
+      if (sink_ && !(room && std::string_view(reinterpret_cast<const char*>(uintptr_t(r.name))) == "error")) sink_({r.a, reinterpret_cast<const char*>(uintptr_t(r.name)), data, r.code, r.clean != 0, r.b != 0});
+    } else if (r.what == CR_HUB_INBOX) {
+      HubRequest own{HubRequest::Page};
+      own.a = 1;
+      own.text = data;
+      post(std::move(own));
+    } else if (r.what == CR_HUB_LOG) logf("hub: %.*s", int(data.size()), data.data());
+    else if (follow && *follow) (*follow)(r);
+  }
+  if (refuse) {
+    static const char why[] = "unapproved hub";
+    HubCall closed(CR_HUB_OP_CLOSED, why, sizeof why - 1);
+    closed.in.a = 1006;
+    call(closed);
+  }
+  return true;
+}
+
+// False = not taken now. A private room's connection lets only what its allowlist knows through: the page's own text whole or not at all, the core's other messages where they have a place there.
+bool Hub::send(const CrHubRow& r) {
+  const auto* p = reinterpret_cast<const uint8_t*>(uintptr_t(r.data));
+#if defined(NC_PRIVATE_ROOM) && !defined(NC_WINDOWS)
+  if (room_) {
+    if (r.a || work_.empty() || !work_.front().room || work_.front().op != HubRequest::Page || hubData<char>(r) != work_.front().plain) return room_->forward(p, r.size, r.a != 0);
+    if (room_->sendText(work_.front().plain)) return true;
+    HubCall closed(CR_HUB_OP_CLOSED);
+    closed.in.a = 1008;
+    call(closed);
+    return false;
+  }
+#endif
+  return socket_.send(r.a != 0, p, r.size, r.b != 0);
+}
+
+// Sends what the core has to say while the socket has room.
+void Hub::pump() {
+  while (live_ && socket_.sendable()) {
+    HubCall next(CR_HUB_OP_NEXT);
+    next.in.now = now();
+    if (!next.run()) return;
+    if (next.out.result != refused_) {
+      refused_ = next.out.result;
+      if (refused_ < 0) logf("session network output returned %d", refused_);
+    }
+    if (!next.out.count) return;
+    const CrHubRow r = next.row(0);
+    if (!send(r)) return;
+    HubCall(CR_HUB_OP_TOOK).run();
+  }
+}
+
+void Hub::service(const Follow& follow) {
+  takeRequests();
+  const auto closed = [&](const NetClose& info) {
+    HubCall c(CR_HUB_OP_CLOSED, info.reason.data(), info.reason.size());
+    c.in.a = info.code;
+    c.in.b = info.clean;
+    call(c);
+  };
+  if (opening_.valid()) {
+    if (opening_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    live_ = opening_.get();
+    if (live_) { HubCall c(CR_HUB_OP_OPENED); call(c); }
+    else closed({1006, socket_.error(), false});
+  }
+  while (!work_.empty()) {
+    HubRequest& r = work_.front();
+#if defined(NC_PRIVATE_ROOM) && !defined(NC_WINDOWS)
+    if (r.op == HubRequest::RoomInput) {
+      if (room_ && live_ && r.sid == roomSid_ && room_->ready()) {
+        if (room_->projected.size() >= 256) closed({1008, {}, false});
+        else room_->projected.push_back({r.a != 0, std::move(r.text)});
       }
-      if (r.op == HubRequest::Text && connected()) helloSent_ = true;
-      if (r.op == HubRequest::Fact) {
-        if (r.kind == QC_NET_LOADED) {
-          if (r.a < 1 || r.a > 64 || size_t(r.a) > r.text.size()) { work_.pop_front(); continue; }
-          if (!readyMap_.empty() && std::string_view(r.text.data(), r.a) != readyMap_) mapLoading();
-          loaded_ = std::move(r);
-          submitLoaded();
-        }
-        else fact(r.kind, r.a, r.b, r.value, r.text);
+      work_.pop_front();
+      continue;
+    }
+#endif
+    const auto offer = [&] {
+      HubCall c(CR_HUB_OP_PAGE, r.text.data(), r.text.size());
+      c.in.a = r.a;
+      localLaunch_ = r.localLaunch;
+#if defined(NC_PRIVATE_ROOM) && !defined(NC_WINDOWS)
+      offeredRoom_ = r.room ? r.sid : 0;
+#endif
+      call(c);
+      return (c.out.flags & CR_HUB_HELD) != 0;
+    };
+    if (offer()) {
+      if (!socket_.connected()) break;   // the close below makes it void
+      pump();
+      if (offer()) {   // still held: only a message that ends or replaces this connection gets past it
+        const auto next = std::find_if(work_.begin() + 1, work_.end(), [](const HubRequest& later) {
+          if (later.op != HubRequest::Page) return false;
+          HubCall c(CR_HUB_OP_PEEK, later.text.data(), later.text.size());
+          return c.run() && (c.out.flags & CR_HUB_SUPERSEDES);
+        });
+        if (next == work_.end()) break;
+        work_.erase(work_.begin(), next);
+        continue;
       }
     }
     work_.pop_front();
+    if (opening_.valid()) return;
   }
-  drain();
-  while (!retryFacts_.empty() && socket_.connected()) {
-    auto& r = retryFacts_.front();
-    const int result = coreNet().fact(r.kind, r.a, r.b, r.value, r.text.data(), int(r.text.size()));
-    if (result == -2) break;
-    if (r.kind == QC_NET_LOADED && result == 1) loadedSent_ = true;
-    retryFacts_.pop_front();
-  }
-  while (!retryEffects_.empty() && socket_.connected()) {
-    const auto& e = retryEffects_.front();
-    if (coreNet().effect(e.kind, e.flags, e.id, e.mode, e.x, e.y, e.z, e.yaw, e.pitch, e.now) == -2) break;
-    retryEffects_.pop_front();
-  }
+  pump();
   if (inputOffset_ == inputCount_) {
 #if defined(NC_PRIVATE_ROOM) && !defined(NC_WINDOWS)
-    if (room_) {
-      // Only the trusted page's projected messages enter the native peer table.
+    if (room_) {   // raw frames go to the trusted page and never into the core; what the page made of them does
       incoming_.clear();
       incoming_.swap(room_->projected);
       inputCount_ = incoming_.size();
-      const auto count = socket_.poll(room_->wire);
+      const size_t count = socket_.poll(room_->wire);
       for (size_t i = 0; i < count; ++i) {
-        const auto& frame = room_->wire[i];
-        if (!sink_ || count > 256 || !room_->acceptFrame(frame)) {
-          closed({1008, {}, false});
-          return;
-        }
-        sink_({sid_, frame.binary ? "roombinary" : "roomframe", frame.data});
+        const NetRaw& frame = room_->wire[i];
+        if (!sink_ || count > 256 || !room_->acceptFrame(frame)) { closed({1008, {}, false}); return; }
+        sink_({roomSid_, frame.binary ? "roombinary" : "roomframe", frame.data});
       }
     } else
 #endif
     inputCount_ = socket_.poll(incoming_);
     inputOffset_ = 0;
   }
-  static const bool traceFollowHud = std::getenv("QRAZY_TRACE_FOLLOW_HUD") != nullptr;
   while (inputOffset_ < inputCount_) {
-    const auto& r = incoming_[inputOffset_];
-    if (r.data.size() > size_t(std::numeric_limits<int>::max())) { ++inputOffset_; continue; }
-    const auto* bytes = reinterpret_cast<const uint8_t*>(r.data.data());
-    const double receivedAt = now();
-    int bits = coreNet().in(r.binary, bytes, int(r.data.size()), receivedAt);
-    if (bits == -2) {
-      drain();
-      bits = coreNet().in(r.binary, bytes, int(r.data.size()), receivedAt);
-      if (bits == -2) break;
-    }
-    if (traceFollowHud && !r.binary) {
-      J msg;
-      if (parseJson(r.data, msg)) {
-        const std::string type = msg.str("type");
-        if (type == "keys") logf("follow HUD hub: keys mask=%.0f coreFlags=%d", msg.num("k", -1), bits);
-        if (type == "run") logf("follow HUD hub: run state=%s t=%.3f coreFlags=%d",
-                                msg.str("r").c_str(), msg.num("t", -1), bits);
-      }
-    }
-    if (!r.binary && passedMapVote(r.data)) {
-      ++mapRevision_;
-      qc_peer_clear_samples();
-    }
-    if (bits > 0) {
-      if (bits & QC_NET_PUMP) drain();
-      // The hub ignores everything sent before the join completes, and the core
-      // drops repeats: advertise the mode again once the welcome arrives.
-      if (!r.binary && std::string_view(r.data).rfind("{\"type\":\"welcome\"", 0) == 0) {
-        coreNet().fact(QC_NET_FORGET_MODE, 0, 0, 0, nullptr, 0);
-        const HubRequest mode = phys_;
-        if (mode.kind == QC_NET_PHYS) fact(mode.kind, mode.a, mode.b, mode.value, mode.text);
-      }
-      if (!r.binary && (bits & QC_NET_PAGE) && sink_ && sid_) sink_({sid_, "message", r.data});
-      if (!r.binary && follow && (bits & (QC_NET_FOLLOW_SOUND | QC_NET_FOLLOW_STATE)))
-        follow(bits, r.data, receivedAt);
+    const NetRaw& r = incoming_[inputOffset_];
+    HubCall c(CR_HUB_OP_FRAME, r.data.data(), r.data.size());
+    c.in.a = r.binary;
+    c.in.now = now();
+    call(c, &follow);
+    if (c.out.flags & CR_HUB_HELD) {
+      pump();
+      call(c, &follow);
+      if (c.out.flags & CR_HUB_HELD) break;
     }
     ++inputOffset_;
   }
 #if defined(NC_PRIVATE_ROOM) && !defined(NC_WINDOWS)
-  if (room_ && live_ && !socket_.connected()) closed({1006, {}, false});
-  else
+  if (room_ && live_ && !socket_.connected()) { closed({1006, {}, false}); return; }
 #endif
   if (live_ && !socket_.connected()) closed(socket_.closeInfo());
-  else drain();
+  else pump();
+}
+
+void Hub::shutdown() {
+  if (opening_.valid()) live_ = opening_.get();
+  if (!live_) return;
+  HubCall c(CR_HUB_OP_CLOSED);
+  c.in.a = 1000;
+  c.in.b = 1;
+  call(c);
+}
+
+void Hub::openStandalone(const std::string& url, const std::string& name, const char* token) {
+  const std::string text = url + '\n' + name + (token ? '\n' + std::string(token) : std::string());
+  HubCall c(CR_HUB_OP_STANDALONE, text.data(), text.size());
+  call(c);
+}
+
+void Hub::mapLoading() {
+  HubCall c(CR_HUB_OP_MAP_LOADING);
+  call(c);
+}
+
+void Hub::mapReady(std::string_view map) {
+  HubCall c(CR_HUB_OP_MAP_READY, map.data(), map.size());
+  call(c);
+}
+
+void Hub::matchBegin() {
+  HubCall(CR_HUB_OP_MATCH).run();
+}
+
+int Hub::viewState(int64_t nowNs) {
+  if (!connected()) return 0;
+  HubCall c(CR_HUB_OP_POSE);
+  c.in.time = nowNs;
+  return c.run() ? c.out.result : 0;
+}
+
+void Hub::view(int follow, bool paused, bool suspended) {
+  HubCall c(CR_HUB_OP_VIEW);
+  c.in.a = follow;
+  c.in.b = paused;
+  c.in.c = suspended;
+  c.in.now = now();
+  c.run();
+}
+
+void Hub::mode(bool pql, bool hook, bool strafe, std::string_view profile) {
+  HubCall c(CR_HUB_OP_MODE, profile.data(), profile.size());
+  c.in.a = pql ? 1 : 2;
+  c.in.b = (hook ? CR_HUB_MODE_HOOK : 0) | (strafe ? CR_HUB_MODE_STRAFE : 0);
+  call(c);
+}
+
+void Hub::event(const QcEvent& event) {
+  if (!connected()) return;
+  HubCall c(CR_HUB_OP_EVENT, &event, sizeof event);
+  c.in.now = now();
+  c.run();
+}
+
+void Hub::speeds(const QcHudFrame& hud) {
+  if (!connected()) return;
+  HubCall c(CR_HUB_OP_SPEEDS, &hud, sizeof hud);
+  c.run();
+}
+
+void Hub::taunt(const std::string& voice) {
+  HubCall c(CR_HUB_OP_TAUNT, voice.data(), voice.size());
+  c.in.now = now();
+  call(c);
+}
+
+void Hub::loaded(std::string_view map) {
+  if (!connected()) return;
+  HubCall c(CR_HUB_OP_LOADED, map.data(), map.size());
+  call(c);
 }
 
 }  // namespace nc

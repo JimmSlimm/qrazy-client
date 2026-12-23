@@ -2,11 +2,11 @@
   "interfaceVersion": 15,
   "files": {
     "render_core.h": {
-      "sha256": "eb36c04991a9c0d5ac991ec27e30ded4affc842b05854ae60a5e21824724c5dc",
+      "sha256": "fe3b9fc4e28b7bb8b5c6d9ba74615da7e8b7a7a935a29aa8236d1bffe26fa853",
       "surface": "5039b50b1a07a7fe50306f75e97995b71ec24abbb5e5054d3df39bc631080a9d"
     },
     "text_api.h": {
-      "sha256": "1e962083518538df01a9d761a1ce0615f7929505e73b2cd607b2814d9b255a76",
+      "sha256": "99031b2c912e3712f95aca25179b28d345adc2ad0a05b7d646ec7d88fdb15743",
       "surface": "ad0c262b876c713c8b4a5c06e977158d40e926fe5139ed46bc9560fc7ec4701b"
     },
     "hud_list.hpp": {
@@ -24,6 +24,10 @@
     "qrazy_core_api.h": {
       "sha256": "c7f572cd75e29d8460bb29a832f5681dd27e11db2a93a992fb4615134ce55f12",
       "surface": "fd642552c9277cf6c73a21a5ff5040117796fae3c3d6f10647647271f36d064a"
+    },
+    "core_records.h": {
+      "sha256": "922be0079308c416b0820c38b6f3ef352c0e4bb40621317dc777d409185de1eb",
+      "surface": "ce11b591e0a54d57ce58b78678561e51611a808f7be3c30c145a2465cc3ae5ad"
     }
   }
 }

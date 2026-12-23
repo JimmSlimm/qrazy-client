@@ -134,22 +134,17 @@ void ReplaySession::resize(uint32_t width, uint32_t height) {
   height_ = height;
   const uint32_t strip = core_.api().strip(width, height);
   viewHeight_ = height > strip ? height - strip : 0;
-  barDrawn_ = false;
 }
 
-void ReplaySession::drawBar(double time) {
-  if (!width_ || !viewHeight_) return;
-  const auto* info = infoDirty_ ? reinterpret_cast<const uint8_t*>(clock_.info.c_str()) : nullptr;
-  const uint32_t flags = clock_.flags | (clock_.playing ? uint32_t(TEXT_REPLAY_F_PLAYING) : 0u);
-  core_.api().bar(width_, height_, time, info_.duration, flags, clock_.speed, info,
-                  info ? static_cast<uint32_t>(clock_.info.size()) : 0);
+const std::string* ReplaySession::newInfo() {
+  if (!infoDirty_) return nullptr;
   infoDirty_ = false;
-  barDrawn_ = true;
+  return &clock_.info;
 }
 
 int ReplaySession::hit(double x, double y, double& fraction) const {
   fraction = 0;
-  return barDrawn_ ? core_.api().hit(x, y, &fraction) : -1;
+  return clocked_ ? core_.api().hit(x, y, &fraction) : -1;
 }
 
 void ReplaySession::close() {
@@ -163,7 +158,6 @@ void ReplaySession::close() {
   clock_ = {};
   width_ = height_ = viewHeight_ = 0;
   infoDirty_ = true;
-  barDrawn_ = false;
 }
 
 }  // namespace nc

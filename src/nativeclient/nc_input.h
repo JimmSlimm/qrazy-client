@@ -19,6 +19,7 @@ union SDL_Event; struct SDL_Window;
 namespace nc {
 
 double inputSeconds(int64_t at);
+const char* keyCodeName(int scan);   // the DOM KeyboardEvent.code of a platform key id (Windows: set-1 scan code, +0x100 for E0 keys; Linux: SDL scancode); "" = none
 // A second of 8 kHz motion plus room for buttons, keys and scheduling jitter.
 constexpr unsigned inputQueueCapacity = 16384;
 
@@ -71,11 +72,11 @@ class Input : public SplitInput {
   std::atomic<bool> textKeys{false};         // there is a text field: the console key goes to it
   bool uiWantsMouse() const { return typing.load() || cursor.load(); }
   bool mouseFree() const { return uiWantsMouse() || followingPov.load(); }
-  // The core text field (chat / team chat / console): while its state is non-zero (or for the console key, always) every key goes to `textKey` on the render thread instead of the game or the page:
-  // (TF_KEY_*, TF_MOD_* bits, down, host key id) -> TF_R_* bits (bit 0 = consumed). The app keeps `textState` (TF_STATE_* bits) current after each call; `typing` is the app's "the state is non-zero".
-  std::function<uint32_t(uint32_t, uint32_t, bool, uint32_t)> textKey;
+  // The core text field (chat / team chat / console): while its state is non-zero (or for the console key, always) every key goes to `textFact` on the render thread instead of the game or the page:
+  // The app keeps `textState` (TF_STATE_* bits) current after each call; `typing` is the app's "the state is non-zero".
+  std::function<uint32_t(int scan, bool down, bool repeat, uint8_t use)> textFact;   // the same key as a fact for the core (tf::Key): CR_TEXT_A_* bits
+  uint32_t keyFact(int scan, bool down, bool repeat, uint8_t use) const;
   std::atomic<uint32_t> textState{0};
-  void typingRepeat(int64_t nowUs);
   bool worldReportEdge = false;               // F10 went down: the standalone program writes world-report.txt after the next drawn frame
   int tabEdge = 0;                            // Tab went down (1), up (2) or down and up between two looks (3) since the app last looked: the host asks the page for the information board
   bool menuRequested = false;                 // Esc: the host owns it (show the menu); standalone ends the program
@@ -101,12 +102,6 @@ class Input : public SplitInput {
   std::deque<InEvent> backlog_;
   double wheelRemainder_ = 0;
   uint32_t seenRelease_ = 0, seenResend_ = 0, seenSuspend_ = 0;
-  // VIEW only
-  uint32_t modBits_ = 0;
-  uint32_t mods(bool repeat) const;
-  std::vector<int> typeDown_;
-  int typeRepeatScan_ = -1;
-  int64_t typeNextUs_ = 0;
   bool focused_ = true;
   // shared
   std::atomic<bool> captured_{false}, overflow_{false}, full_{false}, accept_{false};

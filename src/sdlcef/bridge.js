@@ -1,5 +1,7 @@
-(function(host) {
+(function(host, platform) {
   'use strict';
+  // One bridge for both desktop hosts. `platform` is 'linux' or 'windows' (the host passes it); every real difference is an `if` on it or on `nativeWindow`.
+  const linux = platform === 'linux';
   // Fetch the menu scripts together. Only the page runs them and decides when Play is ready.
   if (location.pathname === '/' || location.pathname === '/index.html') {
     const preloadMenu = () => {
@@ -35,47 +37,23 @@
   }
   (() => {
     function setup(){
-      const section=document.getElementById('display-section'), key='qrazy-image-strength';
-      if(!section || !window.qrazyImageStrength || document.getElementById(key)) return;
-      const label=document.createElement('label'), slider=document.createElement('input'), value=document.createElement('span');
-      Object.assign(slider,{type:'range',min:'0',max:'100',value:'0',id:key});
-      try { const saved=localStorage.getItem(key); if(saved!==null && /^(100|[0-9]{1,2})$/.test(saved)) slider.value=saved; } catch {}
-      function apply(){value.textContent=+slider.value ? slider.value+'%' : 'Off'; window.qrazyImageStrength(+slider.value);}
+      const key='qrazy-ambient-occlusion';
+      if(!window.qrazyImageStrength || window.qrazyAmbientOcclusion) return;
+      let value=0;
+      try { const saved=localStorage.getItem(key); if(saved!==null && /^(100|[0-9]{1,2})$/.test(saved)) value=Number(saved); } catch {}
+      function apply(){window.qrazyImageStrength(200 + value); window.dispatchEvent?.(new Event(key));}
       const control=Object.freeze({
-        get:()=>Number(slider.value),
-        set(n){
-          if(!Number.isInteger(n)||n<0||n>100) throw new RangeError('r_imageEnhancement requires an integer from 0 to 100');
-          slider.value=String(n); apply();
-          try{localStorage.setItem(key,slider.value);}catch{}
-          return n;
-        }
-      });
-      window.qrazyImageEnhancement=control;
-      slider.oninput=()=>control.set(Number(slider.value));
-      label.append('Image enhancement ',slider,' ',value); section.append(label); apply();
-    }
-    if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',setup,{once:true}); else setup();
-  })();
-  (() => {
-    function setup(){
-      const section=document.getElementById('display-section'), key='qrazy-ambient-occlusion';
-      if(!section || !window.qrazyImageStrength || document.getElementById(key)) return;
-      const label=document.createElement('label'), slider=document.createElement('input'), value=document.createElement('span');
-      Object.assign(slider,{type:'range',min:'0',max:'100',value:'0',id:key});
-      try { const saved=localStorage.getItem(key); if(saved!==null && /^(100|[0-9]{1,2})$/.test(saved)) slider.value=saved; } catch {}
-      function apply(){value.textContent=+slider.value ? slider.value+'%' : 'Off'; window.qrazyImageStrength(200 + +slider.value);}
-      const control=Object.freeze({
-        get:()=>Number(slider.value),
+        get:()=>value,
         set(n){
           if(!Number.isInteger(n)||n<0||n>100) throw new RangeError('r_ambientOcclusion requires an integer from 0 to 100');
-          slider.value=String(n); apply();
-          try{localStorage.setItem(key,slider.value);}catch{}
+          value=n; apply();
+          try{localStorage.setItem(key,String(n));}catch{}
           return n;
         }
       });
       window.qrazyAmbientOcclusion=control;
-      slider.oninput=()=>control.set(Number(slider.value));
-      label.append('Ambient occlusion ',slider,' ',value); section.append(label); apply();
+      apply();
+      window.dispatchEvent?.(new Event('qrazy-display-ready'));
     }
     if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',setup,{once:true}); else setup();
   })();
@@ -295,7 +273,6 @@
   document.addEventListener('focusin', () => { if (window.__qtcOn !== true) hideInformation(); });
 
   const pending = new Map(), moves = new Set(), states = new Set(), fullscreen = new Set();
-  let gameStatusNotice;
   const assetCall = async (op, args) => (await rpc('assets', {op,args})).data;
   function encodeBytes(bytes) {
     if (bytes instanceof ArrayBuffer) bytes = new Uint8Array(bytes);
@@ -346,18 +323,6 @@
     finishWrite: token => assetCall('finishWrite',[token]),
     abortWrite: token => assetCall('abortWrite',[token])
   };
-  function showStatus(value) {
-    if (value.phase === 'error') information.clear();
-    gameStatusNotice?.remove(); gameStatusNotice = null;
-    if (!['warning','error'].includes(value.phase) || !document.body) return;
-    const box=document.createElement('section'); box.setAttribute('role','status');box.setAttribute('aria-live','polite');
-    box.style.cssText='position:fixed;bottom:32px;left:50%;transform:translateX(-50%);width:calc(100% - 48px);max-width:820px;box-sizing:border-box;z-index:2147483647;background:#0b1424;color:white;border:2px solid #fbbf24;border-left:8px solid #fbbf24;border-radius:10px;padding:22px 28px;font:18px/1.45 system-ui;box-shadow:0 8px 40px #000b;pointer-events:'+ (value.phase==='error'?'auto':'none');
-    const title=document.createElement('strong');title.style.cssText='display:block;color:#fbbf24;font-size:22px;margin-bottom:6px';title.textContent=value.phase==='loading'?'Loading — please wait':value.phase==='error'?'Game needs recovery':'Notice';
-    const text=document.createElement('div');text.textContent=value.message;box.append(title,text);
-    if (value.phase==='loading' && ['map','assets','graphics'].includes(value.stage)) { const note=document.createElement('p');note.textContent='Frame rate may drop temporarily while the game prepares these resources.';box.append(note); }
-    if (value.phase==='error' && value.recovery==='reload') { const button=document.createElement('button');button.textContent='Reload game';button.onclick=()=>rpc('retry');box.append(button); }
-    document.body.append(box);gameStatusNotice=box;
-  }
   async function reportStatus(value) {
     if (!value || !['loading','ready','warning','error'].includes(value.phase) || !['server','map','assets','graphics','game'].includes(value.stage||'game') || !['none','reload'].includes(value.recovery||'none') || value.recovery==='reload'&&value.phase!=='error') throw new TypeError('Invalid game status');
     const checked={phase:value.phase,stage:value.stage||'game',recovery:value.recovery||'none'};
@@ -365,311 +330,32 @@
       const text=value[field] ?? '';if(typeof text!=='string'||text.length>limit||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text))throw new TypeError('Invalid status text');checked[field]=text.trim();
     }
     if (checked.phase!=='ready'&&!checked.message)throw new TypeError('Expected status message');
-    await rpc('status',checked);showStatus(checked);
+    await rpc('status',checked);if(checked.phase==='error')information.clear();gameStatus.emit(checked);
   }
 
-  // Match the game's complete desktop-updates v1 contract. Site deployments
-  // are independent of signed native client releases.
-  let gameRestart=false,gameRequired=false;
-  let loadedBuild = null, siteOutdated = false, siteBusy = false, siteDismissed = false, siteNotice;
+  // What the page's own controls are told (client below). A listener that comes late gets what it missed.
+  function feed(keep) {
+    const listeners=new Set(),missed=[];
+    return {emit(value){if(!listeners.size){missed.push(value);if(missed.length>keep)missed.shift();}emit(listeners,value);},on(fn){const off=subscribe(listeners,fn);for(const value of missed.splice(0))fn(value);return off;}};
+  }
+  const gameStatus=feed(1),gameUpdate=feed(8);
+
+  // The game's desktop-updates v1 contract. The page decides whether and what to update; this carries it out.
   const updateListeners = new Set();
-  const validBuild = value => typeof value === 'string' && /^[a-f0-9]{7,40}$/.test(value);
-  const combinedState = state => ({...state, gameRefreshNeeded:siteOutdated});
-  function renderSiteUpdate() {
-    siteNotice?.remove();siteNotice=null;
-    renderClientNotice();
-    const menu=document.getElementById('overlay');if(!menu||!siteOutdated||!siteDismissed)return;
-    const reminder=document.createElement('button');reminder.type='button';reminder.textContent=gameRestart?'Restart Qrazy':'Game update available';reminder.style.cssText='position:fixed;bottom:64px;right:16px;z-index:2147483645;width:auto;background:#0b1424;color:#fbbf24;border:1px solid #fbbf24;padding:10px;font:15px system-ui;letter-spacing:normal';
-    reminder.onclick=event=>{event.preventDefault();event.stopPropagation();if(event.isTrusted){siteDismissed=false;renderSiteUpdate();}};menu.append(reminder);siteNotice=reminder;
-  }
-  async function checkSiteUpdate() {
-    // Versioned pages supply both the update action and compatibility decision.
-    if (document.documentElement?.dataset.gameVersion || !loadedBuild || siteBusy || siteOutdated) return;
-    siteBusy=true;
-    try {
-      const response=await fetch('https://qrazy-game.onrender.com/build.json',{cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(10000)});
-      if (!response.ok) return;
-      const reader=response.body.getReader();let size=0;const chunks=[];
-      try { while(true) { const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>4096)throw new Error('Build response too large');chunks.push(value); } }
-      finally { await reader.cancel(); }
-      const bytes=new Uint8Array(size);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length;}
-      const build=JSON.parse(new TextDecoder().decode(bytes));
-      if(validBuild(build.commit)&&build.commit!==loadedBuild){siteOutdated=true;renderSiteUpdate();updates.getState().then(state=>emit(updateListeners,state)).catch(()=>{});}
-    } catch { /* Offline or invalid responses never interrupt gameplay. */ }
-    finally { siteBusy=false; }
-  }
+  const updateState=op=>rpc(op).then(reply=>reply.data);
+  const checkUpdate=()=>updateState('update-check').then(state=>{if(state)emit(updateListeners,state);return state;});
   const updates=Object.freeze({
     version:1,
-    getState:async()=>combinedState((await rpc('update-state')).data),
-    check:async()=>{await checkSiteUpdate();return combinedState((await runClientUpdate(false)).data);},
-    download:async()=>{return combinedState((await runClientUpdate(false)).data);},
-    install:()=>runClientUpdate(true),
+    getState:()=>updateState('update-state'),
+    check:checkUpdate,
+    download:checkUpdate,
+    install:()=>rpc('update-install'),
     refreshGame:async()=>{release();const result=await rpc('refresh-game');if(!result.ok)throw new Error('Unable to refresh game');return true;},
-    gameUpdate:(restart,required)=>{
-      if(siteOutdated&&(!restart||gameRestart)&&(!required||gameRequired))return;
-      gameRestart ||= restart===true;gameRequired ||= required===true;
-      siteOutdated=true;siteDismissed=false;renderSiteUpdate();
-      updates.getState().then(state=>emit(updateListeners,state)).catch(()=>{});
-    },
-    reportLoadedBuild:async commit=>{if(validBuild(commit)){if(!loadedBuild)loadedBuild=commit;await checkSiteUpdate();}return {outdated:siteOutdated};},
+    gameUpdate:(restart,required)=>gameUpdate.emit({restart:restart===true,required:required===true}),
+    reportLoadedBuild:async()=>({outdated:false}),   // the page compares its own build
     onChange:fn=>subscribe(updateListeners,fn)
   });
-  const siteTimer=setInterval(checkSiteUpdate,5*60*1000);
-  window.addEventListener('focus',checkSiteUpdate);
-  window.addEventListener('pagehide',()=>clearInterval(siteTimer));
-  document.addEventListener('DOMContentLoaded',()=>{
-    const style=document.createElement('style');style.textContent='#overlay #update-popup{display:none!important}';(document.head||document.documentElement).append(style);
-    updates.reportLoadedBuild(document.documentElement.dataset.build).catch(()=>{});renderSiteUpdate();
-  });
 
-
-  let clientNoticeState=null, clientNoticeDismissed='', clientCheckBusy=false, clientCheckTime=0, clientMessage=null;
-  let clientUpdateBusy=false, clientUpdateMessage='', clientUpdateGeneration=0;
-  const clientMessageKey='qrazy-client-message-seen', clientMessageDismissedNow=new Set();
-  function clientMessageSeen(id){
-    if(clientMessageDismissedNow.has(id))return true;
-    try{return localStorage.getItem(clientMessageKey)===id;}catch{return false;}
-  }
-  function clientMessageDismiss(id){clientMessageDismissedNow.add(id);try{localStorage.setItem(clientMessageKey,id);}catch{}}
-  function updateActivity(text) {
-    const status=document.createElement('section');
-    status.setAttribute('role','status');
-    status.style.cssText='position:fixed;bottom:32px;left:50%;transform:translateX(-50%);z-index:2147483647;width:min(460px,calc(100% - 64px));background:#0b1424;color:#edf2fa;border:2px solid #fbbf24;border-radius:12px;padding:16px;font:16px/1.5 system-ui;box-shadow:0 12px 40px #000a;pointer-events:none';
-    const label=document.createElement('strong');
-    label.textContent=text;
-    const progress=document.createElement('progress');
-    progress.setAttribute('aria-label',text);
-    progress.style.cssText='display:block;width:100%;margin-top:8px;accent-color:#fbbf24';
-    status.append(label,progress);
-    document.body.append(status);
-    return status;
-  }
-  async function runClientUpdate(install, knownAvailable=false) {
-    if(clientUpdateBusy)throw Error('An update action is already running.');
-    const activity=updateActivity(install?'Preparing to install the Qrazy update…':
-      knownAvailable?'Downloading and verifying the Qrazy update…':'Checking for and downloading a Qrazy update…');
-    clientUpdateBusy=true;
-    ++clientUpdateGeneration;
-    clientUpdateMessage='';
-    try {
-      const reply=await rpc(install?'update-install':'update-check');
-      if(!reply.ok||!reply.data)throw Error(reply.error||(install?'Installation could not start.':'Download failed.'));
-      if(install){
-        clientUpdateMessage=reply.data.phase==='cancelled'?'Installation cancelled. Qrazy is still open.':'Closing Qrazy to install the update…';
-      }else{
-        clientNoticeState=reply.data;
-        clientUpdateMessage=reply.data.phase==='ready'?'Download complete. The update is ready to install.':
-          reply.data.phase==='current'?'Qrazy is up to date.':reply.data.message||'Update check complete.';
-        emit(updateListeners,combinedState(reply.data));
-      }
-      return reply;
-    } catch(error) {
-      clientUpdateMessage=(install?'Could not start installation. ':'Could not download the update. ')+error.message+' Try again from the Client menu.';
-      throw Error(clientUpdateMessage);
-    } finally {
-      activity.remove();
-      clientUpdateBusy=false;
-    }
-  }
-  async function checkClientNotice() {
-    const menu=document.getElementById('overlay');
-    if(!menu||!menu.getClientRects().length||document.visibilityState==='hidden'||!document.hasFocus()||clientCheckBusy||clientUpdateBusy||Date.now()-clientCheckTime<5*60*1000)return;
-    clientCheckBusy=true;
-    const generation=clientUpdateGeneration;
-    try { const reply=await rpc('update-notice');if(generation===clientUpdateGeneration&&reply.ok&&reply.data){clientCheckTime=Date.now();clientNoticeState=reply.data;clientMessage=reply.data.notice||null;renderClientNotice();} }
-    catch { /* Offline checks stay quiet; the manual check remains available. */ }
-    finally { clientCheckBusy=false; }
-  }
-  function renderClientNotice() {
-    const menu=document.getElementById('overlay');
-    document.getElementById('qrazy-client-update-notice')?.remove();
-    const state=clientNoticeState,clientAvailable=state&&['available','ready'].includes(state.phase),showClient=clientAvailable&&clientNoticeDismissed!==state.version,showGame=siteOutdated&&!siteDismissed;
-    const message=clientMessage&&!clientMessageSeen(clientMessage.id)?clientMessage:null;
-    if(!menu||(!showClient&&!showGame&&!message))return;
-    const box=document.createElement('section');box.id='qrazy-client-update-notice';box.setAttribute('role','status');
-    box.style.cssText='position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);width:min(560px,calc(100% - 64px));max-height:75vh;overflow:auto;z-index:2147483646;background:#0b1424;color:#edf2fa;border:2px solid #fbbf24;border-radius:12px;padding:24px;font:16px/1.5 system-ui;box-shadow:0 12px 60px #000c';
-    const add=(tag,text)=>{const el=document.createElement(tag);el.textContent=text;box.append(el);return el;};
-    add('h2',showClient||showGame?'Updates available':'Message from Qrazy').style.cssText='color:#fbbf24;margin-top:0';
-    const action=(label,fn)=>{const b=add('button',label);b.type='button';b.style.cssText='width:auto;margin:8px 12px 0 0;padding:10px 16px;font:16px system-ui;letter-spacing:normal';b.onclick=async event=>{event.preventDefault();event.stopPropagation();if(!event.isTrusted||b.disabled)return;b.disabled=true;try{await fn();}catch(error){add('p',error.message);}finally{b.disabled=false;}};return b;};
-    // Plain text only; the message comes from the project's release description.
-    if(message){
-      add('h3',message.title);const pre=add('pre','');pre.style.cssText='white-space:pre-wrap;overflow-wrap:anywhere;font:inherit';
-      // Any http(s) link in this release message is clickable and opens in the default browser.
-      for(const [i,part] of message.message.split(/(https?:\/\/[^\s<>"']+)/).entries()){
-        if(i%2){const a=document.createElement('a');a.textContent=part;a.href=part;a.target='_blank';a.rel='noopener noreferrer';a.style.color='#fbbf24';pre.append(a);}else pre.append(document.createTextNode(part));
-      }
-    }
-    if(showClient){
-      add('h3','Client update · v'+state.version);
-      add('p','Installed: v'+state.installedVersion+'. Installing closes Qrazy. Reopen it after installation finishes.');
-      if(clientUpdateMessage)add('p',clientUpdateMessage);
-      if(state.notes)add('pre',state.notes).style.cssText='white-space:pre-wrap;overflow-wrap:anywhere;font:inherit';
-      action(state.phase==='ready'?'Install client update':'Download client update',async()=>{
-        try { await runClientUpdate(state.phase==='ready',true); }
-        finally { renderClientNotice(); }
-      });
-    }
-    if(showGame){
-      add('h3',gameRestart?'Game core update':'Game update');
-      add('p',(gameRequired?'Runs cannot be saved until you update. ':'Optional update. ')+
-        (gameRestart?'Qrazy will close and reopen to load the new core.':'Refreshing reloads the game page.')+' This ends your current run.');
-      if(gameRestart)action('Restart Qrazy',async()=>{
-        if(clientUpdateBusy)throw Error('Wait for the client update to finish.');
-        const reply=await rpc('restart-game');
-        if(!reply.ok)throw Error('Quit Qrazy and open it again to update.');
-      });
-      else action(showClient?'Refresh game only':'Refresh game',()=>updates.refreshGame());
-    }
-    action(message&&!showClient&&!showGame?'OK':'Later',()=>{if(showClient)clientNoticeDismissed=state.version;if(showGame)siteDismissed=true;if(message)clientMessageDismiss(message.id);renderSiteUpdate();});
-    menu.append(box);
-  }
-
-
-  function gameGraphicsSnapshot() {
-    const snapshot={status:'Game renderer unavailable'};
-    try {
-      // Read the game's existing WebGL2 canvas; never allocate a diagnostic context.
-      const canvas=document.querySelector('#viewport > canvas');
-      if(canvas) {
-        const gl=canvas.getContext('webgl2');
-        if(gl) {
-          snapshot.status=gl.isContextLost()?'Context lost':'Available';
-          snapshot.drawingBuffer=[gl.drawingBufferWidth,gl.drawingBufferHeight];
-          snapshot.canvasCssPixels=[canvas.clientWidth,canvas.clientHeight];
-          snapshot.contextAttributes=gl.getContextAttributes();
-          if(!gl.isContextLost()) {
-            snapshot.api=gl.getParameter(gl.VERSION);snapshot.shadingLanguage=gl.getParameter(gl.SHADING_LANGUAGE_VERSION);
-            snapshot.samples=gl.getParameter(gl.SAMPLES);snapshot.maxTextureSize=gl.getParameter(gl.MAX_TEXTURE_SIZE);
-            const debug=gl.getExtension('WEBGL_debug_renderer_info');
-            snapshot.gpu=debug?gl.getParameter(debug.UNMASKED_RENDERER_WEBGL):'Not exposed by browser';
-            snapshot.vendor=debug?gl.getParameter(debug.UNMASKED_VENDOR_WEBGL):'Not exposed by browser';
-          }
-        }
-      }
-    }catch{snapshot.status='Game renderer details unavailable';}
-    try {
-      const settings=JSON.parse(localStorage.getItem('qlrace-controls-v1'))?.settings;
-      snapshot.savedGraphicsSettings={};
-      for(const key of ['antialias','renderScale','autoScale','picmip','mirrors','marks','markTime','sortTranslucent','fastSky','volumeFog','mapFx','drawPlayers','showGhost','fov']) {
-        const value=settings?.[key];
-        if(typeof value==='boolean'||(typeof value==='number'&&Number.isFinite(value)))snapshot.savedGraphicsSettings[key]=value;
-      }
-    }catch{snapshot.savedGraphicsSettings='Unavailable';}
-    snapshot.devicePixelRatio=window.devicePixelRatio;snapshot.viewportCssPixels=[innerWidth,innerHeight];
-    snapshot.pageVisibility=document.visibilityState;
-    if(informationSnapshot)snapshot.mapContext={map:informationSnapshot.map,mode:informationSnapshot.mode,physics:informationSnapshot.physics};
-    return snapshot;
-  }
-  function supportGraphicsText(g,game) {
-    const missing='Unavailable',number=(value,digits=0)=>typeof value==='number'&&Number.isFinite(value)?value.toFixed(digits):missing;
-    const notes=[];
-    if(g.powerSource==='Battery')notes.push('Running on battery; Windows or the GPU driver may limit performance.');
-    if(g.batterySaver)notes.push('Windows battery saver is enabled.');
-    if(g.remoteSession)notes.push('Windows reports a remote desktop session; graphics behavior may differ.');
-    if(g.windowsGpuPreference==='Power saving')notes.push('Windows is configured to prefer a power-saving GPU for Qrazy.');
-    if(g.memoryLoadPercent>=90)notes.push('System RAM is nearly full at the time of this report.');
-    if(g.installationFreeGiB<1)notes.push('Less than 1 GiB free on the installation drive; asset saving may be restricted.');
-    if(/swiftshader|llvmpipe|software|basic render/i.test(game.gpu||''))notes.push('The game renderer reports a software-rendering GPU.');
-    if(game.status==='Context lost')notes.push('The game WebGL context is lost.');
-    if(game.contextAttributes?.antialias&&game.drawingBuffer?.[0]*game.drawingBuffer?.[1]>8000000)notes.push('The game draws over 8 million pixels with antialiasing enabled; this can be demanding.');
-    const vsync=typeof g.sdlVSync==='boolean'?(g.sdlVSync?'On':'Off'):(g.swapInterval===1?'On':g.swapInterval===0?'Off':missing);
-    const plans={'381b4222-f694-41f0-9685-ff5bb260df2e':'Balanced','8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c':'High performance','a1841308-3541-4fab-bc81-f71556f20b4a':'Power saver'};
-    if(plans[g.powerPlan]==='Power saver')notes.push('Windows Power saver plan is active.');
-    return [
-      'Qrazy graphics support report v2',
-      'Generated: '+new Date().toISOString(),
-      'Client: '+(g.client||missing),
-      'OS: '+(g.windowsVersion||g.platform||missing),
-      'CPU: '+(g.cpu||missing)+' · Logical processors: '+(g.logicalProcessors??missing),
-      'RAM: '+number(g.ramTotalMiB/1024,1)+' GiB total · '+number(g.ramAvailableMiB/1024,1)+' GiB available · '+(g.memoryLoadPercent??missing)+'% used',
-      'Power: '+(g.powerSource||missing)+' · Battery saver: '+(typeof g.batterySaver==='boolean'?(g.batterySaver?'On':'Off'):missing),
-      'Windows power plan: '+(plans[g.powerPlan]||g.powerPlan||missing),
-      'Windows GPU preference: '+(g.windowsGpuPreference||missing),
-      'Display GPU: '+(g.presentationGpu||g.glRenderer||missing),
-      'Game GPU: '+(game.gpu||missing),
-      'Game renderer status: '+game.status,
-      'Window: '+(g.pixelWidth||'?')+' × '+(g.pixelHeight||'?')+' pixels · Scale: '+number(g.displayScale*100)+'% · '+(g.fullscreen?'Fullscreen':'Windowed'),
-      'Display: '+(g.displayName||missing)+' · '+(g.refreshHz??missing)+' Hz',
-      'Game drawing buffer: '+(game.drawingBuffer?.join(' × ')||missing)+' pixels',
-      g.nativeWindow?'Native browser window: Chromium presents the web UI':'VSync: '+vsync+' · FPS limit: '+(g.maxFps??missing)+' · Requested rendering rate: '+(g.cefTarget??g.cefTargetFps??missing),
-      'Frame clock: '+(g.frameClock||missing),
-      'Runtime: CEF '+(g.cefVersion||missing)+' · Chromium '+(g.chromiumVersion||missing)+' · SDL '+(g.sdlVersion||missing),
-      'Installation drive free space: '+number(g.installationFreeGiB,1)+' GiB',
-      '',
-      'Configuration checks:',
-      ...(notes.length?notes:['No issues flagged by these limited configuration checks.']),
-      '',
-      'Technical snapshot (for support):',
-      JSON.stringify({client:g,game},null,2),
-      '',
-      'Snapshot only: no gameplay history, FPS recording or automatic upload.',
-      'Requested rendering rate is not measured FPS. RAM/free space are current snapshots.',
-      'GPU driver versions are Windows interface versions. GPU budget/usage and host memory refer to the native host, not the Chromium GPU process or total GPU usage.',
-      'Saved game settings may differ from temporary console overrides; absent settings use game defaults.',
-      'Driver overlays, other applications and the exact circumstances of a drop are not captured.'
-    ].join('\n');
-  }
-  function desktopPanel() {
-    if (!document.body || document.getElementById('qrazy-prototype-tools')) return;
-    // Match the menu insertion point; no game data is read.
-    const menu=document.getElementById('overlay');if(!menu)return;
-    if(!document.getElementById('client-quit')) {
-      const quit=document.createElement('button');quit.id='client-quit';quit.type='button';quit.textContent='QUIT';
-      quit.style.cssText='position:fixed;bottom:12px;left:16px;z-index:2147483645;background:#0b1424;color:#fbbf24;border:1px solid #fbbf24;padding:5px 12px;border-radius:5px;font:14px system-ui;width:auto;margin:0;letter-spacing:normal;cursor:pointer';
-      quit.onclick=event=>{event.preventDefault();event.stopPropagation();if(event.isTrusted)rpc('quit').catch(()=>{});};
-      states.add(value=>{quit.hidden=value.captured;});
-      menu.append(quit);
-    }
-    const button=document.createElement('button');button.id='qrazy-prototype-tools';button.textContent='Client';button.style.cssText='position:fixed;bottom:12px;right:16px;z-index:2147483645;background:#0b1424;color:#fbbf24;border:1px solid #fbbf24;padding:5px 12px;border-radius:5px;font:14px system-ui';
-    // Hide while captured; the game remains the authority for gameplay/menu state.
-    states.add(value=>{button.hidden=value.captured;});
-    button.onclick=async()=>{
-      if(document.getElementById('qrazy-client-panel'))return;
-      const panel=document.createElement('section');panel.id='qrazy-client-panel';panel.style.cssText='position:fixed;inset:10% 15%;overflow:auto;z-index:2147483647;background:#0b1424;color:#edf2fa;border:2px solid #fbbf24;border-radius:12px;padding:24px;font:16px/1.5 system-ui';
-      const heading=document.createElement('h2');heading.textContent='Qrazy client';panel.append(heading);
-      const versions=document.createElement('p');versions.textContent='Installed version: loading… · Next version: not checked';panel.append(versions);
-      const report=document.createElement('pre');report.textContent='Check for updates to find and download a newer verified client, or open Changelog to read the notes.';report.style.cssText='white-space:pre-wrap;overflow-wrap:anywhere';report.setAttribute('role','status');panel.append(report);
-      const actions=document.createElement('div');actions.style.cssText='display:flex;flex-wrap:wrap;gap:12px;margin-top:20px';panel.append(actions);
-      let installButton=null,checkButton=null;
-      const action=(label,fn,parent=actions)=>{const b=document.createElement('button');b.type='button';b.textContent=label;b.style.cssText='width:auto;margin:0;padding:10px 16px;font:15px system-ui;letter-spacing:normal';b.onclick=async event=>{if(!event.isTrusted||b.disabled)return;b.disabled=true;try{await fn();}catch(e){report.textContent=e.message;}finally{b.disabled=b===installButton?b.hidden:false;}};parent.append(b);return b;};
-      let installedVersion='loading…';
-      const showUpdate=state=>{installedVersion=state.installedVersion||installedVersion;versions.textContent=`Installed version: v${installedVersion} · Next version: ${state.version?'v'+state.version:state.phase==='current'?'none available':'not checked'}`;if(installButton){installButton.hidden=state.phase!=='ready';installButton.disabled=installButton.hidden;if(state.version)installButton.textContent=`Update to v${state.version}`;}if(checkButton)checkButton.hidden=state.phase==='ready';report.textContent=[state.phase?`Status: ${state.phase}`:'',(state.message||'').replace('Click Update to check and download.','Click Check for updates to check and download.'),state.notes||''].filter(Boolean).join('\n\n');};
-      checkButton=action('Check for updates',async()=>{
-        const reply=await runClientUpdate(false);
-        showUpdate({...reply.data,message:clientUpdateMessage});
-        renderClientNotice();
-      });
-      installButton=action('Install downloaded update',async()=>{
-        await runClientUpdate(true);
-        report.textContent=clientUpdateMessage;
-        renderClientNotice();
-      });installButton.disabled=true;installButton.hidden=true;
-      action('Changelog',async()=>{report.textContent=(await rpc('changelog')).data;});
-      action('Close panel',async()=>panel.remove());
-      const onEscape=event=>{if(!panel.isConnected)return removeEventListener('keydown',onEscape,true);if(event.key!=='Escape')return;event.preventDefault();event.stopPropagation();panel.remove();removeEventListener('keydown',onEscape,true);};
-      addEventListener('keydown',onEscape,true);
-      const diagnostics=document.createElement('details');diagnostics.style.cssText='margin-top:20px';
-      const summary=document.createElement('summary');summary.textContent='Diagnostics';diagnostics.append(summary);
-      const symptomLabel=document.createElement('label');symptomLabel.textContent='FPS problem details (optional, included when copying):';
-      symptomLabel.style.cssText='display:block;margin-top:12px';
-      const symptoms=document.createElement('textarea');symptoms.maxLength=1000;symptoms.rows=3;symptoms.placeholder='Usual FPS → FPS during drops; map; when it happens (loading, crowded area, turning, or seemingly random).';
-      symptoms.style.cssText='display:block;width:100%;box-sizing:border-box;margin-top:6px;background:#111827;color:#e5e7eb;border:1px solid #64748b;padding:8px;font:inherit';
-      symptomLabel.append(symptoms);diagnostics.append(symptomLabel);
-      const diagnosticActions=document.createElement('div');diagnosticActions.style.cssText='display:flex;flex-wrap:wrap;gap:12px;margin-top:12px';diagnostics.append(diagnosticActions);
-      action('Graphics report',async()=>{
-        const g=(await rpc('diagnostics')).data;
-        report.textContent=supportGraphicsText(g,gameGraphicsSnapshot());
-      },diagnosticActions);
-      action('Copy report',async()=>{if(!report.textContent)return;await rpc('clipboard-write',{text:report.textContent+(symptoms.value.trim()?'\n\nPlayer observations:\n'+symptoms.value.trim():'')});},diagnosticActions);
-      panel.append(diagnostics);menu.append(panel);
-      try{showUpdate(clientNoticeState&&['available','ready'].includes(clientNoticeState.phase)?clientNoticeState:(await rpc('update-state')).data);}catch(error){versions.textContent='Installed version unavailable · Next version: not checked';report.textContent=error.message;}
-    };
-    menu.append(button);
-    const observer=new MutationObserver(checkClientNotice);observer.observe(menu,{attributes:true,attributeFilter:['style','class','hidden']});
-    states.add(checkClientNotice);const timer=setInterval(checkClientNotice,30000);window.addEventListener('focus',checkClientNotice);
-    window.addEventListener('pagehide',()=>{clearInterval(timer);observer.disconnect();},{once:true});checkClientNotice();
-  }
-  window.addEventListener('DOMContentLoaded',desktopPanel,{once:true});
   let next = 0, captured = false, generation = 0, sequence = 0, offset = 0, lastTime = -Infinity;
   function rpc(op, payload = null) {
     const id = ++next;
@@ -694,7 +380,8 @@
   let presentationState={fps:null,intervalMs:0,presents:0,source:'sdl-present'};
   function updatePresentationLabel(){
     const label=document.getElementById('fps');if(!label||presentationState.fps===null)return;
-    const suffix=label.textContent.includes(' · ')?label.textContent.slice(label.textContent.indexOf(' · ')):'';
+    const current=linux?label.textContent.replace(/ \(cap [^)]*\)/,''):label.textContent;
+    const suffix=current.includes(' · ')?current.slice(current.indexOf(' · ')):'';
     const text=`${Math.round(presentationState.fps)} FPS${suffix}`;
     if(label.textContent!==text)label.textContent=text;
     label.title='Successful SDL presents per second; not a physical scanout measurement';
@@ -705,47 +392,18 @@
     observer.observe(label,{childList:true,characterData:true,subtree:true});
     window.addEventListener('pagehide',()=>observer.disconnect(),{once:true});updatePresentationLabel();
   },{once:true});
-  const vsync={getState:()=>rpc('vsync-get'),setEnabled(enabled){if(typeof enabled!=='boolean')return Promise.reject(new TypeError('VSync must be a boolean'));return rpc('vsync-set',{enabled});},onChange:fn=>subscribe(vsyncListeners,fn)};
+  const setting=(op,payload)=>rpc(op,payload).then(reply=>reply.data??reply);   // Linux answers {ok,data}, Windows the value itself
+  const vsync={getState:()=>setting('vsync-get'),setEnabled(enabled){if(typeof enabled!=='boolean')return Promise.reject(new TypeError('VSync must be a boolean'));return setting('vsync-set',{enabled});},onChange:fn=>subscribe(vsyncListeners,fn)};
   const backgroundMaxFps = Object.freeze({
-    getState: async () => rpc('background-max-fps-get'),
+    getState: async () => setting('background-max-fps-get'),
     setValue: async value => {
       if (!Number.isSafeInteger(value) || value < 0 || value > 10000)
         throw new TypeError('com_maxfps_background must be a whole number from 0 to 10000');
-      return rpc('background-max-fps-set', { value });
+      return setting('background-max-fps-set', { value });
     },
     onChange: fn => subscribe(backgroundMaxFpsListeners, fn)
   });
-  function backgroundFpsSetting() {
-    const section = document.getElementById('display-section');
-    if (!section || document.getElementById('qrazy-background-max-fps')) return;
-    const label = document.createElement('label');
-    const input = document.createElement('input');
-    const error = document.createElement('p');
-    Object.assign(input, { id: 'qrazy-background-max-fps', type: 'number', min: '0', max: '10000', step: '1', disabled: true });
-    error.hidden = true;
-    error.style.color = '#fbbf24';
-    label.append('Background FPS limit (0 = off) ', input);
-    section.append(label, error);
-
-    let saved;
-    const show = state => { saved = state.value; input.value = String(saved); };
-    backgroundMaxFps.onChange(show);
-    backgroundMaxFps.getState().then(state => {
-      show(state);
-      input.disabled = false;
-    }).catch(e => { error.textContent = e.message; error.hidden = false; });
-    input.addEventListener('change', async e => {
-      if (!e.isTrusted) return;
-      input.disabled = true;
-      error.hidden = true;
-      try { show(await backgroundMaxFps.setValue(input.valueAsNumber)); }
-      catch (e) { input.value = String(saved); error.textContent = e.message; error.hidden = false; }
-      finally { input.disabled = false; }
-    });
-  }
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', backgroundFpsSetting, { once: true });
-  else backgroundFpsSetting();
-  const maxFps={getState:()=>rpc('max-fps-get'),setValue(value){if(!Number.isSafeInteger(value)||value<30||value>10000)return Promise.reject(new TypeError('com_maxfps must be a whole number from 30 to 10000'));return rpc('max-fps-set',{value});},onChange:fn=>subscribe(maxFpsListeners,fn)};
+  const maxFps={getState:()=>setting('max-fps-get'),setValue(value){if(!Number.isSafeInteger(value)||value<30||value>10000)return Promise.reject(new TypeError('com_maxfps must be a whole number from 30 to 10000'));return setting('max-fps-set',{value});},onChange:fn=>subscribe(maxFpsListeners,fn)};
   if(nativeWindow){ // Native mode: Chromium has no frame cap, so enforce com_maxfps by batching requestAnimationFrame callbacks (applies to the game's own rAF loop)
     const nativeRaf=window.requestAnimationFrame.bind(window);let cap=0,vsyncOn=false,lastRun=-Infinity,nextId=1,pumping=false;const queue=new Map();
     /* with a cap the game runs from MessageChannel hops, not rAF ticks: idle rAF ticks arrived at only ~110/s, so skipping them halved the rate, and nested setTimeout wakes 2-5 ms late on Windows (2026-10-04 timerMC lab: cap 250 gave 204 draws/s with timers, 250 with MessageChannel) */
@@ -783,23 +441,6 @@
     rpc('max-fps-get').then(s=>{cap=s.value;}).catch(()=>{});rpc('vsync-get').then(s=>{vsyncOn=s.enabled===true;}).catch(()=>{});
     maxFpsListeners.add?.(s=>{cap=s.value;});vsyncListeners.add?.(s=>{vsyncOn=s.enabled===true;});
   }
-  function renderingSettings(){
-    const section=document.getElementById('display-section');if(!section||document.getElementById('qrazy-vsync'))return;
-    const error=document.createElement('p');error.style.color='#fbbf24';error.hidden=true;
-    async function change(input,action,refresh){input.disabled=true;error.hidden=true;try{await action();}catch(e){error.textContent=e.message;error.hidden=false;}finally{try{await refresh();}finally{input.disabled=false;}}}
-    const note=document.createElement('p');note.style.color='#fbbf24';note.textContent='Restart Qrazy to apply this change.';note.hidden=true;const restart={native:false,vsync:false},refreshNote=()=>{note.hidden=!(restart.native||restart.vsync);};
-    {
-      const label=document.createElement('label');label.textContent='VSync ';const check=document.createElement('input');check.id='qrazy-vsync';check.type='checkbox';check.disabled=true;label.append(check);section.append(label);
-      const fpsLabel=document.createElement('label');fpsLabel.textContent='Maximum FPS (com_maxfps) ';const fps=document.createElement('input');fps.id='qrazy-max-fps';fps.type='number';fps.min='30';fps.max='10000';fps.step='1';fps.disabled=true;fpsLabel.append(fps);section.append(fpsLabel);
-      const showVsync=s=>{check.checked=s.enabled;if(nativeWindow){restart.vsync=!!s.restartRequired;refreshNote();}},showFps=s=>{fps.value=String(s.value);};
-      vsync.onChange(showVsync);maxFps.onChange(showFps);
-      check.addEventListener('change',e=>{if(e.isTrusted)void change(check,()=>vsync.setEnabled(check.checked),async()=>showVsync(await vsync.getState()));});
-      fps.addEventListener('change',e=>{if(e.isTrusted)void change(fps,()=>maxFps.setValue(Number(fps.value)),async()=>showFps(await maxFps.getState()));});
-      Promise.all([vsync.getState(),maxFps.getState()]).then(([v,m])=>{showVsync(v);showFps(m);check.disabled=fps.disabled=false;}).catch(e=>{error.textContent=e.message;error.hidden=false;});
-    }
-    section.append(note,error);
-  }
-  window.addEventListener('DOMContentLoaded',renderingSettings,{once:true});
   const rawMouse = Object.freeze({
     async capture() {
       const token = ++sequence;
@@ -811,8 +452,8 @@
       }
       const result = await rpc('capture');
       if (token !== sequence) return false;
-      // The game appends this message to its on-screen capture error.
-      if (!result.ok) { release(); throw new Error('host refused capture: ' + (result.reason || 'unknown')); }
+      // The game appends this message to its on-screen capture error (Windows).
+      if (!result.ok) { release(); if (linux) return false; throw new Error('host refused capture: ' + (result.reason || 'unknown')); }
       generation = result.generation; captured = true; lastTime = -Infinity;
       emit(states, { captured: true }); return true;
     },
@@ -835,6 +476,30 @@
     }else url=location.origin+'/auth/steam/start?client='+code+'&remember=1';
     await rpc('steam-start',{code,url});
   }
+  /* The client's part of the page's menu: what it has, what happened, and the actions it carries out. The page draws the controls (its index.html, style.css and client-ui.js).
+     Never remove a feature name or an action: released pages use them. */
+  const failed=reply=>{if(!reply.ok)throw new Error(reply.error||'The client refused this action.');return reply;};
+  const client=Object.freeze({
+    version:1,
+    platform,
+    features:Object.freeze(linux?['background-max-fps','open-folder','app-menu']:['background-max-fps','vsync','max-fps']),
+    onCapture:fn=>subscribe(states,value=>fn(value.captured)),
+    onStatus:gameStatus.on,
+    onGameUpdate:gameUpdate.on,
+    updateNotice:()=>updateState('update-notice'),
+    updateState:()=>updateState('update-state'),
+    checkUpdate,
+    installUpdate:()=>updateState('update-install'),
+    restartGame:()=>rpc('restart-game').then(failed),
+    reload:()=>rpc('retry'),
+    changelog:()=>updateState('changelog'),
+    openFolder:()=>rpc('open-folder').then(failed),
+    getAppMenu:()=>updateState('menu-entry-get'),
+    setAppMenu:enabled=>rpc('menu-entry-set',{enabled}).then(failed),
+    diagnostics:async()=>({client:(await rpc('diagnostics')).data,map:informationSnapshot&&{map:informationSnapshot.map,mode:informationSnapshot.mode,physics:informationSnapshot.physics}}),
+    copyText:text=>rpc('clipboard-write',{text}),
+    quit:()=>rpc('quit')
+  });
   Object.defineProperty(window, 'qrazyDesktop', { configurable: false, writable: false, value: Object.freeze({
     version: 1, prototype: true,
     steamLogin: true,
@@ -844,7 +509,7 @@
     windowMode: nativeWindow ? 'native' : 'offscreen',
     ...(nativeWindow ? {} : { rawMouseCapability: Object.freeze({ supported: null, backend: 'sdl3-wayland', reason: 'Compositor capture and hardware behaviour require manual verification; capture() reports the SDL request result.' }),
     rawMouse }),
-    updates,
+    client,
     updates,
     information: Object.freeze(information),
     assets: Object.freeze(assets),
@@ -853,7 +518,7 @@
     maxFps: Object.freeze(maxFps),
     backgroundMaxFps,
     pacingDump: () => (window.__qrazyPacingDump?window.__qrazyPacingDump():'not available'), // local debug text for the game console; nothing is sent anywhere
-    presentation: Object.freeze({version:1,getState:async()=>({...presentationState}),onChange:fn=>subscribe(presentationListeners,fn)}),
+    ...(linux ? {} : { presentation: Object.freeze({version:1,getState:async()=>({...presentationState}),onChange:fn=>subscribe(presentationListeners,fn)}) }),
     graphics: Object.freeze({ getState: async () => (await rpc('diagnostics')).data }),
     config: Object.freeze({ version: 1, importFile: async () => (await rpc('config-import')).data, exportFile: async (name, text) => (await rpc('config-export', {name,text})).data }),
     models: Object.freeze({ version: 1, pickFile: async () => { const d=(await rpc('model-import')).data;if(d.cancelled)return null;const s=atob(d.base64),b=new Uint8Array(s.length);for(let i=0;i<s.length;i++)b[i]=s.charCodeAt(i);return new File([b],d.name,{type:'model/gltf-binary'}); } }),
@@ -867,6 +532,10 @@
     fullscreen: Object.freeze({ getState: async () => (await rpc('fullscreen-state')).fullscreen, toggle: async () => (await rpc('fullscreen-toggle')).fullscreen, onChange: fn => subscribe(fullscreen, fn) })
   }) });
   window.addEventListener('pagehide', release);
+  // Local debug only (no telemetry), Linux: the last ~2 minutes of pacing samples, focus changes and kicks, for a game console command to print.
+  const diagRing = [];
+  function diagPush(message) { diagRing.push({ t: Math.round(performance.now()), ...message }); if (diagRing.length > 240) diagRing.shift(); }
+  if (linux) window.__qrazyPacingDump = () => diagRing.map(m => JSON.stringify(m)).join('\n');
   /* Native mode: tell the host when the page holds pointer lock so it can route Escape through the page (see OnPreKeyEvent). */
   if (nativeWindow) {
     const reportLock = () => { rpc('pointer-lock-state', { locked: !!document.pointerLockElement }).catch(() => {}); };
@@ -901,6 +570,11 @@
   window.addEventListener('blur', event => { if(event.target===window)release(); });
   return function dispatch(json, buffer) {
     const message = JSON.parse(json);
+    if (linux && (message.type === 'presentation-rate' || message.type === 'focus' || message.type === 'pacing-kick')) diagPush(message);
+    if (linux && message.type === 'presentation-rate') {
+      if (Number.isFinite(message.fps) && message.fps >= 0) { presentationState = {...presentationState, fps: message.fps}; updatePresentationLabel(); }
+      return;
+    }
     if(message.type==='presentation-rate'){
       if(Number.isFinite(message.fps)&&message.fps>=0&&Number.isFinite(message.intervalMs)&&message.intervalMs>0&&Number.isInteger(message.presents)&&message.presents>=0){
         presentationState={fps:message.fps,intervalMs:message.intervalMs,presents:message.presents,source:'sdl-present'};

@@ -111,11 +111,7 @@ void tc_hub_shutdown();
 
 static std::mutex native_mutex;static std::vector<std::string> native_requests;   /* a queue: ops sent back to back (mode, setspawn) all arrive */static std::string native_running_cmd;   /* the command line of the running native match: an identical start while it runs is ignored */
 /* The native view draws into its own child window of the host window (never a see-through page window): the host creates it on the main thread, the native thread only makes a Vulkan surface on it. While it is shown the page's child window is hidden. */
-int tc_click(int x,int y,int* element,int* index,char* url,int cap);void tc_log_mouse(int kind,int x,int y,bool shift);void tc_log_wheel(double notches,int x,int y);
-static std::mutex native_click_mutex;static std::vector<std::pair<int,int>> native_clicks;   /* clicks on the native view's buttons, for the page: (element, index) */
-/* The one place that says how a click on a native element reaches the page: window.qrazyNativeClick({element,index}) for every element (map info 16: index -1 = Close; links are opened by the client itself, never sent; race panel 22 / race invite 23: index = button position in text order). */
-/* Element 1000 = the x of the open chat box / console: the page gets the synthetic Escape key (the same path as the keyboard), see the consumer of native_clicks. */
-static std::string NativeClickScript(int element,int index){return "window.qrazyNativeClick&&window.qrazyNativeClick({element:"+std::to_string(element)+",index:"+std::to_string(index)+"})";}
+int tc_pointer(int kind,int button,int x,int y,unsigned mods,double notches);   /* the free mouse on the HUD (0 down, 1 move, 2 up, 3 wheel, 4 left): the core says what it hits. 1 = on something clickable */
 void tc_sim_op(const char* json);   /* an op of the page for the running sim: respawn, mode, cmd, giveitem, stat, removepowerups, pose (the raw JSON) */
 bool tc_typing();   /* a chat / console box is open */
 void tc_set_js_out(void (*f)(const char*));void tc_text_unit(unsigned unit);void tc_text_commit(const char* utf8);void tc_text_preedit(const char* utf8,unsigned a,unsigned b,unsigned c,unsigned d);bool tc_text_composing();bool tc_caret_rect(float* out4);
@@ -191,15 +187,13 @@ static LRESULT CALLBACK NativeViewProc(HWND h,UINT m,WPARAM w,LPARAM l){
     if (m != WM_CHAR && m != WM_IME_SETCONTEXT && m != WM_IME_STARTCOMPOSITION && m != WM_IME_ENDCOMPOSITION && m != WM_IME_COMPOSITION)
       return DefWindowProcW(h,m,w,l);   // text and IME messages: the handlers below
   }
-  if(m==WM_LBUTTONDOWN){   /* a clickable element first (map info, race panel, race invite), else the open chat box / console log (selection) */
-    char url[1024]="";int element=0,index=0;const int r=tc_click(x,y,&element,&index,url,sizeof url);
-    if(r==1){std::lock_guard<std::mutex> lock(native_click_mutex);native_clicks.emplace_back(element,index);}
-    else if(r==2){if(!strncmp(url,"https://",8)||!strncmp(url,"http://",7))ShellExecuteA(nullptr,"open",url,nullptr,nullptr,SW_SHOWNORMAL);}
-    else if(tc_typing()){SetCapture(h);native_drag=true;tc_log_mouse(0,x,y,shift);}
-    return 0;}
-  if(m==WM_MOUSEMOVE){if(native_drag||tc_typing())tc_log_mouse(1,x,y,shift);return 0;}
-  if(m==WM_LBUTTONUP){if(native_drag){native_drag=false;tc_log_mouse(2,x,y,shift);}return 0;}
-  if(m==WM_MOUSEWHEEL){if(tc_typing()){POINT at={x,y};ScreenToClient(h,&at);tc_log_wheel(GET_WHEEL_DELTA_WPARAM(w)/120.0,at.x,at.y);}return 0;}
+  const unsigned pointer_mods=(shift?1u:0u)|(GetKeyState(VK_CONTROL)<0?2u:0u)|(GetKeyState(VK_MENU)<0?4u:0u);
+  if(m==WM_LBUTTONDOWN){tc_pointer(0,0,x,y,pointer_mods,0);if(tc_cursor()){SetCapture(h);native_drag=true;}return 0;}
+  if(m==WM_MOUSEMOVE){tc_pointer(1,0,x,y,pointer_mods,0);return 0;}
+  if(m==WM_LBUTTONUP){tc_pointer(2,0,x,y,pointer_mods,0);native_drag=false;return 0;}
+  if(m==WM_MOUSEWHEEL){POINT at={x,y};ScreenToClient(h,&at);tc_pointer(3,0,at.x,at.y,pointer_mods,GET_WHEEL_DELTA_WPARAM(w)/120.0);return 0;}
+  if(m==WM_RBUTTONDOWN||m==WM_RBUTTONUP)tc_pointer(m==WM_RBUTTONDOWN?0:2,1,x,y,pointer_mods,0);
+  if(m==WM_KILLFOCUS)tc_pointer(4,0,0,0,0,0);
   if(m==WM_SETCURSOR){SetCursor(tc_cursor()?LoadCursorW(nullptr,IDC_ARROW):nullptr);return TRUE;}
   /* The core's text field: characters and IME text arrive here (the native view holds the keyboard focus while a box is open); the keys come from raw input on the render thread. */
   if(m==WM_CHAR){tc_text_unit(static_cast<unsigned>(w));return 0;}   /* always queued: one typed right after the opener arrives before the box is open (the core holds it a second) */
@@ -266,6 +260,8 @@ dv.setUint32(104,chat.length,true);new Uint8Array(b,112,chat.length).set(chat);q
 #endif
 namespace {
 bool localhost_mode=QRAZY_DEV_MODE;
+bool private_mode=false; /* --localhost against the private https dev server (nc_loopback_windows.h) */
+std::filesystem::path private_profile;
 const char* kOrigin=QrazyDestination::Origin(localhost_mode);
 SDL_Window* window=nullptr;
 std::string client_title="Qrazy";
@@ -773,7 +769,30 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
     value->SetDictionary(data);
     SendSerialized(CefWriteJSON(value,JSON_WRITER_DEFAULT));
   }
-  void Reply(int id,CefRefPtr<CefDictionaryValue> value){Send(QrazyWindows::ReplyEnvelope(id,value));}
+  /* The recovery card's own update button: works without the page. */
+  static constexpr int CardUpdateId=0x3fffffff;
+  std::string card_update="Check for update";
+  static bool ConfirmInstall(){
+        const SDL_MessageBoxButtonData buttons[]={{SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT,0,"Cancel"},{0,1,"Close and install"}};
+        const SDL_MessageBoxData prompt={SDL_MESSAGEBOX_INFORMATION,window,"Qrazy update","Close Qrazy and install the verified update? Open Qrazy manually afterward. No previous version will be retained.",2,buttons,nullptr};int selected=0;
+        return SDL_ShowMessageBox(&prompt,&selected)&&selected==1;
+  }
+  void CardUpdate(){
+    if(localhost_mode||card_update=="Checking...")return;
+    const bool install=card_update=="Install update";
+    if(install&&!ConfirmInstall())return;
+    card_update=updater_worker.Submit(CardUpdateId,asset_worker.epoch.load(),install?"prepare":"update")?"Checking...":"Updater busy - try again";dirty=true;
+  }
+  bool CardReply(const Production::Reply& job,CefRefPtr<CefDictionaryValue> reply){
+    if(job.id!=CardUpdateId)return false;
+    dirty=true;const bool ok=job.ok&&reply->GetBool("ok");auto data=reply->GetDictionary("data");
+    if(ok&&job.operation=="prepare"){install_requested=true;Release("update-install");closing=true;}
+    else card_update=!ok?"Update failed - try again":data&&data->GetString("phase")=="ready"?"Install update":"No update - check again";
+    return true;
+  }
+  void Reply(int id,CefRefPtr<CefDictionaryValue> value){
+    if(id==CardUpdateId)return;
+    Send(QrazyWindows::ReplyEnvelope(id,value));}
   void Release(const char* reason) {
     if(ToMain([self=CefRefPtr<Client>(this),why=std::string(reason)]{self->Release(why.c_str());}))return;
     SDL_SetWindowRelativeMouseMode(window,false);
@@ -803,6 +822,8 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
     if((!recovering&&!server_retry.active)||closing||fatal||!Focused())return false;
     int w=0,h=0,pw=0,ph=0;SDL_GetWindowSize(window,&w,&h);SDL_GetRenderOutputSize(renderer,&pw,&ph);
     if(w<=0||h<=0)return false;x*=static_cast<float>(pw)/w;y*=static_cast<float>(ph)/h;
+    if(x>=40&&x<=440&&y>=260&&y<=308){CardUpdate();return true;}
+    if(x>=40&&x<=260&&y>=320&&y<=368){Release("card-quit");closing=true;return true;}
     if(x<40||x>260||y<200||y>248)return false;
     if(!server_retry.pending)Retry();return true;
   }
@@ -883,9 +904,12 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
       auto args=msg->GetArgumentList();
       if(args->GetSize()==1 && args->GetType(0)==VTYPE_INT){
         int v=args->GetInt(0);
-        if(v==-1) qrazyOcclusionAvailable.store(false); else if(v>=200 && v<=300) qrazyOcclusionAvailable.store(true);
-        if(v>=0 && v<=100) qrazyImageStrength.store(v);
-        else if(v>=200 && v<=300) qrazyOcclusion.store(v-200);
+        // Keep the 200 offset compatible with existing AO bridges.
+        if(v==-1) qrazyOcclusionAvailable.store(false);
+        else if(v>=200 && v<=300){
+          qrazyOcclusion.store(v-200);
+          qrazyOcclusionAvailable.store(true);
+        }
       }
       return true;
     }
@@ -897,7 +921,7 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
 #endif
 #ifdef QRAZY_NATIVE_CLIENT
     if (msg->GetName() == "qrazy-native-replay-v1") {
-      if (source == PID_RENDERER && frame->IsMain() && Trusted(frame->GetURL()) && nc::coreHasReplay()) {
+      if (source == PID_RENDERER && frame->IsMain() && Trusted(frame->GetURL())) {
         auto args = msg->GetArgumentList();
         if (args->GetSize() == 1 && args->GetType(0) == VTYPE_STRING &&
             args->GetString(0).length() <= QrazyNativeReplay::MessageLimit) {
@@ -925,7 +949,7 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
        frame->GetIdentifier()!=current->GetMainFrame()->GetIdentifier()||!Trusted(frame->GetURL())||!Trusted(current->GetMainFrame()->GetURL()))return true;
     auto args=msg->GetArgumentList();
     if(args->GetSize()!=3||args->GetType(0)!=VTYPE_STRING||args->GetType(1)!=VTYPE_INT||args->GetType(2)!=VTYPE_STRING||args->GetString(2).length()>1500000)return true;
-    int id=args->GetInt(1);if(id<0)return true;std::string op=args->GetString(0),command_json=args->GetString(2);
+    int id=args->GetInt(1);if(id<0||id>=CardUpdateId)return true;std::string op=args->GetString(0),command_json=args->GetString(2);
     /* The command handler uses SDL and the loop's state, so it runs on the SDL thread. */
     if(ToMain([self=CefRefPtr<Client>(this),id,op,command_json]{self->Command(id,op,command_json);}))return true;
     return Command(id,op,command_json);
@@ -1020,9 +1044,7 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
         if(!update_gesture||SDL_GetTicksNS()-update_gesture>2'000'000'000ull){Reply(id,QrazyWindows::Error("Click the Update or Install button to continue"));return true;}update_gesture=0;
       }
       if(action=="prepare"){
-        const SDL_MessageBoxButtonData buttons[]={{SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT,0,"Cancel"},{0,1,"Close and install"}};
-        const SDL_MessageBoxData prompt={SDL_MESSAGEBOX_INFORMATION,window,"Qrazy update","Close Qrazy and install the verified update? Open Qrazy manually afterward. No previous version will be retained.",2,buttons,nullptr};int selected=0;
-        if(!SDL_ShowMessageBox(&prompt,&selected)||selected!=1){auto state=Dict();state->SetString("phase","cancelled");state->SetString("message","Installation cancelled. Qrazy stays open.");Reply(id,QrazyWindows::Success(QrazyWindows::Value(state)));return true;}
+        if(!ConfirmInstall()){auto state=Dict();state->SetString("phase","cancelled");state->SetString("message","Installation cancelled. Qrazy stays open.");Reply(id,QrazyWindows::Success(QrazyWindows::Value(state)));return true;}
       }
       if(!updater_worker.Submit(id,asset_worker.epoch.load(),action))Reply(id,QrazyWindows::Error("An update action is already running"));return true;
     }else if(op=="update-rollback") {Reply(id,QrazyWindows::Error("Previous versions are not retained"));return true;
@@ -1108,6 +1130,23 @@ class CookieFlushed final : public CefCompletionCallback {
  private:IMPLEMENT_REFCOUNTING(CookieFlushed);
 };
 
+#ifdef QRAZY_NATIVE_CLIENT
+class CookieStored final : public CefSetCookieCallback {
+ public:std::atomic<int> result{0};void OnComplete(bool success) override{result=success?1:-1;}
+ private:IMPLEMENT_REFCOUNTING(CookieStored);
+};
+// The page's owner session on the private server: a session cookie for that host alone, in place before the first request.
+bool SetOwnerSession() {
+  CefCookie cookie;CefString(&cookie.name)=nc::privateServer::ownerCookie;CefString(&cookie.value)=nc::privateServer::identity().session;
+  CefString(&cookie.path)="/";cookie.secure=true;cookie.httponly=true;cookie.same_site=CEF_COOKIE_SAME_SITE_STRICT_MODE;
+  CefRefPtr<CookieStored> stored=new CookieStored;
+  auto manager=CefCookieManager::GetGlobalManager(nullptr);
+  if(!manager||!manager->SetCookie(nc::privateServer::home,cookie,stored))return false;
+  for(int i=0;i<500&&!stored->result;++i){if(!mt_loop)CefDoMessageLoopWork();Sleep(10);}
+  return stored->result==1;
+}
+#endif
+
 int Run(HINSTANCE instance,void* sandbox) {
   if(!sandbox)return 2; // Bootstrap sandbox is required, never silently disabled.
   wchar_t name[32768];DWORD n=GetModuleFileNameW(nullptr,name,32768);if(!n||n>=32768)return 2;
@@ -1116,7 +1155,10 @@ int Run(HINSTANCE instance,void* sandbox) {
   // Read the launcher's selection before CEF starts the browser or renderer.
   wchar_t local_marker[2]={};
   localhost_mode=QRAZY_DEV_MODE||(GetEnvironmentVariableW(QrazyDestination::LocalhostMarker,local_marker,2)==1&&local_marker[0]==L'1');
-  kOrigin=QrazyDestination::Origin(localhost_mode);
+#ifdef QRAZY_NATIVE_CLIENT
+  private_mode=localhost_mode&&nc::privateServer::selected();
+#endif
+  kOrigin=QrazyDestination::Origin(localhost_mode,private_mode);
   CefMainArgs args(instance);CefRefPtr<App> app=new App;
   int sub=CefExecuteProcess(args,app,sandbox);if(sub>=0)return sub;
   auto command=CefCommandLine::CreateCommandLine();command->InitFromString(GetCommandLineW());
@@ -1127,13 +1169,17 @@ int Run(HINSTANCE instance,void* sandbox) {
   Production::CleanEnvironment();
   updater_worker.root=base;
   auto profile=base/QrazyDestination::Profile(localhost_mode);std::error_code error;std::filesystem::create_directories(profile,error);
+#ifdef QRAZY_NATIVE_CLIENT
+  if(private_mode&&!nc::privateServer::identity().ready()){MessageBoxW(nullptr,L"The private server profile (QRAZY_PRIVATE_PROFILE) could not be read, or its certificate has expired.",L"Qrazy",MB_OK|MB_ICONERROR);return 2;}
+#endif
+  private_profile=profile;
   if(error||!QrazyWindows::NoReparse(profile))return 2;ProfileLock lock;if(!lock.Acquire(profile/"host.lock"))return 2;
 #ifdef QRAZY_NATIVE_CLIENT
   struct CoreUpdateWait { ~CoreUpdateWait() { tc_core_wait(); } } core_update_wait;
 #if defined(QRAZY_STAGE0) && !defined(QRAZY_LOCAL_CORE_SMOKE)
   tc_core_prepare((profile/"core-updates-v11").string().c_str(),false,false);
 #else
-  tc_core_prepare((profile/"core-updates-v11").string().c_str(),true,localhost_mode);
+  tc_core_prepare((profile/(private_mode?"core-private-v1":"core-updates-v11")).string().c_str(),true,localhost_mode);
 #endif
 #endif
 #ifndef QRAZY_STAGE0
@@ -1197,6 +1243,9 @@ int Run(HINSTANCE instance,void* sandbox) {
   CefString(&settings.root_cache_path)=profile.wstring();CefString(&settings.cache_path)=profile.wstring();
   CefString(&settings.resources_dir_path)=root.wstring();CefString(&settings.locales_dir_path)=(root/"locales").wstring();
   if(!CefInitialize(args,settings,app,sandbox))return 4;
+#ifdef QRAZY_NATIVE_CLIENT
+  if(private_mode&&!SetOwnerSession()){SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"Qrazy","The private server session could not be set.",window);CefShutdown();return 4;}
+#endif
   asset_worker.Start(profile);
   const auto version_state=version_lookup.get();
   if(!version_state.empty()) {
@@ -1227,6 +1276,7 @@ int Run(HINSTANCE instance,void* sandbox) {
     if(!native_window&&(!client->view.Initialize(device)||!client->popup.Initialize(device)))result=5;
     CefWindowInfo info;auto mode=CefDictionaryValue::Create();
     mode->SetBool("localhostMode",localhost_mode);
+    mode->SetBool("privateMode",private_mode);
     if(native_window){RECT area{};GetClientRect(hwnd,&area);info.SetAsChild(hwnd,CefRect(0,0,std::max<LONG>(1,area.right),std::max<LONG>(1,area.bottom)));mode->SetBool("nativeWindow",true);}
     else{info.SetAsWindowless(hwnd);info.shared_texture_enabled=true;info.external_begin_frame_enabled=true;}
 #ifdef QRAZY_NATIVE_CLIENT
@@ -1239,8 +1289,8 @@ int Run(HINSTANCE instance,void* sandbox) {
     };
     nc::appHub().setSink(NativeHubEvent);
     mode->SetBool("nativeHub",tc_hub_ready());
-    mode->SetBool("nativeReplay", nc::coreHasReplay());
-    mode->SetBool("nativeReplayTracks", nc::coreHasReplayTracks());
+    mode->SetBool("nativeReplay", true);
+    mode->SetBool("nativeReplayTracks", true);
 #endif
     CefBrowserSettings bs;bs.windowless_frame_rate=render_preferences.CefTarget(render_rate);bs.background_color=CefColorSetARGB(255,0,0,0);
     if(result||!CefBrowserHost::CreateBrowser(info,client,kOrigin,bs,mode,request_context)){
@@ -1291,6 +1341,9 @@ int Run(HINSTANCE instance,void* sandbox) {
             SDL_RenderDebugText(renderer,dot+10,80,countdown.c_str());
           }
           SDL_SetRenderScale(renderer,1,1);
+          if(client->recovering||client->server_retry.active){
+            const auto button_at=[&](float y,float w,const char* text){SDL_FRect box{40,y,w,48};SDL_SetRenderDrawColor(renderer,52,48,30,255);SDL_RenderFillRect(renderer,&box);SDL_SetRenderDrawColor(renderer,251,191,36,255);SDL_RenderRect(renderer,&box);SDL_SetRenderScale(renderer,2,2);SDL_RenderDebugText(renderer,30,(y+16)/2,text);SDL_SetRenderScale(renderer,1,1);};
+            button_at(260,400,localhost_mode?"Updates: off (local test)":client->card_update.c_str());button_at(320,220,"Quit");}
           if(client->recovering||client->server_retry.active){SDL_FRect button{40,200,220,48};SDL_SetRenderDrawColor(renderer,52,48,30,255);SDL_RenderFillRect(renderer,&button);SDL_SetRenderDrawColor(renderer,251,191,36,255);SDL_RenderRect(renderer,&button);SDL_SetRenderScale(renderer,2,2);SDL_RenderDebugText(renderer,30,108,"Retry now");SDL_SetRenderScale(renderer,1,1);}
         }else{if(client->view.Ready()&&!client->view.Draw())client->fatal=closing=true;if(client->popup_visible&&client->popup_ready&&client->popup.Ready()&&client->popup_rect.width>0&&client->popup_rect.height>0){int w,h,pw,ph;SDL_GetWindowSize(window,&w,&h);SDL_GetWindowSizeInPixels(window,&pw,&ph);CefRect dip;client->GetViewRect(nullptr,dip);SDL_FRect rect{client->popup_rect.x*static_cast<float>(pw)/dip.width,client->popup_rect.y*static_cast<float>(ph)/dip.height,client->popup_rect.width*static_cast<float>(pw)/dip.width,client->popup_rect.height*static_cast<float>(ph)/dip.height};if(!client->popup.Draw(&rect))client->fatal=closing=true;}}
         if(!SDL_RenderPresent(renderer))client->fatal=closing=true;else ++client->presentation_count;
@@ -1301,8 +1354,9 @@ int Run(HINSTANCE instance,void* sandbox) {
       client->TickRetry();
       if(result&&client->browser){closing=true;}
       for(auto& job:updater_worker.Take()) {
-        if(job.epoch!=asset_worker.epoch.load()||closing)continue;
+        if((job.epoch!=asset_worker.epoch.load()&&job.id!=Client::CardUpdateId)||closing)continue;
         auto response=CefParseJSON(job.text,JSON_PARSER_RFC);auto reply=response&&response->GetType()==VTYPE_DICTIONARY?response->GetDictionary():QrazyWindows::Error("Update helper failed; no installation was started");
+        if(client->CardReply(job,reply))continue;
         if(!job.ok)reply=QrazyWindows::Error("Update verification or staging failed. The installed runtime is unchanged; retry Update to download again.");
         if(job.operation=="prepare"&&job.ok&&reply->GetBool("ok")){
           if(client->loading||client->recovering||captured||!Focused()){client->Reply(job.id,QrazyWindows::Error("Return to the focused menu and confirm installation again"));continue;}
@@ -1444,7 +1498,6 @@ int Run(HINSTANCE instance,void* sandbox) {
            {const std::string full=text+"\n\nReload the game now (RELOAD)? Choose No to stay in the menu.";const int wn=MultiByteToWideChar(CP_UTF8,0,full.c_str(),-1,nullptr,0);std::wstring wide(static_cast<size_t>(std::max(wn,1)),L'\0');MultiByteToWideChar(CP_UTF8,0,full.c_str(),-1,&wide[0],wn);
             if(MessageBoxW(hwnd,wide.c_str(),L"Qrazy",MB_YESNO|MB_ICONERROR|MB_SETFOREGROUND)==IDYES){tc_log("native view failed: RELOAD chosen");client->Host([](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->ReloadIgnoreCache();});}}}}
         if(native_fullscreen_request.exchange(false))client->ToggleFullscreen();
-        {std::vector<std::pair<int,int>> clicks;{std::lock_guard<std::mutex> click_lock(native_click_mutex);clicks.swap(native_clicks);}if(!clicks.empty()&&tc_on)client->Host([clicks=std::move(clicks)](CefRefPtr<CefBrowserHost> host){for(const auto& c:clicks){if(c.first==1000){SendNativeShortcut(host,false,true);SendNativeShortcut(host,false,false);}else host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(NativeClickScript(c.first,c.second),"qrazy-native-click",0);}});}
         {std::vector<std::string> scripts;{std::lock_guard<std::mutex> js_lock(native_js_mutex);scripts.swap(native_js);}if(!scripts.empty())client->Host([scripts=std::move(scripts)](CefRefPtr<CefBrowserHost> host){for(const auto& js:scripts){if(js=="\x01tab-down"||js=="\x01tab-up"){const bool down=js=="\x01tab-down";static bool tab_is_down=false;if(down&&tab_is_down)continue;/* a held Tab repeats as fresh downs: each one re-focused the page and the game closed the board on that focus change */tab_is_down=down;if(down)host->SetFocus(true);SendNativeShortcut(host,true,down);}else host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(js,"qrazy-native-text",0);}});}
         if(native_child&&(tc_on||native_replay_view)){static bool was_typing=false;const bool typing_now=tc_typing();   /* the native view holds the keyboard focus the whole time it is shown (WM_CHAR and the IME go to it, so fast typing right after the opener is not lost) */
           if(Focused()&&GetFocus()!=native_child)SetFocus(native_child);

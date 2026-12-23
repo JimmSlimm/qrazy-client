@@ -9,6 +9,7 @@
 #include <cstring>
 #include <vector>
 #include "text_api.h"
+#include "core_records.h"
 #if defined(NC_WINDOWS)
 #include <future>
 #else
@@ -144,9 +145,7 @@ void Input::wake() {
 #endif
 }
 void Input::releaseAllKeys() {
-  modBits_ = 0;
-  typeDown_.clear();
-  typeRepeatScan_ = -1;
+  tf::keysUp();
   releaseAsked_.fetch_add(1);
   wake();
 }
@@ -185,35 +184,7 @@ void Input::pollFocus() {
   focused_ = focused;
 }
 
-void Input::typingRepeat(int64_t nowUs) {
-#if defined(NC_WINDOWS)
-  if (!typing.load() || typeRepeatScan_ < 0 || !textKey || nowUs < typeNextUs_) return;
-  DWORD speed = 31; SystemParametersInfoW(SPI_GETKEYBOARDSPEED, 0, &speed, 0); const double cps = 2.5 + (double)speed * (30.0 - 2.5) / 31.0;
-  viewKey({uint16_t(typeRepeatScan_), 0, 1, 1, 1, 0, 0}); typeNextUs_ = nowUs + (int64_t)(1e6 / cps);
-#else
-  (void)nowUs;
-#endif
-}
 
-// Platform key id -> the text field's key and the modifier bits it tracks (Windows: set-1 scan codes, +0x100 for E0 keys; Linux: SDL scancodes).
-static uint32_t tfKeyOf(int scan) {
-#if defined(NC_WINDOWS)
-  switch (scan) { case 0x1C: return TF_KEY_ENTER; case 0x11C: return TF_KEY_KP_ENTER; case 0x0F: return TF_KEY_TAB; case 0x01: return TF_KEY_ESCAPE; case 0x0E: return TF_KEY_BACKSPACE; case 0x153: return TF_KEY_DELETE;
-    case 0x14B: return TF_KEY_LEFT; case 0x14D: return TF_KEY_RIGHT; case 0x148: return TF_KEY_UP; case 0x150: return TF_KEY_DOWN; case 0x147: return TF_KEY_HOME; case 0x14F: return TF_KEY_END; case 0x149: return TF_KEY_PAGE_UP; case 0x151: return TF_KEY_PAGE_DOWN;
-    case 0x1E: return TF_KEY_A; case 0x2E: return TF_KEY_C; case 0x2F: return TF_KEY_V; case 0x2D: return TF_KEY_X; case 0x152: return TF_KEY_INSERT; case 0x29: return TF_KEY_BACKQUOTE; case 0x57: return TF_KEY_F11; default: return TF_KEY_OTHER; }
-#else
-  switch (scan) { case SDL_SCANCODE_RETURN: return TF_KEY_ENTER; case SDL_SCANCODE_KP_ENTER: return TF_KEY_KP_ENTER; case SDL_SCANCODE_TAB: return TF_KEY_TAB; case SDL_SCANCODE_ESCAPE: return TF_KEY_ESCAPE; case SDL_SCANCODE_BACKSPACE: return TF_KEY_BACKSPACE; case SDL_SCANCODE_DELETE: return TF_KEY_DELETE;
-    case SDL_SCANCODE_LEFT: return TF_KEY_LEFT; case SDL_SCANCODE_RIGHT: return TF_KEY_RIGHT; case SDL_SCANCODE_UP: return TF_KEY_UP; case SDL_SCANCODE_DOWN: return TF_KEY_DOWN; case SDL_SCANCODE_HOME: return TF_KEY_HOME; case SDL_SCANCODE_END: return TF_KEY_END; case SDL_SCANCODE_PAGEUP: return TF_KEY_PAGE_UP; case SDL_SCANCODE_PAGEDOWN: return TF_KEY_PAGE_DOWN;
-    case SDL_SCANCODE_A: return TF_KEY_A; case SDL_SCANCODE_C: return TF_KEY_C; case SDL_SCANCODE_V: return TF_KEY_V; case SDL_SCANCODE_X: return TF_KEY_X; case SDL_SCANCODE_INSERT: return TF_KEY_INSERT; case SDL_SCANCODE_GRAVE: return TF_KEY_BACKQUOTE; case SDL_SCANCODE_F11: return TF_KEY_F11; default: return TF_KEY_OTHER; }
-#endif
-}
-static uint32_t modBitOf(int scan) {   // 1 shift, 2 ctrl, 4 alt, 8 meta, each one bit per side (<< 4 for the right one)
-#if defined(NC_WINDOWS)
-  switch (scan) { case 0x2A: return 1; case 0x36: return 1 << 4; case 0x1D: return 2; case 0x11D: return 2 << 4; case 0x38: return 4; case 0x138: return 4 << 4; case 0x15B: return 8; case 0x15C: return 8 << 4; default: return 0; }
-#else
-  switch (scan) { case SDL_SCANCODE_LSHIFT: return 1; case SDL_SCANCODE_RSHIFT: return 1 << 4; case SDL_SCANCODE_LCTRL: return 2; case SDL_SCANCODE_RCTRL: return 2 << 4; case SDL_SCANCODE_LALT: return 4; case SDL_SCANCODE_RALT: return 4 << 4; case SDL_SCANCODE_LGUI: return 8; case SDL_SCANCODE_RGUI: return 8 << 4; default: return 0; }
-#endif
-}
 static uint32_t charOfKey(int scan, uint32_t modBits) {   // the character this key makes with the current shift / caps (0 = none: Enter, F-keys, arrows, or Ctrl / Alt held)
   if (modBits & (0x22 | 0x44 | 0x88)) return 0;
 #if defined(NC_WINDOWS)
@@ -224,27 +195,28 @@ static uint32_t charOfKey(int scan, uint32_t modBits) {   // the character this 
   return n == 1 && out[0] >= 0x20 && out[0] != 0x7F ? (uint32_t)out[0] : 0;
 #else
   const SDL_Keycode k = SDL_GetKeyFromScancode((SDL_Scancode)scan, (modBits & 0x11) ? SDL_KMOD_SHIFT : SDL_KMOD_NONE, false);
-  return k >= 0x20 && k < 0x7F ? (uint32_t)k : 0;
+  return k >= 0x20 && k != 0x7F && k < 0x110000 ? (uint32_t)k : 0;   // (keys without a character have codes above Unicode)
 #endif
 }
-uint32_t Input::mods(bool repeat) const { return ((modBits_ & 0x11) ? TF_MOD_SHIFT : 0u) | ((modBits_ & 0x22) ? TF_MOD_CTRL : 0u) | ((modBits_ & 0x44) ? TF_MOD_ALT : 0u) | ((modBits_ & 0x88) ? TF_MOD_META : 0u) | (repeat ? TF_MOD_REPEAT : 0u); }
 
-void Input::replayNoteKey(int scan, bool down, bool repeat) {
-  { const uint32_t bit = modBitOf(scan); if (bit) modBits_ = down ? (modBits_ | bit) : (modBits_ & ~bit); }
-  if (down && !repeat && !modBitOf(scan)) tf::noteKeyDown(scan, charOfKey(scan, modBits_));
-}
-
-void Input::replayTextKey(int scan, bool down, bool repeat) {
+// The key as raw facts: its name, what the layout makes of it, the system's repeat setting. What it does is the core's (CR_TEXT_OP_KEY).
+uint32_t Input::keyFact(int scan, bool down, bool repeat, uint8_t use) const {
+  tf::Key k{keyCodeName(scan), down, repeat, use, 255, charOfKey(scan, 0), charOfKey(scan, 0x11), 0, 0};
 #if defined(NC_WINDOWS)
-  const int backquote = 0x29;
-#else
-  const int backquote = SDL_SCANCODE_GRAVE;
+  const auto held = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
+  k.held = uint8_t((held(VK_SHIFT) ? 1 : 0) | (held(VK_CONTROL) ? 2 : 0) | (held(VK_MENU) ? 4 : 0) | (held(VK_LWIN) || held(VK_RWIN) ? 8 : 0));
+  if (down) {
+    DWORD delay = 1, speed = 31; SystemParametersInfoW(SPI_GETKEYBOARDDELAY, 0, &delay, 0); SystemParametersInfoW(SPI_GETKEYBOARDSPEED, 0, &speed, 0);
+    k.delayMs = 250 + 250 * delay; k.rate = float(2.5 + double(speed) * (30.0 - 2.5) / 31.0);
+  }
 #endif
-  { const uint32_t bit = modBitOf(scan); if (bit) modBits_ = down ? (modBits_ | bit) : (modBits_ & ~bit); }
-  if (down && !repeat && !modBitOf(scan)) tf::noteKeyDown(scan, charOfKey(scan, modBits_));
-  if (down && scan == backquote) tf::noteConsoleKey(charOfKey(scan, 0), charOfKey(scan, 0x11));
-  tf::key(tfKeyOf(scan), mods(repeat), down, (uint32_t)scan + 1u);
+  return tf::key(k);
 }
+
+
+
+void Input::replayNoteKey(int scan, bool down, bool repeat) { if (textFact) textFact(scan, down, repeat, CR_TEXT_KEY_NOTE); }
+void Input::replayTextKey(int scan, bool down, bool repeat) { if (textFact) textFact(scan, down, repeat, CR_TEXT_KEY_FIELD); }
 
 // INPUT: the choice between the game and the text field is made here, at capture time.
 bool Input::keyScan(int scan, bool down, bool repeat, int64_t at) {
@@ -305,45 +277,21 @@ void Input::hostKey(const SDL_Event& e) {
 // VIEW: what the key does outside the game (the text field, the scoreboard, Esc).
 void Input::viewKey(const ViewEvent& event) {
 #if defined(NC_WINDOWS)
-  const int ESC = 0x01, BACKQUOTE = 0x29, F10 = 0x44;
+  const int ESC = 0x01, F10 = 0x44;
 #else
-  const int ESC = SDL_SCANCODE_ESCAPE, BACKQUOTE = SDL_SCANCODE_GRAVE, F10 = SDL_SCANCODE_F10;
+  const int ESC = SDL_SCANCODE_ESCAPE, F10 = SDL_SCANCODE_F10;
 #endif
   const int scan = event.scan;
   const bool down = event.down != 0, repeat = event.repeat != 0;
   if (down && !repeat && scan == F10) worldReportEdge = true;   // dev action: the standalone program writes world-report.txt after the next frame
-  { const uint32_t bit = modBitOf(scan); if (bit) modBits_ = down ? (modBits_ | bit) : (modBits_ & ~bit); }
-  if (down && !repeat && !modBitOf(scan)) tf::noteKeyDown(scan, charOfKey(scan, modBits_));
-  if (down && scan == BACKQUOTE) tf::noteConsoleKey(charOfKey(scan, 0), charOfKey(scan, 0x11));
-  if (!down && tfKeyOf(scan) == TF_KEY_TAB) tabEdge = 2;   // a Tab held while chat / console opened must still close the scoreboard
-  const bool boxOpen = textState.load() != 0;
-  if (textKey && (event.ui || boxOpen)) {
-    const bool isDown = std::find(typeDown_.begin(), typeDown_.end(), scan) != typeDown_.end();
-    if (boxOpen && down && isDown && !repeat) return;   // the same press twice (two raw-input routes)
-    if (down && !isDown) typeDown_.push_back(scan);
-    if (!down) typeDown_.erase(std::remove(typeDown_.begin(), typeDown_.end(), scan), typeDown_.end());
-    uint32_t textMods = mods(repeat);
-#if defined(NC_WINDOWS)
-    if (scan == BACKQUOTE && down) {
-      // A system shortcut can consume modifier releases during a window move.
-      textMods &= ~(TF_MOD_CTRL | TF_MOD_ALT | TF_MOD_META);
-      if (GetAsyncKeyState(VK_CONTROL) & 0x8000) textMods |= TF_MOD_CTRL;
-      if (GetAsyncKeyState(VK_MENU) & 0x8000) textMods |= TF_MOD_ALT;
-      if ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) textMods |= TF_MOD_META;
-    }
-#endif
-    textKey(tfKeyOf(scan), textMods, down, (uint32_t)scan + 1u);
-#if defined(NC_WINDOWS)
-    const bool modifier = modBitOf(scan) != 0 || scan == 0x3A;
-    if (boxOpen && down && !isDown && !modifier) { DWORD delay = 1, speed = 31; SystemParametersInfoW(SPI_GETKEYBOARDDELAY, 0, &delay, 0); SystemParametersInfoW(SPI_GETKEYBOARDSPEED, 0, &speed, 0); typeRepeatScan_ = scan; typeNextUs_ = qpcNow() * 1000000 / qpcFrequency() + (int64_t)(250 + 250 * (int)delay) * 1000; }
-    else if (!down && scan == typeRepeatScan_) typeRepeatScan_ = -1;
-#endif
+  if (!textFact) {   // no HUD, so no text field: only the menu key
+    if (scan == ESC && down) { quitRequested = true; menuRequested = true; }
     return;
   }
-  if (!typeDown_.empty()) typeDown_.clear();
-  typeRepeatScan_ = -1;
-  if (tfKeyOf(scan) == TF_KEY_TAB && !repeat) tabEdge = down ? 1 : (tabEdge == 1 ? 3 : 2);
-  if (scan == ESC && down) { quitRequested = true; menuRequested = true; }
+  const uint32_t did = textFact(scan, down, repeat, event.ui ? CR_TEXT_KEY_FIELD : CR_TEXT_KEY_ANY);
+  if (did & CR_TEXT_A_TAB_UP) tabEdge = 2;
+  if (did & CR_TEXT_A_TAB_DOWN) tabEdge = 1;
+  if (did & CR_TEXT_A_MENU) { quitRequested = true; menuRequested = true; }
 }
 
 const char* Input::domCode(uint32_t id, int* scan) const {
@@ -356,8 +304,7 @@ const char* Input::domCode(uint32_t id, int* scan) const {
   return "";
 }
 
-void Input::cacheCodes() {
-  struct KeyCode { int scan; const char* name; };
+struct KeyCode { int scan; const char* name; };
 #if defined(NC_WINDOWS)
   static constexpr KeyCode keys[] = {
     {0x10,"KeyQ"},{0x11,"KeyW"},{0x12,"KeyE"},{0x13,"KeyR"},{0x14,"KeyT"},{0x15,"KeyY"},{0x16,"KeyU"},{0x17,"KeyI"},{0x18,"KeyO"},{0x19,"KeyP"},{0x1E,"KeyA"},{0x1F,"KeyS"},{0x20,"KeyD"},{0x21,"KeyF"},{0x22,"KeyG"},{0x23,"KeyH"},{0x24,"KeyJ"},{0x25,"KeyK"},{0x26,"KeyL"},
@@ -377,6 +324,18 @@ void Input::cacheCodes() {
     {SDL_SCANCODE_KP_7,"Numpad7"},{SDL_SCANCODE_KP_8,"Numpad8"},{SDL_SCANCODE_KP_9,"Numpad9"},{SDL_SCANCODE_KP_MINUS,"NumpadSubtract"},{SDL_SCANCODE_KP_4,"Numpad4"},{SDL_SCANCODE_KP_5,"Numpad5"},{SDL_SCANCODE_KP_6,"Numpad6"},{SDL_SCANCODE_KP_PLUS,"NumpadAdd"},{SDL_SCANCODE_KP_1,"Numpad1"},{SDL_SCANCODE_KP_2,"Numpad2"},{SDL_SCANCODE_KP_3,"Numpad3"},{SDL_SCANCODE_KP_0,"Numpad0"},{SDL_SCANCODE_KP_PERIOD,"NumpadDecimal"},{SDL_SCANCODE_KP_MULTIPLY,"NumpadMultiply"},{SDL_SCANCODE_KP_ENTER,"NumpadEnter"},{SDL_SCANCODE_KP_DIVIDE,"NumpadDivide"},
     {SDL_SCANCODE_HOME,"Home"},{SDL_SCANCODE_PAGEUP,"PageUp"},{SDL_SCANCODE_END,"End"},{SDL_SCANCODE_PAGEDOWN,"PageDown"},{SDL_SCANCODE_INSERT,"Insert"},{SDL_SCANCODE_DELETE,"Delete"},{SDL_SCANCODE_NUMLOCKCLEAR,"NumLock"},{SDL_SCANCODE_SCROLLLOCK,"ScrollLock"},{SDL_SCANCODE_PAUSE,"Pause"},{SDL_SCANCODE_BACKSPACE,"Backspace"},{SDL_SCANCODE_NONUSBACKSLASH,"IntlBackslash"},{SDL_SCANCODE_PRINTSCREEN,"PrintScreen"},{SDL_SCANCODE_LGUI,"MetaLeft"},{SDL_SCANCODE_RGUI,"MetaRight"},{SDL_SCANCODE_APPLICATION,"ContextMenu"},{SDL_SCANCODE_F13,"F13"},{SDL_SCANCODE_F14,"F14"},{SDL_SCANCODE_F15,"F15"}};   // 0x245: the Pause key (raw input sends it as an E1 sequence; the handler below gives it this id)
 #endif
+const char* keyCodeName(int scan) {   // host thread too
+#if defined(NC_WINDOWS)
+  const int ESC = 0x01;
+#else
+  const int ESC = SDL_SCANCODE_ESCAPE;
+#endif
+  if (scan == ESC) return "Escape";   // not in keys: the game never binds it, only the text rules read it
+  for (const KeyCode& key : keys) if (key.scan == scan) return key.name;
+  return "";
+}
+
+void Input::cacheCodes() {
   const auto cache = [&](int scan, const char* dom) {
     codes_[scan] = {dom, qc_ses_code(dom, int(strlen(dom)))};
   };
