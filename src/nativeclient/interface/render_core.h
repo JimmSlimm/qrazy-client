@@ -115,7 +115,7 @@ void rc_clips_emptied(void);   /* the trigger pulled with no ammo */
 int rc_clips_update(double delta, int attacking);   /* every frame the weapon is held (delta seconds, attacking = trigger held); returns the number of node writes at rc_clips_out() */
 const double* rc_clips_out(void);   /* n x 5 doubles [binding, v0, v1, v2, v3]: the binding's translation, rotation (xyzw) or scale */
 const double* rc_model_bounds(double turn);   /* the world box of the current model record (rc_model_ptr): 6 doubles (min xyz, max xyz) after turning the whole model `turn` radians about y; null = no vertices. What a host measures a contributed file with before rc_fit_weapon (turn = rc_fit_turn()) or a pickup's fit (turn 0) */
-int rc_model_avatar_surface(void);   /* the avatar accessory surface (avatar-dick.js dickSurfaceGeometry) as a model record */
+int rc_model_avatar_surface(void);   /* unused: always -1 (kept for released clients) */
 const uint8_t* rc_model_ptr(void);
 const char* rc_model_error(void);
 int rc_world_set_vulkan(int on);   /* the dialect of the next rc_world_scene_prepare: 0 = GL (default), 1 = Vulkan GLSL 450 (NATIVE-CLIENT.md section 7); -1 = refused while a world is prepared in the other dialect */

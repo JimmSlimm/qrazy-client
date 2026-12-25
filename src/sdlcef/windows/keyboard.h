@@ -58,7 +58,8 @@ void Keyboard(Client* client, const SDL_KeyboardEvent& event) {
   client->browser->GetHost()->SetFocus(true);
   if(down&&!event.repeat&&(event.mod&SDL_KMOD_CTRL)&&!(event.mod&(SDL_KMOD_ALT|SDL_KMOD_GUI))&&!captured&&Focused()) {
     if(event.scancode==SDL_SCANCODE_V){char* text=SDL_GetClipboardText();if(text){if(strlen(text)<=1048576)client->browser->GetHost()->ImeCommitText(text,CefRange(UINT32_MAX,UINT32_MAX),0);SDL_free(text);}return;}
-    if(event.scancode==SDL_SCANCODE_C||event.scancode==SDL_SCANCODE_X){if(!client->selection.empty())SDL_SetClipboardText(client->selection.c_str());if(event.scancode==SDL_SCANCODE_X)client->browser->GetMainFrame()->Cut();return;}
+    // Without a DOM selection the key goes to the page: the console's selection is drawn by the game, not by Chromium.
+    if((event.scancode==SDL_SCANCODE_C||event.scancode==SDL_SCANCODE_X)&&!client->selection.empty()){SDL_SetClipboardText(client->selection.c_str());if(event.scancode==SDL_SCANCODE_X)client->browser->GetMainFrame()->Cut();return;}
   }
   // Native capture has no Chromium pointer-lock Escape interception. Deliver
   // both edges to the game's existing menu/chat/console handlers; their release

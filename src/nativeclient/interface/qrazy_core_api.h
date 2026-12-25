@@ -442,7 +442,7 @@ int qc_wire_encode_peer(const QcWireState* s, int number, int full, uint8_t* out
 // QcPeerNode.part
 #define QC_PART_BODY 0       // variant 0; the model record kind 13, tinted
 #define QC_PART_GUN 1        // variant = the weapon number (1..10): show that gun's mesh (model kind 14, meshes named by weapon number), hide the others
-#define QC_PART_ACCESSORY 2  // variant = tier + 1 (0 = none): rc_model_avatar_surface, one material per tier; flags VISIBLE only when the tier has a length
+#define QC_PART_ACCESSORY 2  // never drawn (variant 0, no flags): the slot stays for the record format; its QcPartSpec scale is the size of the !dick result's ground shadow
 #define QC_PART_PLATE 3      // variant = key = the plate image's key (QcPeerInfo.plateKey): a camera-facing sprite, quat = the camera's, scale = the world size in x / y (z 1)
 // QcPeerNode.flags
 #define QC_NF_VISIBLE 1

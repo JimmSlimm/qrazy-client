@@ -1,6 +1,16 @@
 {
   "releases": [
     {
+      "version": "1.0.2",
+      "date": "2026-12-26",
+      "added": [],
+      "changed": [],
+      "fixed": [
+        "Windows: Ctrl+C and Ctrl+X work on text selected in the game's console and chat.",
+        "Windows: The mouse pointer no longer disappears in a /clip replay opened during play."
+      ]
+    },
+    {
       "version": "1.0.1",
       "date": "2026-12-23",
       "added": [

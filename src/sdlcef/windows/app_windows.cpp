@@ -1541,7 +1541,10 @@ int Run(HINSTANCE instance,void* sandbox) {
         const bool card=client->recovering||client->server_retry.active;
 #if defined(QRAZY_TRUE_CLIENT)||defined(QRAZY_NATIVE_CLIENT)
 #ifdef QRAZY_NATIVE_CLIENT
-        if (native_replay_view && native_child && Focused()) {
+        /* A save / open dialog is up (export of a .qdemo or cfg, file picker): the native view holds no capture and takes no focus, else the dialog gets no clicks. */
+        const bool file_dialog=DemoDownload::active||dialog_active;
+        if(file_dialog&&native_child&&GetCapture()==native_child){native_drag=false;ReleaseCapture();}
+        if (native_replay_view && native_child && !file_dialog && Focused()) {
           if (GetFocus() != native_child) SetFocus(native_child);
           POINT point{};
           if (GetCursorPos(&point) && WindowFromPoint(point) == native_child)
@@ -1550,7 +1553,8 @@ int Run(HINSTANCE instance,void* sandbox) {
 #endif
         {static bool was_free=false;const bool now_free=tc_cursor();if(now_free!=was_free){was_free=now_free;tc_log(now_free?"cursor: free (arrow shown)":"cursor: taken (hidden)");if(native_child)PostMessageW(native_child,WM_SETCURSOR,(WPARAM)native_child,MAKELPARAM(HTCLIENT,WM_MOUSEMOVE));}}   /* the cursor shows / hides at once, not at the next mouse move */
         /* The one free-mouse rule on this side. While the mouse is free (a text box open, or a clickable element on screen) the native view owns the pointer in every way Windows lets a window own it, so nothing the page's window or Chromium's pointer lock does can hide it: it is the topmost child (the page's window is shown under it while a text box is open for the real keyboard), it holds the mouse capture (WM_SETCURSOR and the clicks go to the capturing window whatever lies under the pointer), this thread's display counter is reset, and the arrow is set every frame. Taken: the capture is let go. */
-        if(native_child&&tc_on){static bool above_logged=false;static std::string last_state;
+        /* A replay over a running match (/clip) has its own pointer: the match's "mouse taken" must not hide it. */
+        if(native_child&&tc_on&&!native_replay_view&&!file_dialog){static bool above_logged=false;static std::string last_state;
           if(GetTopWindow(hwnd)!=native_child){SetWindowPos(native_child,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);if(!above_logged){above_logged=true;tc_log("cursor: the native view was not the topmost child (the page's window was above it): raised");}}
           const bool free=tc_cursor();
           if(free){
