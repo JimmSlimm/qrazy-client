@@ -1,6 +1,18 @@
 {
   "releases": [
     {
+      "version": "1.0.3",
+      "date": "2026-12-26",
+      "added": [],
+      "changed": [
+        "Windows: Saved demos, configs and HUDs go straight to your Downloads folder, with a message that can open the folder."
+      ],
+      "fixed": [
+        "Windows and Linux: Clicking a result in chat during a replay now opens it instead of pausing the replay.",
+        "Linux: /custommodel, /custompickup and config export now open the file window during a game."
+      ]
+    },
+    {
       "version": "1.0.2",
       "date": "2026-12-26",
       "added": [],

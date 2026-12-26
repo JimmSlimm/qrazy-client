@@ -37,7 +37,8 @@ void RouteTrace::add(const char* kind, unsigned count, const char* format, ...) 
 }
 
 static FILE* g_log = nullptr;
-void setLogFile(const std::string& path) { if (!g_log && !path.empty()) g_log = fopen(path.c_str(), "w"); }   // the host's own log file (the QRAZY_NC_LOG variable still wins when set)
+void setLogFile(const std::string& path) { if (g_log || path.empty()) return; const size_t dot = path.rfind('.'); if (dot != std::string::npos) { const std::string previous = path.substr(0, dot) + "-previous" + path.substr(dot); remove(previous.c_str()); rename(path.c_str(), previous.c_str()); }   /* the last run's log survives a restart (a freeze is reported after one) */
+  g_log = fopen(path.c_str(), "w"); }   // the host's own log file (the QRAZY_NC_LOG variable still wins when set)
 void logf(const char* fmt, ...) {
   va_list a; va_start(a, fmt); char buf[1024]; vsnprintf(buf, sizeof buf, fmt, a); va_end(a);
   fputs(buf, stdout); fputc('\n', stdout); fflush(stdout);

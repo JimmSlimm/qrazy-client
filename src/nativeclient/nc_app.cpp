@@ -1658,7 +1658,12 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
             const int index = replay->hit(message.x, message.y, fraction);
             replayHand = index >= 0;
             const auto time = nc::ReplayClock::Clock::now();
-            if (message.action == 1) {
+            // A chat box / console is open: off the bar the pointer is the core text field's (result folds, links, selection), never play / pause.
+            const bool typing = (nc::tf::state() & (TF_STATE_CHAT | TF_STATE_TEAM | TF_STATE_CONSOLE)) != 0;
+            if (typing && !replayDrag && (message.action != 1 || index < 0)) {
+              replay->pointer(message.action == 1 ? CR_POINTER_DOWN : message.action == 2 ? CR_POINTER_UP : CR_POINTER_MOVE,
+                              message.x, message.y);
+            } else if (message.action == 1) {
               replayDrag = index == TEXT_REPLAY_TIMELINE;
               lastDrag = time;
               replayClick(index < 0 ? TEXT_REPLAY_PLAY : index, fraction);

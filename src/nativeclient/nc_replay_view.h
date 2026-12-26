@@ -42,6 +42,7 @@ public:
   void setBackground(bool background);   // unfocused: muted when the setting says so
   void log(const J& message);   // the page's log view operations, as the match's "log" field
   ReplaySession& session() { return replay_; }
+  void pointer(int kind, double x, double y) { hud_.pointer(kind, 0, x, y, 0, 0); }   // CR_POINTER_*, framebuffer pixels: the core's HUD says what it hit
 
 private:
   ReplaySession replay_;

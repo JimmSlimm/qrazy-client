@@ -374,7 +374,7 @@ class View {
     appOnSdlEvent(event);
   }
 
-  void Pump(SDL_Window* window, CefRefPtr<CefFrame> frame) {
+  void Pump(SDL_Window* window, CefRefPtr<CefFrame> frame, bool file_dialog) {
     if (!running_) {
       nc::appHub().service();
       Drain(frame);
@@ -424,7 +424,7 @@ class View {
                                    : "window.dispatchEvent(new CustomEvent('qrazy-native-menu',{detail:{" + detail + "}}))");
     }
     if (shown_) {
-      const bool capture = appCaptureWanted() && SDL_GetKeyboardFocus() == window;
+      const bool capture = !file_dialog && appCaptureWanted() && SDL_GetKeyboardFocus() == window;   // a file dialog needs a free pointer
       if (SDL_GetWindowRelativeMouseMode(window) != capture) SDL_SetWindowRelativeMouseMode(window, capture);
       const bool typing = appTextInputWanted();
       if (SDL_TextInputActive(window) != typing) { if (typing) SDL_StartTextInput(window); else SDL_StopTextInput(window); }

@@ -33,6 +33,7 @@
 #include "include/cef_load_handler.h"
 #include "include/cef_download_handler.h"
 #include "../demo_download.h"
+#include "demo_saved.h"
 #include "include/cef_dialog_handler.h"
 #include "include/cef_context_menu_handler.h"
 #include "include/cef_command_handler.h"
@@ -692,11 +693,27 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
     OpenWebLink(frame,url,gesture);return true;
   }
   bool CanDownload(CefRefPtr<CefBrowser> value,const CefString& url,const CefString& method) override {return !closing && value && Trusted(value->GetMainFrame()->GetURL()) && method=="GET" && DemoDownload::TrustedBlob(url.ToString(),kOrigin);}
-  bool OnBeforeDownload(CefRefPtr<CefBrowser> value,CefRefPtr<CefDownloadItem> item,const CefString& name,CefRefPtr<CefBeforeDownloadCallback> callback) override {if(!closing && !dialog_active && value && Trusted(value->GetMainFrame()->GetURL()) && DemoDownload::TrustedBlob(item->GetOriginalUrl().ToString(),kOrigin) && DemoDownload::ExportName(name.ToString())) {
-    auto save=[self=CefRefPtr<Client>(this),file=name.ToString(),callback]{self->Release("export-save");NudgeCursor();DemoDownload::Save(window,file,callback);};
-    if(!ToMain(save))save();
-  }return true;}
-  void OnDownloadUpdated(CefRefPtr<CefBrowser>,CefRefPtr<CefDownloadItem> item,CefRefPtr<CefDownloadItemCallback> callback) override {if(!DemoDownload::TrustedBlob(item->GetOriginalUrl().ToString(),kOrigin))callback->Cancel();}
+  bool OnBeforeDownload(CefRefPtr<CefBrowser> value,CefRefPtr<CefDownloadItem> item,const CefString& name,CefRefPtr<CefBeforeDownloadCallback> callback) override {if(!closing && !dialog_active && value && Trusted(value->GetMainFrame()->GetURL()) && DemoDownload::TrustedBlob(item->GetOriginalUrl().ToString(),kOrigin) && DemoDownload::ExportName(name.ToString())) {DemoDownload::log=QuitLog;DemoDownload::Note("download accepted "+name.ToString());DemoDownload::WatchLoop();
+    /* No "Save as" window (demo_saved.h): the file goes to Downloads, the message follows when it is written (OnDownloadUpdated). */
+    DemoDownload::Note("finding the Downloads folder");
+    const std::string path=DemoSaved::Path(name.ToString());
+    DemoDownload::Note("writing to "+path);
+    if(path.empty()){DemoDownload::Note("no Downloads folder");Saved(path);}else{callback->Continue(path,false);DemoDownload::Note("path handed to the download");}
+  }else{DemoDownload::log=QuitLog;DemoDownload::Note("download refused (closing, another dialog, or untrusted source/name)");}return true;}
+  uint32_t reported_download=0;   /* the message shows once per download */
+  void Saved(const std::string& path){
+    if(ToMain([self=CefRefPtr<Client>(this),path]{self->Saved(path);}))return;
+    if(closing)return;
+    DemoDownload::Note("releasing the mouse");Release("export-saved");ReleaseCapture();NudgeCursor();
+    DemoDownload::Note("message opening");DemoDownload::boxed=true;DemoSaved::Show(window,path);DemoDownload::beat=SDL_GetTicks();DemoDownload::boxed=false;DemoDownload::Note("message closed");
+  }
+  void OnDownloadUpdated(CefRefPtr<CefBrowser>,CefRefPtr<CefDownloadItem> item,CefRefPtr<CefDownloadItemCallback> callback) override {
+    if(!DemoDownload::TrustedBlob(item->GetOriginalUrl().ToString(),kOrigin)){callback->Cancel();return;}
+    const bool done=item->IsComplete(),failed=item->IsInterrupted();
+    if((!done&&!failed)||item->GetId()==reported_download)return;
+    reported_download=item->GetId();DemoDownload::Note(done?"file written":"file not written");
+    Saved(done?item->GetFullPath().ToString():std::string());
+  }
   // Single-file pickers from the trusted page are allowed; the dialog filter is derived from the page's accept list
   // (".ext" entries and a few known MIME types). Unparseable or risky entries cancel the dialog.
   struct PickerState{CefRefPtr<CefFileDialogCallback> callback;std::string pattern;SDL_DialogFileFilter filter;};
@@ -1029,7 +1046,13 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
       static const SDL_DialogFileFilter model_filter={"GLB model","glb"};
       if(selected->save){std::string name=d?d->GetString("name"):CefString();selected->text=d?d->GetString("text"):CefString();
         if(name.size()<5||name.size()>100||name.substr(name.size()-4)!=".cfg"||name.find_first_of("/\\\r\n")!=std::string::npos||name.find('\0')!=std::string::npos||selected->text.size()>1048576||selected->text.find('\0')!=std::string::npos){delete selected;dialog_active=false;result->SetBool("ok",false);result->SetString("error","Expected a cfg filename and at most 1 MiB of text");Reply(id,result);return true;}
-        Release("export-save");NudgeCursor();SDL_ShowSaveFileDialog(FileChosen,selected,window,&filter,1,name.c_str());
+        DemoDownload::log=QuitLog;DemoDownload::Note("config export "+name);DemoDownload::WatchLoop();
+        const std::string path=DemoSaved::Path(name);
+        DemoDownload::Note("writing to "+path);
+        const bool written=!path.empty()&&SDL_SaveFile(path.c_str(),selected->text.data(),selected->text.size());
+        delete selected;dialog_active=false;
+        if(written){auto done=Dict();done->SetBool("cancelled",false);Reply(id,QrazyWindows::Success(QrazyWindows::Value(done)));}else Reply(id,QrazyWindows::Error("Could not save to the Downloads folder"));
+        Saved(written?path:std::string());
       }else{Release("file-picker");NudgeCursor();SDL_ShowOpenFileDialog(FileChosen,selected,window,selected->model?&model_filter:&filter,1,nullptr,false);}
       return true;
     }else if(op=="update-notice"||op=="update-state"||op=="update-check"||op=="update-stage"||op=="update-install") {
@@ -1376,6 +1399,7 @@ int Run(HINSTANCE instance,void* sandbox) {
       }
       if(std::chrono::steady_clock::now()>=refresh){EnsureNormalPriority();update_display();client->ResizeChild();refresh=std::chrono::steady_clock::now()+std::chrono::seconds(1);}
       {static bool awake=false;const bool want=Focused()&&!(SDL_GetWindowFlags(window)&SDL_WINDOW_MINIMIZED);if(want!=awake){awake=want;if(want){if(!SDL_DisableScreenSaver())std::fprintf(stderr,"QRAZY idle inhibition request failed: %s\n",SDL_GetError());}else SDL_EnableScreenSaver();}} /* no screen sleep while the game window is active */
+      DemoDownload::beat=SDL_GetTicks();
       SDL_Event e;auto move_batch=CefListValue::Create(); /* captured-mouse samples from this pass go out as one message */
       while(SDL_PollEvent(&e)) {
         if(e.type==SDL_EVENT_WINDOW_DISPLAY_CHANGED||e.type==SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED||e.type==SDL_EVENT_DISPLAY_ADDED||e.type==SDL_EVENT_DISPLAY_REMOVED)update_display();
