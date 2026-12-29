@@ -46,7 +46,7 @@ def main():
         shutil.copytree(root, appdir/'payload')
         bootstrap = pathlib.Path(__file__).with_name('appimage_bootstrap.py').read_text().replace('INVENTORY = []', 'INVENTORY = '+repr(inventory))
         (appdir/'bootstrap.py').write_text(bootstrap)
-        (appdir/'AppRun').write_text('#!/bin/sh\nset -eu\nexec /usr/bin/python3 "${APPDIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)}/bootstrap.py" "$@"\n')
+        (appdir/'AppRun').write_text('#!/bin/sh\nset -eu\nif ! /usr/bin/python3 -c "import sys; sys.exit(sys.version_info < (3, 11))" 2>/dev/null; then\n  message="Qrazy needs Python 3.11 or newer (/usr/bin/python3)."\n  echo "$message" >&2\n  kdialog --title Qrazy --error "$message" 2>/dev/null || zenity --error --text="$message" 2>/dev/null || notify-send Qrazy "$message" 2>/dev/null || true\n  exit 1\nfi\nexec /usr/bin/python3 "${APPDIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)}/bootstrap.py" "$@"\n')
         (appdir/'AppRun').chmod(0o755)
         (appdir/'qrazy.desktop').write_text('[Desktop Entry]\nType=Application\nName=Qrazy\nExec=AppRun\nIcon=qrazy\nCategories=Game;\nTerminal=false\n')
         icon=pathlib.Path(__file__).parents[2]/'assets/qrazy.png'

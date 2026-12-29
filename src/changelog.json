@@ -1,6 +1,18 @@
 {
   "releases": [
     {
+      "version": "1.0.4",
+      "date": "2026-12-29",
+      "added": [
+        "Windows and Linux: Drag a .qdemo file onto the client window to open it, also during a match.",
+        "Linux: If system libraries or graphics drivers are missing, the client now says which and gives the install command (Arch and Debian based systems)."
+      ],
+      "changed": [
+        "Windows: Choosing a file now uses a picker inside the game instead of the Windows window, which could freeze the game. It has a folder tree, accepts a pasted file path and works from the keyboard."
+      ],
+      "fixed": []
+    },
+    {
       "version": "1.0.3",
       "date": "2026-12-26",
       "added": [],

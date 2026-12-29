@@ -33,6 +33,7 @@
 #include "include/cef_load_handler.h"
 #include "include/cef_download_handler.h"
 #include "../demo_download.h"
+#include "../demo_drop.h"
 #include "../freeze_log.h"
 #include "include/cef_dialog_handler.h"
 #ifdef NC_PRIVATE_ROOM
@@ -1612,6 +1613,13 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
         // The page still plays vote announcements while the native match owns the window.
         if ((focus_lost || focus_gained) && client->browser && event.window.windowID == SDL_GetWindowID(window)) {
           client->browser->GetHost()->SetAudioMuted(focus_lost || client->recovering || client->loading || appReplayActive());
+        }
+        if (event.type == SDL_EVENT_DROP_FILE) {
+          if (client->browser && Trusted(client->browser->GetMainFrame()->GetURL())) {
+            const std::string js = DemoDrop::Script(event.drop.data);
+            if (!js.empty()) client->browser->GetMainFrame()->ExecuteJavaScript(js, "qrazy-demo-drop", 0);
+          }
+          continue;
         }
 #ifdef QRAZY_NATIVE_VULKAN
         if (native_view.Shown()) {

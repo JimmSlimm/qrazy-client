@@ -33,7 +33,9 @@
 #include "include/cef_load_handler.h"
 #include "include/cef_download_handler.h"
 #include "../demo_download.h"
+#include "../demo_drop.h"
 #include "demo_saved.h"
+#include "file_list.h"
 #include "include/cef_dialog_handler.h"
 #include "include/cef_context_menu_handler.h"
 #include "include/cef_command_handler.h"
@@ -716,10 +718,10 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
   }
   // Single-file pickers from the trusted page are allowed; the dialog filter is derived from the page's accept list
   // (".ext" entries and a few known MIME types). Unparseable or risky entries cancel the dialog.
-  struct PickerState{CefRefPtr<CefFileDialogCallback> callback;std::string pattern;SDL_DialogFileFilter filter;};
+  struct PickerState{CefRefPtr<CefFileDialogCallback> callback;};
   static void SDLCALL PickerChosen(void* userdata,const char* const* files,int) {
     std::unique_ptr<PickerState> state(static_cast<PickerState*>(userdata));
-    QuitLog(files?(files[0]?"file picker: file selected":"file picker: cancelled"):"file picker: SDL dialog failed");
+    QuitLog(files?(files[0]?"file picker: file selected":"file picker: cancelled"):"file picker: failed");
     if(files&&files[0])state->callback->Continue({CefString(std::string(files[0]))});else state->callback->Cancel();
     dialog_active=false;
   }
@@ -751,14 +753,22 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
     for(size_t i=0;i<exts.size();i++){if(i)pattern+=';';pattern+=exts[i];}
     return true;
   }
+  void RunPageScript(const std::string& js){
+    if(js.empty())return;
+    Host([js](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(js,"qrazy-file-list",0);});
+  }
+  void ShowFileList(SDL_DialogFileCallback callback,void* data,const std::string& types){
+    FileList::log=QuitLog;FileList::memory=private_profile/"file-list-folders.txt";
+    RunPageScript(FileList::Open(callback,data,types));
+    Host([](CefRefPtr<CefBrowserHost> host){host->SetFocus(true);});
+  }
   bool OnFileDialog(CefRefPtr<CefBrowser> value,FileDialogMode mode,const CefString&,const CefString&,const std::vector<CefString>& filters,const std::vector<CefString>&,const std::vector<CefString>&,CefRefPtr<CefFileDialogCallback> callback) override{
     if(ToMain([self=CefRefPtr<Client>(this),value,mode,filters,callback]{self->OnFileDialog(value,mode,CefString(),CefString(),filters,{},{},callback);}))return true;
     std::string pattern;
     if((static_cast<int>(mode)&0xFF)!=static_cast<int>(FILE_DIALOG_OPEN)||!BuildPickerPattern(filters,pattern)||closing||recovering||loading||!Focused()||DemoDownload::active||!value||!Trusted(value->GetMainFrame()->GetURL())||dialog_active.exchange(true)){char why[256];std::snprintf(why,sizeof why,"file picker rejected: mode=%d filters=%zu closing=%d recovering=%d loading=%d focused=%d dialog=%d",static_cast<int>(mode),filters.size(),(int)closing.load(),(int)recovering,(int)loading,(int)Focused(),(int)dialog_active.load());QuitLog(why);callback->Cancel();return true;}
-    QuitLog("file picker: opening SDL dialog");
+    QuitLog(("file picker: in-game list for "+pattern).c_str());
     Release("file-picker");NudgeCursor();
-    auto* state=new PickerState{callback,std::move(pattern),{}};state->filter={"Files",state->pattern.c_str()};
-    SDL_ShowOpenFileDialog(PickerChosen,state,window,&state->filter,1,nullptr,false);return true;
+    ShowFileList(PickerChosen,new PickerState{callback},pattern);return true;
   }
   void OnTextSelectionChanged(CefRefPtr<CefBrowser>,const CefString& text,const CefRange&) override{
     if(ToMain([self=CefRefPtr<Client>(this),copy=text.ToString().substr(0,1048576)]{self->selection=copy;}))return;
@@ -852,7 +862,7 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
     if(ToMain([self=CefRefPtr<Client>(this)]{self->Reset("navigation");self->BeginLoad();self->load_started=SDL_GetTicks();}))return false;
     Reset("navigation");BeginLoad();load_started=SDL_GetTicks();return false;
   }
-  void OnLoadStart(CefRefPtr<CefBrowser> b,CefRefPtr<CefFrame> frame,TransitionType) override{if(frame->IsMain()&&b&&b->GetHost()->GetZoomLevel()!=0.0)b->GetHost()->SetZoomLevel(0.0);  // zoom persists per site in the profile; undo earlier Ctrl+scroll zoom
+  void OnLoadStart(CefRefPtr<CefBrowser> b,CefRefPtr<CefFrame> frame,TransitionType) override{if(frame->IsMain())FileList::Abort();if(frame->IsMain()&&b&&b->GetHost()->GetZoomLevel()!=0.0)b->GetHost()->SetZoomLevel(0.0);  // zoom persists per site in the profile; undo earlier Ctrl+scroll zoom
     const bool main=frame->IsMain();
     if(ToMain([self=CefRefPtr<Client>(this),main]{if(main&&self->loading&&!self->recovering)SDL_SetWindowTitle(window,"Qrazy - connecting");}))return;
     if(main&&loading&&!recovering)SDL_SetWindowTitle(window,"Qrazy - connecting");}
@@ -901,7 +911,7 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
     LoadFailed(main,trusted,aborted,retryable);
   }
   void LoadFailed(bool main,bool trusted,bool aborted,bool retryable){if(main&&loading&&!recovering&&trusted&&!aborted)Fail(retryable);}
-  void OnRenderProcessTerminated(CefRefPtr<CefBrowser>,TerminationStatus,int,const CefString&) override{
+  void OnRenderProcessTerminated(CefRefPtr<CefBrowser>,TerminationStatus,int,const CefString&) override{FileList::Abort();
     if(ToMain([self=CefRefPtr<Client>(this)]{self->Fail();}))return;
     Fail();
   }
@@ -1038,12 +1048,15 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
       if(asset_worker.Submit(id,operation,list))return true;
       result->SetBool("ok",false);result->SetString("error","Desktop storage worker unavailable or busy; normal loading can continue");
     }else if(op=="release"){Release("release");return true;}
+    else if(op=="file-list") { /* the player's click in the in-game file list (file_list.h) */
+      auto value=CefParseJSON(command_json,JSON_PARSER_RFC);auto answer=value&&value->GetType()==VTYPE_DICTIONARY?value->GetDictionary():Dict();
+      RunPageScript(FileList::Answer(answer->GetInt("serial"),answer->GetString("action"),answer->GetInt("index"),answer->GetString("text")));
+      Reply(id,result);return true;
+    }
     else if(op=="config-import"||op=="config-export"||op=="model-import") {
       if((!menu && !((op=="config-export"||op=="model-import") && !closing && !recovering && !loading && Focused())) || DemoDownload::active || dialog_active.exchange(true)){result->SetBool("ok",false);result->SetString("error","File dialog requires a focused window and no active dialog");Reply(id,result);return true;}
       auto selected=new DialogResult{id,asset_worker.epoch.load(),op=="config-export"};
       selected->model=op=="model-import";
-      static const SDL_DialogFileFilter filter={"Qrazy configuration","cfg"};
-      static const SDL_DialogFileFilter model_filter={"GLB model","glb"};
       if(selected->save){std::string name=d?d->GetString("name"):CefString();selected->text=d?d->GetString("text"):CefString();
         if(name.size()<5||name.size()>100||name.substr(name.size()-4)!=".cfg"||name.find_first_of("/\\\r\n")!=std::string::npos||name.find('\0')!=std::string::npos||selected->text.size()>1048576||selected->text.find('\0')!=std::string::npos){delete selected;dialog_active=false;result->SetBool("ok",false);result->SetString("error","Expected a cfg filename and at most 1 MiB of text");Reply(id,result);return true;}
         DemoDownload::log=QuitLog;DemoDownload::Note("config export "+name);DemoDownload::WatchLoop();
@@ -1053,7 +1066,7 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
         delete selected;dialog_active=false;
         if(written){auto done=Dict();done->SetBool("cancelled",false);Reply(id,QrazyWindows::Success(QrazyWindows::Value(done)));}else Reply(id,QrazyWindows::Error("Could not save to the Downloads folder"));
         Saved(written?path:std::string());
-      }else{Release("file-picker");NudgeCursor();SDL_ShowOpenFileDialog(FileChosen,selected,window,selected->model?&model_filter:&filter,1,nullptr,false);}
+      }else{Release("file-picker");NudgeCursor();ShowFileList(FileChosen,selected,selected->model?"glb":"cfg");}
       return true;
     }else if(op=="update-notice"||op=="update-state"||op=="update-check"||op=="update-stage"||op=="update-install") {
       if(localhost_mode
@@ -1387,6 +1400,8 @@ int Run(HINSTANCE instance,void* sandbox) {
         }
         client->Reply(job.id,reply);
       }
+      if(closing)FileList::Abort();
+      client->RunPageScript(FileList::Pump());
       for(auto& job:asset_worker.Take())if(job.epoch==asset_worker.epoch.load())client->SendSerialized(job.response,job.binary);
       std::deque<DialogResult> selected;{std::lock_guard<std::mutex> guard(dialog_mutex);selected.swap(dialog_results);}
       for(auto& choice:selected) {
@@ -1402,6 +1417,11 @@ int Run(HINSTANCE instance,void* sandbox) {
       DemoDownload::beat=SDL_GetTicks();
       SDL_Event e;auto move_batch=CefListValue::Create(); /* captured-mouse samples from this pass go out as one message */
       while(SDL_PollEvent(&e)) {
+        if(e.type==SDL_EVENT_DROP_FILE){ /* native mode: the CEF child takes the drop itself; this is the windowless one */
+          const std::string js=DemoDrop::Script(e.drop.data);
+          if(!js.empty())client->Host([js](CefRefPtr<CefBrowserHost> host){auto frame=host->GetBrowser()->GetMainFrame();if(frame&&Trusted(frame->GetURL()))frame->ExecuteJavaScript(js,"qrazy-demo-drop",0);});
+          continue;
+        }
         if(e.type==SDL_EVENT_WINDOW_DISPLAY_CHANGED||e.type==SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED||e.type==SDL_EVENT_DISPLAY_ADDED||e.type==SDL_EVENT_DISPLAY_REMOVED)update_display();
         if(((e.type==SDL_EVENT_MOUSE_BUTTON_DOWN&&e.button.button==SDL_BUTTON_LEFT)||(e.type==SDL_EVENT_KEY_DOWN&&(e.key.key==SDLK_RETURN||e.key.key==SDLK_SPACE)))&&Focused())update_gesture=SDL_GetTicksNS();
         if(e.type==SDL_EVENT_QUIT||e.type==SDL_EVENT_WINDOW_CLOSE_REQUESTED){QuitLog(e.type==SDL_EVENT_QUIT?"close: SDL_EVENT_QUIT":"close: SDL_EVENT_WINDOW_CLOSE_REQUESTED (X button / WM_CLOSE)");closing=true;}
@@ -1523,7 +1543,7 @@ int Run(HINSTANCE instance,void* sandbox) {
             if(MessageBoxW(hwnd,wide.c_str(),L"Qrazy",MB_YESNO|MB_ICONERROR|MB_SETFOREGROUND)==IDYES){tc_log("native view failed: RELOAD chosen");client->Host([](CefRefPtr<CefBrowserHost> host){host->GetBrowser()->ReloadIgnoreCache();});}}}}
         if(native_fullscreen_request.exchange(false))client->ToggleFullscreen();
         {std::vector<std::string> scripts;{std::lock_guard<std::mutex> js_lock(native_js_mutex);scripts.swap(native_js);}if(!scripts.empty())client->Host([scripts=std::move(scripts)](CefRefPtr<CefBrowserHost> host){for(const auto& js:scripts){if(js=="\x01tab-down"||js=="\x01tab-up"){const bool down=js=="\x01tab-down";static bool tab_is_down=false;if(down&&tab_is_down)continue;/* a held Tab repeats as fresh downs: each one re-focused the page and the game closed the board on that focus change */tab_is_down=down;if(down)host->SetFocus(true);SendNativeShortcut(host,true,down);}else host->GetBrowser()->GetMainFrame()->ExecuteJavaScript(js,"qrazy-native-text",0);}});}
-        if(native_child&&(tc_on||native_replay_view)){static bool was_typing=false;const bool typing_now=tc_typing();   /* the native view holds the keyboard focus the whole time it is shown (WM_CHAR and the IME go to it, so fast typing right after the opener is not lost) */
+        if(native_child&&(tc_on||native_replay_view)&&!FileList::IsOpen()){static bool was_typing=false;const bool typing_now=tc_typing();   /* the native view holds the keyboard focus the whole time it is shown (WM_CHAR and the IME go to it, so fast typing right after the opener is not lost) */
           if(Focused()&&GetFocus()!=native_child)SetFocus(native_child);
           was_typing=typing_now;
           if(typing_now&&tc_text_composing()){float r[4];if(tc_caret_rect(r)){if(HIMC imc=ImmGetContext(native_child)){COMPOSITIONFORM cf{};cf.dwStyle=CFS_POINT;cf.ptCurrentPos={static_cast<LONG>(r[0]),static_cast<LONG>(r[1])};ImmSetCompositionWindow(imc,&cf);CANDIDATEFORM cd{};cd.dwIndex=0;cd.dwStyle=CFS_CANDIDATEPOS;cd.ptCurrentPos={static_cast<LONG>(r[0]),static_cast<LONG>(r[1]+r[3])};ImmSetCandidateWindow(imc,&cd);ImmReleaseContext(native_child,imc);}}}}
@@ -1598,6 +1618,7 @@ int Run(HINSTANCE instance,void* sandbox) {
 #ifdef QRAZY_NATIVE_CLIENT
         native_display = native_display || native_replay_view;
 #endif
+        if(FileList::IsOpen())native_display=false;   /* the file list is in the page: /custommodel in a match shows it over the game */
         const bool page_hidden=card||(native_display&&native_child!=nullptr);   /* the core's text field takes the keyboard itself: the page window stays hidden while a chat / console box is open */   /* the page keeps running while hidden (see the renderer-backgrounding switches) */
 #else
         const bool page_hidden=card;

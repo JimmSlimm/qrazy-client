@@ -14,7 +14,7 @@ OutFile "${QRAZY_OUTPUT}"
 InstallDir "$LOCALAPPDATA\Programs\Qrazy"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
-SetCompressorDictSize 32
+SetCompressorDictSize 8
 ShowInstDetails show
 ShowUninstDetails show
 VIProductVersion "${QRAZY_VERSION}.0"

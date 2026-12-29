@@ -141,6 +141,99 @@ def install_update(profile, version):
         message='The update did not finish. Open Qrazy again to recover the installation.'
     return dialog,notification,message,error
 
+# What the system must provide. Missing libraries are found by asking the loader,
+# so only the package that provides each one is listed here: (Arch, Debian).
+PACKAGES = {
+    'libEGL.so.1':('libglvnd','libegl1'), 'libwayland-client.so.0':('wayland','libwayland-client0'),
+    'libssl.so.3':('openssl','libssl3'), 'libcrypto.so.3':('openssl','libssl3'),
+    'libstdc++.so.6':('gcc-libs','libstdc++6'), 'libnss3.so':('nss','libnss3'),
+    'libnssutil3.so':('nss','libnss3'), 'libsmime3.so':('nss','libnss3'), 'libnspr4.so':('nspr','libnspr4'),
+    'libglib-2.0.so.0':('glib2','libglib2.0-0'), 'libgobject-2.0.so.0':('glib2','libglib2.0-0'),
+    'libgio-2.0.so.0':('glib2','libglib2.0-0'), 'libatk-1.0.so.0':('at-spi2-core','libatk1.0-0'),
+    'libatk-bridge-2.0.so.0':('at-spi2-core','libatk-bridge2.0-0'), 'libatspi.so.0':('at-spi2-core','libatspi2.0-0'),
+    'libdbus-1.so.3':('dbus','libdbus-1-3'), 'libcups.so.2':('libcups','libcups2'),
+    'libX11.so.6':('libx11','libx11-6'), 'libXcomposite.so.1':('libxcomposite','libxcomposite1'),
+    'libXdamage.so.1':('libxdamage','libxdamage1'), 'libXext.so.6':('libxext','libxext6'),
+    'libXfixes.so.3':('libxfixes','libxfixes3'), 'libXrandr.so.2':('libxrandr','libxrandr2'),
+    'libxcb.so.1':('libxcb','libxcb1'), 'libxkbcommon.so.0':('libxkbcommon','libxkbcommon0'),
+    'libgbm.so.1':('mesa','libgbm1'), 'libexpat.so.1':('expat','libexpat1'),
+    'libcairo.so.2':('cairo','libcairo2'), 'libpango-1.0.so.0':('pango','libpango-1.0-0'),
+    'libudev.so.1':('systemd-libs','libudev1'), 'libasound.so.2':('alsa-lib','libasound2'),
+}
+# PCI vendor: (name, Vulkan driver manifest prefixes, Arch package, Debian package).
+GPUS = {
+    '0x1002':('AMD',('radeon_icd','amd_icd'),'vulkan-radeon','mesa-vulkan-drivers'),
+    '0x8086':('Intel',('intel_icd','intel_hasvk_icd'),'vulkan-intel','mesa-vulkan-drivers'),
+    '0x10de':('NVIDIA',('nvidia_icd','nouveau_icd'),'nvidia-utils','nvidia-vulkan-icd'),
+}
+
+def missing_libraries(runtime, environment):
+    missing=set()
+    for name in ('qrazy-sdl-cef','libcef.so'):
+        try:
+            result=subprocess.run(['/usr/bin/ldd',str(runtime/name)],capture_output=True,text=True,timeout=30,env=environment)
+        except (OSError,subprocess.SubprocessError):
+            return []  # No answer is not a missing library; the client reports its own failure.
+        missing.update(line.split()[0] for line in result.stdout.splitlines() if line.strip().endswith('=> not found'))
+    return sorted(missing)
+
+def missing_drivers(drm=pathlib.Path('/sys/class/drm'), manifests=None):
+    """GPUs in this PC that have no Vulkan driver installed."""
+    if manifests is None:
+        data=pathlib.Path(os.environ.get('XDG_DATA_HOME') or pathlib.Path.home()/'.local/share')
+        manifests=[base/'vulkan/icd.d' for base in (data,pathlib.Path('/etc'),pathlib.Path('/usr/local/share'),pathlib.Path('/usr/share'))]
+    installed=[file.name for folder in manifests for file in folder.glob('*.json')]
+    vendors=set()
+    for file in drm.glob('card*/device/vendor'):
+        try:vendors.add(file.read_text().strip())
+        except OSError:pass
+    return [GPUS[v] for v in sorted(vendors) if v in GPUS and not any(n.startswith(GPUS[v][1]) for n in installed)]
+
+def distro(release=pathlib.Path('/etc/os-release')):
+    try:text=release.read_text()
+    except OSError:return None
+    words={word for line in text.splitlines() if line.startswith(('ID=','ID_LIKE=')) for word in line.split('=',1)[1].strip('"\'').split()}
+    return 'arch' if 'arch' in words else 'debian' if words&{'debian','ubuntu'} else None
+
+def install_command(family, libraries, drivers):
+    """The command that installs what is missing, or '' when this distribution's names are unknown."""
+    if family is None:return ''
+    column=0 if family=='arch' else 1
+    packages=[PACKAGES[n][column] for n in libraries if n in PACKAGES]+[d[2+column] for d in drivers]
+    if not packages:return ''
+    return ('sudo pacman -S --needed ' if family=='arch' else 'sudo apt install ')+' '.join(dict.fromkeys(packages))
+
+def show_problem(message, command=''):
+    """A double-clicked AppImage has no terminal, so problems need a window. The command can be copied."""
+    print('Qrazy: '+message+(('\n'+command) if command else ''),file=sys.stderr)
+    if sys.stderr.isatty():return
+    environment={k:v for k,v in os.environ.items() if k not in ('LD_LIBRARY_PATH','LD_PRELOAD')}
+    text=message+('\n\nCopy this into a terminal, then start Qrazy again:' if command else '')
+    dialogs=(
+        ['/usr/bin/kdialog','--title','Qrazy',*(['--inputbox',text,command] if command else ['--error',text])],
+        ['/usr/bin/zenity','--title=Qrazy','--no-markup',*(['--entry','--text='+text,'--entry-text='+command] if command else ['--error','--text='+text])],
+    )
+    for dialog in dialogs:
+        try:
+            result=subprocess.run(dialog,env=environment,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+            if result.returncode==0 or (result.returncode==1 and not result.stderr):return
+        except OSError:
+            pass
+    box=update_dialog()
+    if box is None or not box(0x10,b'Qrazy',(message+(('\n\n'+command) if command else '')).encode(),None):
+        update_notification(message+(' '+command if command else ''))
+
+def check_dependencies(environment):
+    """Missing libraries stop the launch. A missing driver only warns, as another GPU may carry the game."""
+    libraries=missing_libraries(ROOT/'runtime',environment)
+    drivers=missing_drivers()
+    if not libraries and not drivers:return
+    problems=[]
+    if libraries:problems.append('Missing system libraries: '+', '.join(libraries))
+    problems+=['No Vulkan driver is installed for your '+d[0]+' graphics; the game may show a blank screen.' for d in drivers]
+    show_problem('\n'.join(problems),install_command(distro(),libraries,drivers))
+    if libraries:raise SystemExit(1)
+
 def run_logged(command, profile, **kwargs):
     """Bounded private diagnostics; subprocess crashes are never a clean exit."""
     import select, time
@@ -198,6 +291,7 @@ def main():
         raise ValueError('A native Wayland desktop session is required; Xorg is not supported')
     environment=dict(os.environ,QRAZY_ROOT=str(ROOT),QRAZY_LOCK_FD=str(host_lock),QRAZY_INSTALLED_VERSION=version,SDL_VIDEO_DRIVER='wayland',LD_LIBRARY_PATH=str(ROOT/'runtime'))
     for key in ('LD_PRELOAD','NODE_OPTIONS','NODE_PATH','QRAZY_PROTOTYPE_ROOT','QRAZY_PROTOTYPE_LOCK_FD'):environment.pop(key,None)
+    check_dependencies(environment)
     # Keep both locks while replacing the exited runtime. Installation stays a separate action.
     while True:
         code=run_logged([str(ROOT/'runtime/qrazy-sdl-cef')],profile,cwd=ROOT/'runtime',env=environment,pass_fds=(host_lock,))
@@ -218,5 +312,5 @@ def main():
 if __name__=='__main__':
     try:main()
     except Exception as error:
-        print('Qrazy: '+(str(error) if isinstance(error,ValueError) else 'Installation/profile unavailable or in use. Close the existing client; preserve this folder.'),file=sys.stderr)
+        show_problem(str(error) if isinstance(error,ValueError) else 'Installation/profile unavailable or in use. Close the existing client; preserve this folder.')
         raise SystemExit(1)

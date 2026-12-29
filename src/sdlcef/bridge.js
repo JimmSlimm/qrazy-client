@@ -366,6 +366,141 @@
       try { host(op, id, JSON.stringify(payload)); } catch (e) { clearTimeout(timer); pending.delete(id); reject(e); }
     });
   }
+  /* The "Open file" picker (Windows, file_list.h): the host sends names, the answer is a row number or a typed folder. */
+  let fileList = null, fileListSerial = 0;
+  const answerFileList = (action, index = -1, text = '') => rpc('file-list', { serial: fileListSerial, action, index, text }).catch(() => {});
+  /* Keyboard as in the Windows picker. The page rebuilds the picker on every folder, so which pane has the focus lives here. */
+  let onKey = null, pane = 'files', shown = null, goingBack = false, typed = '', typedAt = 0;
+  const back = [];
+  if (!linux) {
+    // Registered before the page's scripts: the game never sees keys pressed while the picker is open.
+    for (const type of ['keydown', 'keyup', 'keypress']) window.addEventListener(type, e => {
+      if (!fileList) return;
+      e.stopImmediatePropagation();
+      const target = e.composedPath()[0], address = target?.dataset?.address !== undefined;
+      if (type === 'keydown' && e.key === 'Escape') { e.preventDefault(); answerFileList('cancel'); }
+      else if (type === 'keydown' && e.key === 'Enter' && address) { e.preventDefault(); pane = 'files'; answerFileList('go', -1, target.value.trim().replace(/^"(.*)"$/, '$1')); }
+      else if (!address && e.key !== 'Tab') {   // the address bar keeps normal typing, copy and paste; Tab moves between the parts
+        e.preventDefault();
+        if (type === 'keydown') onKey?.(e, fileList.getRootNode().activeElement);
+      }
+    }, true);
+    const bytes = n => n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
+    Object.defineProperty(window, 'qrazyFileList', { value: data => {
+      fileList?.getRootNode().host.remove(); fileList = null; onKey = null;
+      if (!data) { pane = 'files'; shown = null; goingBack = false; back.length = 0; typed = ''; return; }
+      if (!data.loading && data.folder !== shown) {
+        if (shown !== null && !goingBack) back.push(shown);
+        shown = data.folder; goingBack = false;
+      }
+      fileListSerial = data.serial;
+      const make = (tag, parent, css, text) => { const node = document.createElement(tag); node.style.cssText = css; if (text !== undefined) node.textContent = text; parent.appendChild(node); return node; };
+      const button = (parent, css, text, click) => { const node = make('button', parent, 'font:inherit;color:#e8eaf0;background:#2b2f38;border:1px solid #454b57;border-radius:4px;padding:6px 14px;cursor:pointer;' + css, text); node.type = 'button'; node.onclick = click; return node; };
+      const flat = 'background:none;border:0;border-radius:4px;text-align:left;flex:none;padding:5px 10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+      const heading = 'color:#8b93a3;font-size:12px;text-transform:uppercase;padding:8px 10px 2px;flex:none';
+      // A modal dialog: above any dialog the game has open (a plain element would sit behind it, unclickable).
+      // In a shadow root: the game's styles for buttons, inputs and dialogs must not reach the picker (they pulled the tree rows apart).
+      const root = make('div', document.documentElement, 'all:initial').attachShadow({ mode: 'open' });
+      fileList = make('dialog', root, 'position:fixed;inset:0;margin:0;padding:0;border:0;width:100vw;height:100vh;max-width:none;max-height:none;background:rgba(0,0,0,.7);display:flex;align-items:center;justify-content:center;font:14px system-ui,sans-serif;color:#e8eaf0;color-scheme:dark');
+      fileList.oncancel = e => e.preventDefault();
+      for (const type of ['pointerdown', 'mousedown', 'mouseup', 'click', 'dblclick', 'wheel']) fileList.addEventListener(type, e => e.stopPropagation());
+      const box = make('div', fileList, 'width:96vw;height:94vh;display:flex;flex-direction:column;background:#1b1e24;border:1px solid #454b57;border-radius:8px;box-shadow:0 16px 60px #000a;overflow:hidden');
+      make('div', box, 'padding:10px 14px;font-weight:600;border-bottom:1px solid #333844', 'Open');
+      const top = make('div', box, 'display:flex;gap:8px;padding:10px 14px;border-bottom:1px solid #333844');
+      button(top, '', '↑', () => answerFileList('up')).title = 'Up one folder';
+      const address = make('input', top, 'flex:1;min-width:0;font:inherit;color:#e8eaf0;background:#111318;border:1px solid #454b57;border-radius:4px;padding:6px 10px');
+      address.dataset.address = ''; address.value = data.folder; address.placeholder = 'This PC'; address.spellcheck = false;
+      const body = make('div', box, 'flex:1;display:flex;min-height:0');
+      const side = make('div', body, 'width:300px;flex:none;overflow:hidden;display:flex;flex-direction:column;padding:4px 6px;border-right:1px solid #333844;background:#171a20');
+      const main = make('div', body, 'flex:1;min-width:0;display:flex;flex-direction:column');
+      const columns = 'display:grid;grid-template-columns:minmax(0,1fr) 140px 80px;gap:10px;';
+      const head = make('div', main, columns + 'padding:6px 16px;color:#8b93a3;font-size:12px;border-bottom:1px solid #333844');
+      for (const label of ['Name', 'Date modified', 'Size']) make('span', head, '', label);
+      const files = make('div', main, 'flex:1;overflow:auto;display:flex;flex-direction:column;padding:4px 6px');
+      make('div', side, heading, 'Places');
+      data.places.forEach((name, i) => button(side, flat, name, () => answerFileList('place', i)));
+      const tree = make('div', side, 'display:flex;flex-direction:column;border-top:1px solid #333844;margin-top:8px;padding-top:4px;flex:1;min-height:0;overflow:auto');
+      let here = null;
+      data.tree.forEach((node, i) => {
+        const line = button(tree, flat + 'padding-left:' + (6 + node.depth * 14) + 'px' + (node.current ? ';background:#2f4a7a' : ''), (node.open ? '▾ ' : '▸ ') + node.name, () => answerFileList('tree', i));
+        line.title = node.name; if (node.current) here = line;
+        // Connector lines: straight down past a level that has more folders below, ├ or └ into this one.
+        line.style.position = 'relative';
+        const more = depth => { for (const next of data.tree.slice(i + 1)) { if (next.depth < depth) return false; if (next.depth === depth) return true; } return false; };
+        for (let depth = 1; depth <= node.depth; depth++) {
+          const own = depth === node.depth, goesOn = more(depth), x = 'position:absolute;pointer-events:none;left:' + (depth * 14 - 3) + 'px;';
+          if (own || goesOn) make('span', line, x + 'top:0;border-left:1px solid #596173;height:' + (goesOn ? '100%' : '50%'));
+          if (own) make('span', line, x + 'top:50%;width:8px;border-top:1px solid #596173');
+        }
+      });
+      const foot = make('div', box, 'display:flex;align-items:center;gap:8px;padding:10px 14px;border-top:1px solid #333844');
+      make('span', foot, 'flex:1;color:#8b93a3', 'Files of type: ' + data.types.split(';').map(t => '*.' + t).join(', ') + (data.total > data.rows.length ? ' — showing the ' + data.rows.length + ' newest of ' + data.total + ' (type a full path for an older one)' : ''));
+      let selected = -1, chosen = null;
+      const open = button(foot, 'background:#2f6fdb;border-color:#2f6fdb;opacity:.5', 'Open', () => { if (selected >= 0) answerFileList('row', selected); });
+      button(foot, '', 'Cancel', () => answerFileList('cancel'));
+      data.rows.forEach((row, i) => {
+        const line = button(files, flat + columns, undefined, () => { if (chosen) chosen.style.background = 'none'; chosen = line; selected = i; line.style.background = '#2f4a7a'; open.style.opacity = '1'; });
+        line.ondblclick = () => answerFileList('row', i);
+        line.title = row.name;
+        for (const text of [row.name, row.date, bytes(row.size)]) make('span', line, 'overflow:hidden;text-overflow:ellipsis', text);
+      });
+      if (!files.childElementCount) make('div', files, 'color:#8b93a3;padding:10px', data.loading ? 'Loading…' : data.failed ? 'This folder could not be opened.' : data.folder ? 'No matching files in this folder.' : 'Choose a folder on the left.');
+      fileList.showModal();
+      const sideRows = [...side.querySelectorAll('button')], fileRows = [...files.querySelectorAll('button')];
+      // One Tab stop per list, as in Windows: the arrows move inside it.
+      const stop = (list, row) => list.forEach(r => { r.tabIndex = r === row ? 0 : -1; });
+      stop(sideRows, here ?? sideRows[0]); stop(fileRows, fileRows[0]);
+      files.tabIndex = -1; files.style.outline = 'none';
+      for (const row of fileRows) row.onfocus = () => row.onclick();
+      const choose = (list, row) => { if (!row) return; stop(list, row); row.focus(); row.scrollIntoView({ block: 'nearest' }); };
+      fileList.addEventListener('focusin', e => {
+        const el = e.composedPath()[0];
+        pane = el === address ? 'address' : sideRows.includes(el) ? 'side' : el === files || fileRows.includes(el) ? 'files' : pane;
+      });
+      onKey = (e, el) => {
+        const key = e.key, inSide = sideRows.includes(el), list = inSide ? sideRows : fileRows, at = list.indexOf(el);
+        if (e.altKey && key === 'ArrowLeft') { if (back.length) { goingBack = true; answerFileList('go', -1, back.pop()); } return; }
+        if ((e.altKey && key === 'ArrowUp') || key === 'Backspace') return answerFileList('up');
+        if (key === 'F4' || (e.ctrlKey && key.toLowerCase() === 'l') || (e.altKey && key.toLowerCase() === 'd')) { address.focus(); address.select(); return; }
+        if (key === 'F5') return answerFileList('go', -1, data.folder);
+        if (e.altKey || e.ctrlKey || e.metaKey) return;
+        if (key === 'Enter' || (key === ' ' && !typed)) {
+          if (fileRows.includes(el)) { if (key === 'Enter') answerFileList('row', at); }
+          else if (el && el !== files) el.click();
+          return;
+        }
+        const page = list[0] ? Math.max(1, Math.floor(list[0].parentElement.clientHeight / list[0].offsetHeight) - 1) : 1;
+        const to = { ArrowDown: at + 1, ArrowUp: at - 1, PageDown: at + page, PageUp: at - page, Home: 0, End: list.length - 1 }[key];
+        if (to !== undefined) return choose(list, list[at < 0 && key !== 'End' ? 0 : Math.max(0, Math.min(list.length - 1, to))]);
+        const node = inSide ? data.tree[at - data.places.length] : null;
+        if (key === 'ArrowRight' && node) return node.open ? choose(sideRows, sideRows[at + 1]) : el.click();
+        if (key === 'ArrowLeft' && node) {
+          for (let i = at - data.places.length - 1; i >= 0; i--) if (data.tree[i].depth < node.depth) return choose(sideRows, sideRows[i + data.places.length]);
+          return;
+        }
+        if (key.length !== 1) return;
+        if (e.timeStamp - typedAt > 800) typed = '';
+        typed += key.toLowerCase(); typedAt = e.timeStamp;
+        const names = inSide ? [...data.places, ...data.tree.map(n => n.name)] : data.rows.map(r => r.name);
+        // A single letter jumps to the next match, a longer word stays on the current one while it still matches.
+        const start = Math.max(0, at) + (at >= 0 && typed.length === 1 ? 1 : 0);
+        for (let i = 0; i < names.length; i++) {
+          const found = (start + i) % names.length;
+          if (names[found].toLowerCase().startsWith(typed)) return choose(list, list[found]);
+        }
+      };
+      if (pane === 'side') (here ?? sideRows[0]).focus({ preventScroll: true });
+      else if (pane === 'address') address.focus();
+      else files.focus();
+      // Scroll only as far as needed to show the current folder's subfolders, and never past the folder itself.
+      if (here) {
+        const lines = [...tree.children], at = lines.indexOf(here), top = tree.getBoundingClientRect().top;
+        let last = at;
+        while (data.tree[last + 1]?.depth > data.tree[at].depth) last++;
+        tree.scrollTop = Math.max(0, Math.min(here.getBoundingClientRect().top - top, lines[last].getBoundingClientRect().bottom - top - tree.clientHeight));
+      }
+    } });
+  }
   function subscribe(set, fn) {
     if (typeof fn !== 'function') throw new TypeError('Expected callback');
     set.add(fn); return () => set.delete(fn);
