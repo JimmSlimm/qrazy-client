@@ -5,7 +5,7 @@
 #include "include/cef_parser.h"
 #include <SDL3/SDL.h>
 
-/* A .qdemo dropped on the client's window: the script that hands its bytes to the page, which opens it
+/* A .qdemo dropped on the client's window or double-clicked (demo_open.h): the script that hands its bytes to the page, which opens it
    like a picked file. Empty for anything else, an unreadable file or one over the size cap. */
 namespace DemoDrop {
 inline std::string Script(const char* path) {
@@ -24,6 +24,8 @@ inline std::string Script(const char* path) {
   if (!data) return {};
   const std::string base64 = CefBase64Encode(data, size).ToString();
   SDL_free(data);
-  return "window.qrazyOpenDemoFile&&window.qrazyOpenDemoFile(\"" + name + "\",\"" + base64 + "\")";
+  // The page defines the function late in its own start-up, so a file that arrives early waits up to a minute.
+  return "(function open(tries){if(window.qrazyOpenDemoFile)window.qrazyOpenDemoFile(\"" + name + "\",\"" + base64 +
+      "\");else if(tries)setTimeout(open,250,tries-1)})(240)";
 }
 }

@@ -1,6 +1,17 @@
 {
   "releases": [
     {
+      "version": "1.0.5",
+      "date": "2026-12-30",
+      "added": [
+        "Windows and Linux: Double-click a .qdemo file to open it in Qrazy while the game is running."
+      ],
+      "changed": [],
+      "fixed": [
+        "Linux: If the menu stays blank, the client restarts with other drawing settings until it shows, and remembers the one that works. If none work, it saves a report to your Downloads folder."
+      ]
+    },
+    {
       "version": "1.0.4",
       "date": "2026-12-29",
       "added": [

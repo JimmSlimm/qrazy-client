@@ -8,6 +8,7 @@
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #include "launcher_refresh.h"
 #include "client_destination.h"
+#include "demo_open.h"
 namespace {
 struct Lock {
   HANDLE handle=INVALID_HANDLE_VALUE;
@@ -84,14 +85,23 @@ static void PreferHighPerformanceGpu(const std::wstring& executable) {
 }
 
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR command,int) {
-  bool local=false;if(!QrazyDestination::ParseLaunch(command?command:L"",local))return 2;
   wchar_t name[32768];DWORD n=GetModuleFileNameW(nullptr,name,32768);if(!n||n>=32768)return 2;
-  auto root=std::filesystem::path(name).parent_path();Production::CleanEnvironment();
+  auto root=std::filesystem::path(name).parent_path();
+  // A double-clicked demo goes to the client that is already open. It never starts one.
+  if(const auto demo=DemoOpen::Argument(GetCommandLineW());!demo.empty()){
+    if(DemoOpen::Send(root.wstring(),demo))return 0;
+    Lock running;const bool closed=running.Open(root/L"install.lock");
+    MessageBoxW(nullptr,closed?L"Start Qrazy first, then open the demo again.":L"Qrazy is busy or still starting. Open the demo again in a moment.",L"Qrazy",MB_OK|MB_ICONINFORMATION|MB_SETFOREGROUND);
+    return 1;
+  }
+  bool local=false;if(!QrazyDestination::ParseLaunch(command?command:L"",local))return 2;
+  Production::CleanEnvironment();
   Lock installation;if(!installation.Open(root/L"install.lock"))return Failure(L"Qrazy is already running, or an update is in progress. Close it normally before trying again.");
   auto profile=root/QrazyDestination::Profile(local);std::error_code error;std::filesystem::create_directories(profile,error);if(error||!Production::NoLinks(profile))return Failure(L"The Qrazy profile folder is unavailable.");
   std::string output;
   {Lock host,worker;if(!host.Open(profile/L"host.lock")||!worker.Open(profile/L"desktop-worker.lock"))return Failure(L"Close the running Qrazy client before starting this copy.");
   }
+  DemoOpen::Register(root.wstring());
   auto runtime=root/L"runtime";auto exe=runtime/L"Qrazy.exe";
   if(!SandboxRead(runtime))return Failure(L"Qrazy could not prepare sandbox read access for its public runtime files.");
   PreferHighPerformanceGpu(std::filesystem::path(name).wstring());PreferHighPerformanceGpu(exe.wstring());

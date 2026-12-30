@@ -5,6 +5,7 @@
 // Everything is image copies and blits; there are no shaders or pipelines. Main thread only.
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
+#include "menu_fallback.h"
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #define VK_NO_PROTOTYPES
@@ -85,6 +86,17 @@ class MenuPresenter {
     vkCmdCopyBufferToImage(transfer_, staging_, p.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
     Move(transfer_, p, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT);
     return Submit(transfer_, transfer_fence_);
+  }
+
+  /* Reads the whole picture back and waits for it: a one-time check, never per frame. */
+  bool Flat(Slot slot) {
+    Picture& p = pictures_[slot];
+    const VkDeviceSize bytes = static_cast<VkDeviceSize>(p.width) * p.height * 4;
+    if (!Has(slot) || !Wait(transfer_fence_) || (bytes > staging_size_ && !GrowStaging(bytes)) || !Begin(transfer_)) return false;
+    VkBufferImageCopy copy{}; copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; copy.imageExtent = {static_cast<uint32_t>(p.width), static_cast<uint32_t>(p.height), 1};
+    vkCmdCopyImageToBuffer(transfer_, p.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging_, 1, &copy);
+    if (!Submit(transfer_, transfer_fence_) || !Wait(transfer_fence_)) return false;
+    return MenuFallback::Flat(static_cast<const uint32_t*>(staging_data_), static_cast<size_t>(bytes / 4));
   }
 
   /* Copies CEF's shared picture. Returns only after the GPU is done with it, because CEF reuses the buffer. */

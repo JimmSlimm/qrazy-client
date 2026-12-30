@@ -34,6 +34,7 @@
 #include "include/cef_download_handler.h"
 #include "../demo_download.h"
 #include "../demo_drop.h"
+#include "demo_open.h"
 #include "../freeze_log.h"
 #include "include/cef_dialog_handler.h"
 #ifdef NC_PRIVATE_ROOM
@@ -94,6 +95,10 @@ bool amd_mesa_renderer = false;
 /* NVIDIA cannot render into the linear DMA-BUFs CEF asks for in shared-texture OSR (chromiumembedded/cef#4237), so no frame
    ever arrives. There, take frames through memory (OnPaint) instead. Remove once the bundled CEF is fixed. */
 bool memory_paint = false;
+std::string menu_version; /* what the drawing method is remembered for */
+MenuFallback::State menu_method;
+bool always_copies = false;
+Uint64 picture_check_at = 0;
 QrazyWindows::ServerRetry server_retry;
 uint64_t connect_started=0;
 int render_rate = 0;
@@ -267,6 +272,9 @@ CefMouseEvent PageMouse(float x, float y) {
   CefMouseEvent mouse; const float s = PageScale(); mouse.x = static_cast<int>(x * s); mouse.y = static_cast<int>(y * s); return mouse;
 }
 
+/* AMD draws through Vulkan and the others through OpenGL; the fallback ladder tries the opposite. */
+const char* Angle() { return amd_mesa_renderer != (menu_method.stage == MenuFallback::OtherAngle) ? "vulkan" : "gl-egl"; }
+
 class App final : public CefApp, public CefRenderProcessHandler, public CefBrowserProcessHandler {
   struct Binding { CefRefPtr<CefV8Context> context; CefRefPtr<CefV8Value> dispatch; };
   std::map<int, Binding> bindings;
@@ -298,8 +306,14 @@ class App final : public CefApp, public CefRenderProcessHandler, public CefBrows
     // Select in the browser after SDL identifies the driver. GPU children must
     // retain the inherited selection rather than overwrite it with their default.
     if (process_type.empty()) {
-      line->AppendSwitchWithValue("use-angle", amd_mesa_renderer ? "vulkan" : "gl-egl");
-      line->AppendSwitch("disable-software-rasterizer");
+      if (menu_method.stage == MenuFallback::Software) {
+        line->AppendSwitchWithValue("use-angle", "swiftshader");
+        line->AppendSwitch("enable-unsafe-swiftshader");
+        line->AppendSwitch("ignore-gpu-blocklist");
+      } else {
+        line->AppendSwitchWithValue("use-angle", Angle());
+        line->AppendSwitch("disable-software-rasterizer");
+      }
       /* Level 3: a 32 MB V8 young generation makes minor-GC pauses rarer (the game allocates ~25 MB/s; the Windows native mode measured
          9-14 ms hitches at the heap drops). The browser copies js-flags to its renderers; it applies at startup. */
       if (pacing.active) line->AppendSwitchWithValue("js-flags", "--min-semi-space-size=32 --max-semi-space-size=32");
@@ -622,6 +636,7 @@ class Client final :
     // A completed navigation ends connection recovery. Leaving its timer active
     // interrupts an already connected game when the five-minute window expires.
     server_retry.Stop();
+    picture_check_at=SDL_GetTicks()+MenuFallback::CheckAfterLoadMs;
     SDL_SetWindowTitle(window,installed_title.c_str());
     SyncScale();
     if(browser){
@@ -825,7 +840,8 @@ class Client final :
         ? QrazyRender::BackgroundFps(pacing.background_fps,pacing.max_fps) : 0;
   }
   int MenuFrameRate() const {
-    const int normal=pacing.Target(render_rate), background=MenuBackgroundCap();
+    int normal=pacing.Target(render_rate); const int background=MenuBackgroundCap();
+    if(menu_method.stage==MenuFallback::Software)normal=std::min(normal,MenuFallback::SoftwareFps);
     return background ? std::min(normal,background) : normal;
   }
   void SetMenuFrameRate() {
@@ -904,7 +920,7 @@ class Client final :
   void RequestFrame() { /* VSync-off pacing only; request after input and presentation */
     if(!pacing.active)return;
     const int background=MenuBackgroundCap();
-    request_target=background ? MenuFrameRate() : AdaptiveTarget(pacing.Target(render_rate));
+    request_target=background||menu_method.stage==MenuFallback::Software ? MenuFrameRate() : AdaptiveTarget(pacing.Target(render_rate));
     pacing_clock.Configure(request_target);
     if(!browser||closing||!pacing_clock.Take())return;
     ++begin_count;
@@ -1154,6 +1170,35 @@ class Client final :
     ++skipped_paints;
     return true;
   }
+  /* The last resort: everything a developer needs in one file the player can drop into a chat. Sent nowhere. */
+  bool menu_dead = false, report_saved = false;
+  void WriteMenuReport() {
+    const char* downloads = SDL_GetUserFolder(SDL_FOLDER_DOWNLOADS);
+    const char* home = getenv("HOME");
+    const auto folder = downloads ? std::filesystem::path(downloads) : std::filesystem::path(home ? home : "/tmp") / "Downloads";
+    std::error_code ec; std::filesystem::create_directories(folder, ec);
+    std::string header = "Qrazy menu report\nclient " + menu_version + "\ngpu " + menu_presenter.DeviceName() + "\ndriver " + menu_presenter.DriverInfo() + "\n";
+    for (const char* name : {"XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE"}) { const char* value = getenv(name); header += std::string(name) + " " + (value ? value : "?") + "\n"; }
+    header += MenuFallback::Tail("/etc/os-release", 2000) + MenuFallback::Tail("/proc/version", 500);
+    report_saved = MenuFallback::WriteReport(folder / "qrazy-report.txt", header, prototype_profile);
+    std::fprintf(stderr, "QRAZY menu report saved=%d\n", report_saved);
+  }
+  /* Once per load, when the menu is up and visible: did a real picture arrive? If not, restart with the next way of drawing. */
+  void CheckMenuPicture() {
+    if (!picture_check_at || SDL_GetTicks() < picture_check_at) return;
+    if (closing || hidden_check || loading || recovering || !browser || MatchShown() ||
+        (SDL_GetWindowFlags(window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED))) return;
+    picture_check_at = 0;
+    if (menu_presenter.Has(MenuPresenter::kView) && !menu_presenter.Flat(MenuPresenter::kView)) {
+      menu_method.attempts = 0; MenuFallback::Save(prototype_profile, menu_version, menu_method); return;
+    }
+    const int failed = menu_method.stage, next = MenuFallback::Next(failed, always_copies);
+    std::fprintf(stderr, "QRAZY menu picture blank: method=%d next=%d\n", failed, next);
+    if (!MenuFallback::Save(prototype_profile, menu_version, {next, 0})) return; /* unremembered, it would restart forever */
+    if (next == MenuFallback::GiveUp) { WriteMenuReport(); menu_dead = true; card_dirty = true; card_key.clear(); return; }
+    MenuFallback::KeepLog(prototype_profile, failed, failed == MenuFallback::Shared);
+    close_action = "restart"; Release("restart"); closing = true;
+  }
   void Painted(PaintElementType type, bool ok, std::chrono::steady_clock::time_point begin) {
     if (type == PET_VIEW) page_stale = false;
     if (ok) { ++copies; dirty = true; }
@@ -1214,13 +1259,13 @@ class Client final :
   std::vector<uint32_t> card_pixels;
   std::string card_key;
   bool card_dirty = false;
-  MenuPresenter::Result DrawCard(const char* title, const char* action, bool confirmation) {
+  MenuPresenter::Result DrawCard(const char* title, const char* action, bool confirmation, bool buttons = true) {
     int w = 0, h = 0, lw = 0, lh = 0; SDL_GetWindowSizeInPixels(window, &w, &h); SDL_GetWindowSize(window, &lw, &lh);
     if (w <= 0 || h <= 0) return MenuPresenter::Result::Skipped;
     const std::string key = std::string(title) + '|' + action + '|' + (confirmation ? '1' : '0') + '|' + std::to_string(w) + 'x' + std::to_string(h) + card_update;
     if (key != card_key) {
       card_pixels.resize(static_cast<size_t>(w) * h);
-      RecoveryCard(card_pixels.data(), w, h, lw, lh, title, action, confirmation, card_update.c_str());
+      RecoveryCard(card_pixels.data(), w, h, buttons?lw:0, buttons?lh:0, title, action, confirmation, card_update.c_str());
       if (!menu_presenter.Upload(MenuPresenter::kCard, card_pixels.data(), w, h)) return MenuPresenter::Result::Failed;
       card_key = key; card_dirty = true;
     }
@@ -1516,13 +1561,19 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
 #endif
   std::fprintf(stderr, "QRAZY SDL=%s version=%d hidden=%d renderer=%s vsync=%d\n", SDL_GetCurrentVideoDriver(), SDL_GetVersion(), hidden_check, menu_presenter.DeviceName(), !pacing.active);
   amd_mesa_renderer = menu_presenter.AmdGpu();
-  memory_paint = menu_presenter.NvidiaDriver();
+  menu_version = version;
+  always_copies = menu_presenter.NvidiaDriver();
+  menu_method = MenuFallback::Begin(MenuFallback::Load(prototype_profile, menu_version), always_copies);
+  if (menu_method.stage != MenuFallback::Shared) MenuFallback::Save(prototype_profile, menu_version, menu_method);
+  memory_paint = always_copies || menu_method.stage != MenuFallback::Shared;
+  std::fprintf(stderr, "QRAZY menu-method=%d\n", menu_method.stage);
   std::fprintf(stderr, "QRAZY memory-paint=%d dma-buf-import=%d\n", memory_paint, menu_presenter.CanImport());
-  std::fprintf(stderr, "QRAZY graphics-candidate=gpu-sandbox-workaround-seq7 CEF-angle=%s GPU-sandbox=disabled renderer-sandbox=enabled software-rasterizer=disabled AMD-video-acceleration=%s AMD-ANGLE-async-cleanup=%s\n", amd_mesa_renderer ? "vulkan" : "gl-egl", amd_mesa_renderer ? "disabled" : "default", amd_mesa_renderer ? "disabled" : "default");
+  std::fprintf(stderr, "QRAZY graphics-candidate=gpu-sandbox-workaround-seq7 CEF-angle=%s GPU-sandbox=disabled renderer-sandbox=enabled software-rasterizer=disabled AMD-video-acceleration=%s AMD-ANGLE-async-cleanup=%s\n", menu_method.stage == MenuFallback::Software ? "swiftshader" : Angle(), amd_mesa_renderer ? "disabled" : "default", amd_mesa_renderer ? "disabled" : "default");
   CefSettings settings; settings.windowless_rendering_enabled = true; settings.no_sandbox = false; settings.command_line_args_disabled = true;
   CefString(&settings.root_cache_path) = prototype_profile.string();
   CefString(&settings.cache_path) = prototype_profile.string();
   CefString(&settings.log_file) = (prototype_profile/"chromium.log").string();
+  if (menu_method.stage != MenuFallback::Shared) settings.log_severity = LOGSEVERITY_INFO; /* for the report */
   // Keep session cookies transient; game/server owns remember-me policy.
   CefString(&settings.resources_dir_path) = executable.string(); CefString(&settings.locales_dir_path) = (executable/"locales").string();
   if (!CefInitialize(args, settings, app, nullptr)) return 6;
@@ -1550,8 +1601,20 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
     std::chrono::steady_clock::time_point pass_began{};
     double last_cef = 0, last_other = 0, report_pump_ms = 0;
     std::chrono::steady_clock::time_point report_at{};
+    const auto open_demo = [&](const char* path) {
+      if (!client->browser || !Trusted(client->browser->GetMainFrame()->GetURL())) return;
+      const std::string js = DemoDrop::Script(path);
+      if (!js.empty()) client->browser->GetMainFrame()->ExecuteJavaScript(js, "qrazy-demo-drop", 0);
+    };
+    DemoOpen::Inbox demo_inbox;
+    if (!hidden_check && !demo_inbox.Start(prototype_profile)) std::fprintf(stderr, "QRAZY demo files cannot be opened by double-click in this run\n");
     while (!closed) {
       ++passes;
+      if (demo_inbox.Ready() && !client->loading && !client->recovering && !closing) {
+        const auto demo = demo_inbox.Take();
+        DemoOpen::Raise(window, demo.second);
+        open_demo(demo.first.c_str());
+      }
       loop_at = SDL_GetTicks(); paints_this_pass = 0; copied_this_pass = dropped_this_pass = 0;
       const auto pump_begin=std::chrono::steady_clock::now();
 #ifdef QRAZY_NATIVE_VULKAN
@@ -1615,10 +1678,7 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
           client->browser->GetHost()->SetAudioMuted(focus_lost || client->recovering || client->loading || appReplayActive());
         }
         if (event.type == SDL_EVENT_DROP_FILE) {
-          if (client->browser && Trusted(client->browser->GetMainFrame()->GetURL())) {
-            const std::string js = DemoDrop::Script(event.drop.data);
-            if (!js.empty()) client->browser->GetMainFrame()->ExecuteJavaScript(js, "qrazy-demo-drop", 0);
-          }
+          open_demo(event.drop.data);
           continue;
         }
 #ifdef QRAZY_NATIVE_VULKAN
@@ -1724,6 +1784,7 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
           client->wheel_x-=static_cast<int>(client->wheel_x);client->wheel_y-=static_cast<int>(client->wheel_y);
         }
       }
+      client->CheckMenuPicture();
       client->SetMenuFrameRate();
       client->FlushMotion();
       if (closing && client->browser && !close_sent) { client->Release("close"); client->browser->GetHost()->CloseBrowser(true); close_sent=true; }
@@ -1749,6 +1810,8 @@ NOINLINE int RunBrowser(int argc, char** argv, const CefMainArgs& args, CefRefPt
         if (client->install_confirmation) shown = client->DrawCard("INSTALL VERIFIED UPDATE","QRAZY WILL CLOSE. REOPEN MANUALLY",true);
         else if (client->recovering && client->renderer_failed)
           shown = client->DrawCard("MENU DISCONNECTED","PRESS R TO RETRY OR REOPEN QRAZY",false);
+        else if (client->menu_dead && !native_card)
+          shown = client->DrawCard("MENU CANNOT BE DRAWN",client->report_saved?"SEND QRAZY-REPORT.TXT FROM DOWNLOADS":"THE REPORT COULD NOT BE SAVED",false,false);
         else if (native_card) {
           char status[160];auto now=SDL_GetTicks();
           if(server_retry.expired)std::snprintf(status,sizeof(status),"RETRIES STOPPED AFTER 5 MINUTES");

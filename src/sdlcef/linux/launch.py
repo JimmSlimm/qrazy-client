@@ -270,7 +270,31 @@ def run_logged(command, profile, **kwargs):
         raise ValueError('A browser subprocess failed. Keep this folder and report '+str(log))
     return code
 
+def open_demo(path, token, root=None):
+    """Hand a double-clicked demo to the client that is already open (demo_open.h). Never starts one."""
+    import socket
+    root=root or ROOT;running=False
+    for name in ('profile-sdlcef-linux','profile-sdlcef-linux-dev'):
+        try:fd=os.open(root/name/'host.lock',os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC)
+        except OSError:continue
+        try:
+            info=os.fstat(fd)
+            try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB);continue
+            except BlockingIOError:running=True
+        finally:os.close(fd)
+        with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as peer:
+            peer.settimeout(5)
+            try:
+                peer.connect(b'\0qrazy-demo-%d-%d-%d'%(os.getuid(),info.st_dev,info.st_ino))
+                peer.send(os.fsencode(os.path.abspath(path))+b'\0'+token.encode())
+                if peer.recv(2)==b'ok':return
+            except OSError:pass
+    raise ValueError('Qrazy is busy or still starting. Open the demo again in a moment.' if running else
+                     'Start Qrazy first, then open the demo again.')
+
 def main():
+    if len(sys.argv)==2 and sys.argv[1].lower().endswith('.qdemo'):
+        return open_demo(sys.argv[1],os.environ.get('XDG_ACTIVATION_TOKEN',''))
     if sys.argv[1:]:raise ValueError('Launch arguments refused')
     os.umask(0o077)
     controls()

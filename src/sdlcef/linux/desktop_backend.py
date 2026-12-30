@@ -252,6 +252,32 @@ class Assets:
             raise
     def abortWrite(self,token): self.transfer(token,'write'); self.dispose(token)
 
+DEMO_TYPE = 'application/x-qrazy-demo'
+
+def demo_file_type():
+    """Registers .qdemo for this user. The app entry (menu_entry) says which program opens it."""
+    import subprocess
+    data = pathlib.Path(os.environ.get('XDG_DATA_HOME') or pathlib.Path.home()/'.local/share')
+    target = data/'mime/packages/qrazy-demo.xml'
+    if target.is_symlink(): return
+    text = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">\n'
+        '  <mime-type type="' + DEMO_TYPE + '">\n    <comment>Qrazy demo</comment>\n'
+        '    <glob pattern="*.qdemo"/>\n  </mime-type>\n</mime-info>\n')
+    try: old = target.read_text()
+    except FileNotFoundError: old = None
+    commands = []
+    if text != old:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+    if text != old or not (data/'mime'/(DEMO_TYPE + '.xml')).is_file(): commands.append(['update-mime-database', str(data/'mime')])
+    try: known = DEMO_TYPE + '=' in (data/'applications/mimeinfo.cache').read_text()
+    except OSError: known = False
+    if not known: commands.append(['update-desktop-database', str(data/'applications')])
+    environment = {k: v for k, v in os.environ.items() if k not in ('LD_LIBRARY_PATH', 'LD_PRELOAD')}
+    for command in commands:
+        subprocess.run(command, env=environment, timeout=60, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
 def menu_entry(profile, show=None):
     """The .desktop file matching the window's app ID, which gives the window its icon.
 
@@ -273,7 +299,7 @@ def menu_entry(profile, show=None):
     quoted = str(root/'launch.py').replace('%', '%%')
     for character in ('\\', '"', '`', '$'): quoted = quoted.replace(character, '\\' + character)
     text = '\n'.join(['[Desktop Entry]', 'Type=Application', 'Name=Qrazy',
-        'Exec=/usr/bin/python3 "' + value(quoted) + '"',
+        'Exec=/usr/bin/python3 "' + value(quoted) + '" %f', 'MimeType=' + DEMO_TYPE + ';',
         'TryExec=' + value(root/'launch.sh'), 'Icon=' + value(icon),
         'StartupWMClass=qrazy-sdl-cef', 'Categories=Game;', 'Terminal=false',
         'NoDisplay=' + ('false' if show else 'true'), 'X-Qrazy-Managed=true', ''])
@@ -362,7 +388,13 @@ def serve(profile,update_fd=None):
     try: refresh_packaged_launcher(profile)
     except (OSError,ValueError,SyntaxError) as error:
         print('Qrazy launcher refresh failed: '+str(error),file=sys.stderr)
-    try: menu_entry(profile)
+    try:
+        if menu_entry(profile) is not None:
+            import threading
+            def register():
+                try: demo_file_type()
+                except Exception as error: print('Qrazy demo file type: '+str(error),file=sys.stderr)
+            threading.Thread(target=register,daemon=True).start()
     except (OSError, ValueError): pass  # The icon is optional; storage must still work.
     updates=None
     if update_fd is not None:

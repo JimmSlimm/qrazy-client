@@ -34,6 +34,7 @@
 #include "include/cef_download_handler.h"
 #include "../demo_download.h"
 #include "../demo_drop.h"
+#include "demo_open.h"
 #include "demo_saved.h"
 #include "file_list.h"
 #include "include/cef_dialog_handler.h"
@@ -1384,7 +1385,18 @@ int Run(HINSTANCE instance,void* sandbox) {
         }else{if(client->view.Ready()&&!client->view.Draw())client->fatal=closing=true;if(client->popup_visible&&client->popup_ready&&client->popup.Ready()&&client->popup_rect.width>0&&client->popup_rect.height>0){int w,h,pw,ph;SDL_GetWindowSize(window,&w,&h);SDL_GetWindowSizeInPixels(window,&pw,&ph);CefRect dip;client->GetViewRect(nullptr,dip);SDL_FRect rect{client->popup_rect.x*static_cast<float>(pw)/dip.width,client->popup_rect.y*static_cast<float>(ph)/dip.height,client->popup_rect.width*static_cast<float>(pw)/dip.width,client->popup_rect.height*static_cast<float>(ph)/dip.height};if(!client->popup.Draw(&rect))client->fatal=closing=true;}}
         if(!SDL_RenderPresent(renderer))client->fatal=closing=true;else ++client->presentation_count;
     };
+    const auto open_demo=[&](const char* path){
+      const std::string js=DemoDrop::Script(path);
+      if(!js.empty())client->Host([js](CefRefPtr<CefBrowserHost> host){auto frame=host->GetBrowser()->GetMainFrame();if(frame&&Trusted(frame->GetURL()))frame->ExecuteJavaScript(js,"qrazy-demo-drop",0);});
+    };
+    DemoOpen::Inbox demo_inbox;demo_inbox.Start(base.wstring());
     while(!closed&&(!result||client->browser)) {
+      if(demo_inbox.Ready()&&client->browser&&!client->loading&&!client->recovering&&!closing){
+        const std::string path=CefString(demo_inbox.Take()).ToString();
+        if(IsIconic(hwnd))SDL_RestoreWindow(window);
+        SetForegroundWindow(hwnd);
+        open_demo(path.c_str());
+      }
       if(!mt_loop)CefDoMessageLoopWork();
       client->PresentationTick();
       client->TickRetry();
@@ -1418,8 +1430,7 @@ int Run(HINSTANCE instance,void* sandbox) {
       SDL_Event e;auto move_batch=CefListValue::Create(); /* captured-mouse samples from this pass go out as one message */
       while(SDL_PollEvent(&e)) {
         if(e.type==SDL_EVENT_DROP_FILE){ /* native mode: the CEF child takes the drop itself; this is the windowless one */
-          const std::string js=DemoDrop::Script(e.drop.data);
-          if(!js.empty())client->Host([js](CefRefPtr<CefBrowserHost> host){auto frame=host->GetBrowser()->GetMainFrame();if(frame&&Trusted(frame->GetURL()))frame->ExecuteJavaScript(js,"qrazy-demo-drop",0);});
+          open_demo(e.drop.data);
           continue;
         }
         if(e.type==SDL_EVENT_WINDOW_DISPLAY_CHANGED||e.type==SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED||e.type==SDL_EVENT_DISPLAY_ADDED||e.type==SDL_EVENT_DISPLAY_REMOVED)update_display();

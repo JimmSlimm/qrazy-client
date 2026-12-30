@@ -311,6 +311,13 @@ Section "Uninstall"
     Delete "$DESKTOP\Qrazy.lnk"
   desktop_done:
   DeleteRegKey HKCU "${REGKEY}"
+  ; The .qdemo file type, registered by the launcher (demo_open.h).
+  DeleteRegKey HKCU "Software\Classes\Qrazy.Demo"
+  ReadRegStr $0 HKCU "Software\Classes\.qdemo" ""
+  StrCmp $0 "Qrazy.Demo" 0 demo_type_done
+    DeleteRegKey HKCU "Software\Classes\.qdemo"
+  demo_type_done:
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
   Delete "$InstallerHome\Uninstall.exe"
   RMDir "$InstallerHome"
   Goto uninstall_done
