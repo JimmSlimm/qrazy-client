@@ -86,6 +86,31 @@ static bool bindReplayCore(void* module, ReplayCore& out) {
 
 static void announceRecords(decltype(&core_capabilities) caps);
 
+#if !defined(NC_WINDOWS)
+// Every replay core loads into this one namespace. libstdc++ never unloads, so a namespace per replay leaves its system libraries behind
+// until glibc's static TLS runs out. The libc handle is kept for good: it holds the namespace while no replay is open.
+static void* openReplayModule(const char* path) {
+  static Lmid_t space = LM_ID_NEWLM;
+  if (space == LM_ID_NEWLM) {
+    void* anchor = dlmopen(LM_ID_NEWLM, "libc.so.6", RTLD_NOW | RTLD_LOCAL);
+    Lmid_t made;
+    if (!anchor || dlinfo(anchor, RTLD_DI_LMID, &made) != 0) {
+      const char* why = dlerror();
+      logf("replay: no library namespace for the game core (%s)", why ? why : "unknown error");
+      if (anchor) dlclose(anchor);
+      return nullptr;
+    }
+    space = made;
+  }
+  void* module = dlmopen(space, path, RTLD_NOW | RTLD_LOCAL);
+  if (!module) {
+    const char* why = dlerror();
+    logf("replay: the game core copy did not load (%s)", why ? why : "unknown error");
+  }
+  return module;
+}
+#endif
+
 ReplayCoreInstance::~ReplayCoreInstance() { close(); }
 
 bool ReplayCoreInstance::open() {
@@ -106,7 +131,7 @@ bool ReplayCoreInstance::open() {
   if (file < 0) return false;
   ::close(file);
   if (fs::copy_file(g_used, path, fs::copy_options::overwrite_existing, ec))
-    module_ = dlmopen(LM_ID_NEWLM, path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    module_ = openReplayModule(path.c_str());
   unlink(path.c_str());
 #endif
   std::string missing;

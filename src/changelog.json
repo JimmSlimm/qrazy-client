@@ -1,6 +1,16 @@
 {
   "releases": [
     {
+      "version": "1.0.6",
+      "date": "2026-12-31",
+      "added": [],
+      "changed": [],
+      "fixed": [
+        "Windows and Linux: /viewpos and other commands that copy text now also copy during a match.",
+        "Linux: Replays no longer stop opening after about ten have been watched in one session."
+      ]
+    },
+    {
       "version": "1.0.5",
       "date": "2026-12-30",
       "added": [

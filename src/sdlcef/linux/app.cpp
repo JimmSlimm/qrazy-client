@@ -1050,9 +1050,9 @@ class Client final :
     }
     else if(op=="clipboard-write") {
       auto text=data_payload?data_payload->GetString("text").ToString():std::string();
-      bool allowed=!hidden_check&&!captured&&!closing&&!recovering&&!loading&&PageFocused()&&text.size()<=1048576&&text.find('\0')==std::string::npos;
+      const bool allowed=DesktopPolicy::AllowClipboardWrite(closing,recovering,loading,SDL_GetKeyboardFocus()==window,hidden_check,text);
       result->SetBool("ok",allowed&&SDL_SetClipboardText(text.c_str()));
-      if(!result->GetBool("ok"))result->SetString("error","Clipboard unavailable; focus the menu and try again");
+      if(!result->GetBool("ok"))result->SetString("error","Clipboard unavailable; focus the game window and try again");
     } else if(op=="diagnostics") {
       auto d=Dict();d->SetString("client",installed_title);d->SetInt("sdlVersion",SDL_GetVersion());
       d->SetString("cefVersion",CEF_VERSION);

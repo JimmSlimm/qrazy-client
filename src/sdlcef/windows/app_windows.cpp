@@ -1146,7 +1146,7 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
       if(op=="fullscreen-toggle")result->SetBool("ok",SDL_SetWindowFullscreen(window,!(SDL_GetWindowFlags(window)&SDL_WINDOW_FULLSCREEN)));
       result->SetBool("fullscreen",!!(SDL_GetWindowFlags(window)&SDL_WINDOW_FULLSCREEN));
     }else if(op=="clipboard-write") {
-      std::string text=d?d->GetString("text"):CefString();result->SetBool("ok",menu&&text.size()<=1048576&&text.find('\0')==std::string::npos&&SDL_SetClipboardText(text.c_str()));
+      std::string text=d?d->GetString("text"):CefString();result->SetBool("ok",DesktopPolicy::AllowClipboardWrite(closing,recovering,loading,Focused(),false,text)&&SDL_SetClipboardText(text.c_str()));
     }else if(op=="status") {
       if(!d||d->GetType("phase")!=VTYPE_STRING||d->GetType("message")!=VTYPE_STRING)return true;
       std::string phase=d->GetString("phase"),stage=d->GetString("stage"),recovery=d->GetString("recovery");

@@ -1,10 +1,15 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <string>
 namespace DesktopPolicy {
 inline bool ShutdownReady(bool requested,bool completed){return requested&&completed;}
 inline bool AllowCloseAction(bool closing,bool recovery,bool loading,bool captured,bool focused,bool hidden){
   return !closing&&!recovery&&!loading&&!captured&&focused&&!hidden;
+}
+// The page copies text during a match too (/viewpos), so a captured mouse or a shown match does not refuse it; the window must have the keyboard focus.
+inline bool AllowClipboardWrite(bool closing,bool recovery,bool loading,bool window_focused,bool hidden,const std::string& text){
+  return !closing&&!recovery&&!loading&&window_focused&&!hidden&&text.size()<=1048576&&text.find('\0')==std::string::npos;
 }
 struct RecoveryState {
   bool recovering=false,loading=true;
