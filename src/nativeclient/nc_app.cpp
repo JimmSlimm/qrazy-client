@@ -1725,6 +1725,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       viewService();
       parkView();
       if (networkMatch) netService(true); else nc::appHub().service();
+      drainAudio();   // every pass: the mute sent when the replay opened must reach the match's own mixer, or its loops play on behind the replay
       applyPageHud();
       if (sharedMatch) {
         qc_ses_hud(&sessionHud);
@@ -1767,7 +1768,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       replay->setPixelDensity(platDensity(hwnd));
 #endif
       paceFrame(replayReady);
-      if (!renderDue(backgroundFps())) { drainAudio(); nc::sleepMs(1); continue; }
+      if (!renderDue(backgroundFps())) { nc::sleepMs(1); continue; }
       if (g_quit) break;
       NC_CK(vkWaitForFences(c.dev, 1, &fence, VK_TRUE, UINT64_MAX));
       replay->refreshPicmip();

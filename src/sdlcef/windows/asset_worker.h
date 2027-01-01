@@ -234,6 +234,34 @@ class Assets {
     src->file.Close();
     if(hash.Finish()==src->expected)PublishMap(t,name,d);
   }
+  // Only these files can ever be deleted for the page: maps players requested, never another map or a player's own.
+  static bool RequestedMap(const std::string& name){
+    if(name.size()!=24||name.rfind("req-",0)!=0||name.substr(20)!=".pk3")return false;
+    return name.find_first_not_of("0123456789abcdef",4)==20;
+  }
+  std::vector<std::string> RequestedMaps()const{
+    std::vector<std::string> names;std::error_code ec;
+    for(std::filesystem::directory_iterator it(directory_,ec),end;!ec&&it!=end&&names.size()<1000;it.increment(ec)){
+      const auto wide=it->path().filename().wstring();if(wide.size()!=24)continue;
+      std::string name;for(wchar_t c:wide)name+=c<128?static_cast<char>(c):'?';
+      if(RequestedMap(name))names.push_back(name);
+    }
+    return names;
+  }
+  int RemoveRequestedMaps(const std::vector<std::string>& names){
+    std::vector<std::string> removed;
+    for(const auto& name:names){const auto path=directory_/name;if(NoReparse(path)&&DeleteFileW(path.c_str()))removed.push_back(name);}   // (one in use stays until the next start)
+    if(removed.empty())return 0;
+    // Their index entries go too (one left behind only says the map is not stored).
+    std::vector<std::filesystem::path> stale;std::error_code ec;
+    for(std::filesystem::directory_iterator it(directory_,ec),end;!ec&&it!=end;it.increment(ec)){
+      std::error_code fec;if(it->path().extension()!=".asset"||!NoReparse(it->path())||std::filesystem::file_size(it->path(),fec)!=AssetHeader||fec)continue;
+      auto d=QrazyNativeMatch::NativeAssetHeader(it->path());if(!d||d->GetString("kind")!="map")continue;
+      const std::string leaf=d->GetString("pk3");if(std::find(removed.begin(),removed.end(),leaf)!=removed.end())stale.push_back(it->path());
+    }
+    for(const auto& path:stale)DeleteFileW(path.c_str());
+    return static_cast<int>(removed.size());
+  }
   bool Idle()const{return transfers_.empty();}
   const std::filesystem::path& Directory()const{return directory_;}
   bool Initialize(const std::filesystem::path& profile){directory_=profile/"desktop-assets";std::error_code error;if(!NoReparse(directory_))return false;std::filesystem::create_directories(directory_,error);return !error&&NoReparse(directory_);}
@@ -255,6 +283,17 @@ class Assets {
         results->SetBool(i,!!entry);
       }
       auto value=CefValue::Create();value->SetList(results);return Success(value);
+    }
+    if(op=="listRequestedMaps") {
+      auto list=CefListValue::Create();size_t n=0;for(const auto& name:RequestedMaps())list->SetString(n++,name);
+      auto value=CefValue::Create();value->SetList(list);return Success(value);
+    }
+    if(op=="removeRequestedMaps") {
+      auto list=args->GetSize()==1&&args->GetType(0)==VTYPE_LIST?args->GetList(0):nullptr;
+      if(!list||!list->GetSize()||list->GetSize()>1000)return Error("Invalid map list");
+      std::vector<std::string> names;
+      for(size_t i=0;i<list->GetSize();++i){std::string name=list->GetType(i)==VTYPE_STRING?list->GetString(i).ToString():std::string();if(!RequestedMap(name))return Error("Invalid map list");names.push_back(name);}
+      auto value=CefValue::Create();value->SetInt(RemoveRequestedMaps(names));return Success(value);
     }
     if(op=="has"||op=="openRead") {
       if(args->GetSize()!=2||args->GetType(0)!=VTYPE_STRING||args->GetType(1)!=VTYPE_STRING)return Error("Invalid asset key");

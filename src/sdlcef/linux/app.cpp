@@ -992,7 +992,7 @@ class Client final :
         result->SetBool("ok",false);result->SetString("error","This action requires a focused menu");Reply(id,result);return true;
       }
       if(op=="assets") {
-        static const std::map<std::string,size_t> operations={{"has",2},{"hasMaps",1},{"openRead",2},{"readChunk",1},{"readBinary",1},{"closeRead",1},{"beginWrite",1},{"writeChunk",2},{"finishWrite",1},{"abortWrite",1}};
+        static const std::map<std::string,size_t> operations={{"has",2},{"hasMaps",1},{"openRead",2},{"readChunk",1},{"readBinary",1},{"closeRead",1},{"beginWrite",1},{"writeChunk",2},{"finishWrite",1},{"abortWrite",1},{"listRequestedMaps",0},{"removeRequestedMaps",1}};
         if(!data_payload||data_payload->GetType("op")!=VTYPE_STRING||data_payload->GetType("args")!=VTYPE_LIST)return true;
         auto operation=data_payload->GetString("op").ToString();auto list=data_payload->GetList("args");auto it=operations.find(operation);
         if(it==operations.end()||list->GetSize()!=it->second)return true;

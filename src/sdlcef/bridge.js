@@ -321,7 +321,10 @@
     beginWrite: descriptor => assetCall('beginWrite',[descriptor]),
     writeChunk: (token,bytes) => assetCall('writeChunk',[token,encodeBytes(bytes)]),
     finishWrite: token => assetCall('finishWrite',[token]),
-    abortWrite: token => assetCall('abortWrite',[token])
+    abortWrite: token => assetCall('abortWrite',[token]),
+    // The stored pk3 files of maps players requested (req-<id>.pk3): the page decides which are out of date.
+    listRequestedMaps: () => assetCall('listRequestedMaps',[]),
+    removeRequestedMaps: names => assetCall('removeRequestedMaps',[names])
   };
   async function reportStatus(value) {
     if (!value || !['loading','ready','warning','error'].includes(value.phase) || !['server','map','assets','graphics','game'].includes(value.stage||'game') || !['none','reload'].includes(value.recovery||'none') || value.recovery==='reload'&&value.phase!=='error') throw new TypeError('Invalid game status');

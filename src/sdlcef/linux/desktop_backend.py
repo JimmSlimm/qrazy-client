@@ -53,6 +53,9 @@ def map_leaf(key):
 def valid_leaf(name):
     return isinstance(name,str) and 4<len(name.encode())<=240 and name.lower().endswith('.pk3') and not re.search(r'[\x00-\x1f\x7f/\\:"<>|?*]',name)
 
+# Only these files can ever be deleted for the page: maps players requested, never another map or a player's own.
+def requested_map(name): return isinstance(name,str) and bool(re.fullmatch(r'req-[a-f0-9]{16}\.pk3',name))
+
 def asset_header(f):
     header=read_all(f,HEADER)
     length=struct.unpack('<I',header[4:8])[0]
@@ -251,6 +254,23 @@ class Assets:
             if token in self.transfers: self.dispose(token)
             raise
     def abortWrite(self,token): self.transfer(token,'write'); self.dispose(token)
+    def listRequestedMaps(self): return sorted(p.name for p in self.directory.glob('req-*.pk3') if requested_map(p.name))[:1000]
+    def removeRequestedMaps(self, names):
+        if not isinstance(names,list) or not 1 <= len(names) <= 1000 or not all(requested_map(n) for n in names): raise ValueError('Invalid map list')
+        removed=set()
+        for name in names:
+            path=self.directory/name
+            try:
+                if stat.S_ISREG(path.lstat().st_mode): path.unlink(); removed.add(name)
+            except OSError: continue
+        # Their index entries go too (one left behind only says the map is not stored).
+        for index in self.directory.glob('*.asset') if removed else ():
+            try:
+                if index.lstat().st_size!=HEADER: continue
+                with open_file(index,os.O_RDONLY) as f: data=asset_header(f)
+                if data.get('kind')=='map' and data.get('pk3') in removed: index.unlink()
+            except (OSError,ValueError): continue
+        return len(removed)
 
 DEMO_TYPE = 'application/x-qrazy-demo'
 
@@ -384,7 +404,7 @@ def serve(profile,update_fd=None):
     import fcntl
     lock=open_file(safe_directory(profile)/'desktop-worker.lock',os.O_RDWR|os.O_CREAT)
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    operations={'has':2,'hasMaps':1,'openRead':2,'readChunk':1,'closeRead':1,'beginWrite':1,'writeChunk':2,'finishWrite':1,'abortWrite':1}
+    operations={'has':2,'hasMaps':1,'openRead':2,'readChunk':1,'closeRead':1,'beginWrite':1,'writeChunk':2,'finishWrite':1,'abortWrite':1,'listRequestedMaps':0,'removeRequestedMaps':1}
     try: refresh_packaged_launcher(profile)
     except (OSError,ValueError,SyntaxError) as error:
         print('Qrazy launcher refresh failed: '+str(error),file=sys.stderr)

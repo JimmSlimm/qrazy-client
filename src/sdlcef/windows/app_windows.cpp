@@ -1042,7 +1042,7 @@ class Client final : public DesktopPolicy::RecoveryState,public CefClient,public
       auto event=Dict();event->SetString("type","render-settings");event->SetDictionary("vsync",render_preferences.VSyncState());event->SetDictionary("maxFps",render_preferences.MaxFpsState());Send(event);return true;
     }
     if(op=="assets") {
-      static const std::map<std::string,size_t> operations={{"has",2},{"hasMaps",1},{"openRead",2},{"readChunk",1},{"readBinary",1},{"closeRead",1},{"beginWrite",1},{"writeChunk",2},{"finishWrite",1},{"abortWrite",1}};
+      static const std::map<std::string,size_t> operations={{"has",2},{"hasMaps",1},{"openRead",2},{"readChunk",1},{"readBinary",1},{"closeRead",1},{"beginWrite",1},{"writeChunk",2},{"finishWrite",1},{"abortWrite",1},{"listRequestedMaps",0},{"removeRequestedMaps",1}};
       if(!d||d->GetType("op")!=VTYPE_STRING||d->GetType("args")!=VTYPE_LIST)return true;
       std::string operation=d->GetString("op");auto list=d->GetList("args");auto it=operations.find(operation);
       if(it==operations.end()||list->GetSize()!=it->second)return true;

@@ -1,6 +1,17 @@
 {
   "releases": [
     {
+      "version": "1.0.7",
+      "date": "2027-01-01",
+      "added": [],
+      "changed": [
+        "Windows and Linux: Old versions of maps that players requested are deleted from your computer when the game starts. Your own maps are never touched."
+      ],
+      "fixed": [
+        "Windows and Linux: The sounds of the match no longer keep playing behind a demo opened while spectating."
+      ]
+    },
+    {
       "version": "1.0.6",
       "date": "2026-12-31",
       "added": [],
