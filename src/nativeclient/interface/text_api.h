@@ -214,7 +214,7 @@ uint32_t text_hud_el_rects(uint32_t element, float* out, uint32_t max_runs);
 /* WHERE A HUD ELEMENT WAS DRAWN (additive, interface 11): the box of an element in the list built since the last text_hud_begin, for the HUD editor's drag / resize / snap / hit boxes (the editor does not measure page elements;
    the engine knows what it drew). id: a HUD_EL_* element (the union of its row slots' boxes), or one of the HUD_BOX_* below (the producers' own elements). out: 4 floats {x, y, width, height} in the frame's layout pixels.
    Returns 1 when the element was drawn in that list, else 0 (hidden, nothing to show, not part of the frame). Elements the editor draws dimmed (hidden in the layout) have boxes too. A list that draws an element twice keeps the last. */
-enum { HUD_BOX_TIMER = 32, HUD_BOX_SPEED = 33, HUD_BOX_VITALS = 34, HUD_BOX_WEAPONS = 35, HUD_BOX_POWERUPS = 36, HUD_BOX_FPS = 37, HUD_BOX_CROSSHAIR = 38, HUD_BOX_MINIMAP = 39, HUD_BOX_QL_SPEEDO = 40, HUD_BOX_CLIPPY = 41, HUD_BOX_REPLAY = 42 };
+enum { HUD_BOX_TIMER = 32, HUD_BOX_SPEED = 33, HUD_BOX_VITALS = 34, HUD_BOX_WEAPONS = 35, HUD_BOX_POWERUPS = 36, HUD_BOX_FPS = 37, HUD_BOX_CROSSHAIR = 38, HUD_BOX_MINIMAP = 39, HUD_BOX_QL_SPEEDO = 40, HUD_BOX_CLIPPY = 41, HUD_BOX_REPLAY = 42, HUD_BOX_COMPASS = 44 };   /* (43 is free; 41 and 42 have no oled bit: those are CGaz and chat) */
 uint32_t text_hud_box(uint32_t id, float* out);
 
 /* ENTRY ANIMATION of the pickup message (HUD_EL_PICKUP), start speed (HUD_EL_START_SPEED) and checkpoint split (HUD_EL_CP_SPLIT) (additive, interface 11): the recipe flags' bits 28-29 (TEXT_ANIM_SHIFT) pick it: 0 none, 1 pop
@@ -282,7 +282,10 @@ uint32_t text_hud_clippy(uint32_t fb_width, uint32_t fb_height, double shown_ms,
 /* The REPLAY BAR (additive, interface 14): the clickable control bar of every replay, the same in the browser and the native client. Call once per frame while a replay shows, between text_hud_begin and text_hud_finish:
    t / duration in seconds, flags = TEXT_REPLAY_F_*, speed = the clock's factor, info = UTF-8 text shown in the free part of the bar's first row (one line, no height of its own) (kept by the engine: pass 0 while unchanged). The host's page owns the clock; the bar only shows it.
    Its box is text_hud_box(HUD_BOX_REPLAY). Returns 1 = a glyph was over budget.
-   text_hud_replay_hit: what is at (x, y) of the last drawn bar (same pixels as fb_width / fb_height): TEXT_REPLAY_* or -1 (a hidden button is never hit); on the timeline *fraction = 0..1. */
+   text_hud_replay_hit: what is at (x, y) of the last drawn bar (same pixels as fb_width / fb_height): TEXT_REPLAY_* or -1 (a hidden button is never hit); on the timeline *fraction = 0..1.
+   text_hud_replay_pointer: THE rule of what the pointer does in a replay, for every host (a native client gets it through CR_POINTER / CR_UI_ACTION and never calls this). kind = CR_POINTER_* (0 down, 1 move, 2 up, 4 leave) of the
+   left button, at (x, y) as above, time_ms on any steady clock. Returns the control to work now (TEXT_REPLAY_*, for the timeline out->fraction), TEXT_REPLAY_NONE = the bar's, nothing to do, or TEXT_REPLAY_NOT_BAR = not the bar's.
+   A press beside the controls is Play, unless flags say that something else takes it (an open chat box or console, a free camera). A drag of the timeline seeks at most every 34 ms, or with every move where a seek costs nothing. */
 /* THE ROUTE VIEWER'S LEGEND (additive). The core writes the block (qc_route_legend); per frame copy it (sizeof TextRouteLegend) to text_hud_route_addr() and call text_hud_route inside the list.
    text_hud_route_hit: TEXT_ROUTE_* of a control at (x, y) of the last draw, TEXT_ROUTE_PANEL on the panel itself, -1 outside. text_hud_route_drag: drags the panel by its background (phase 0 down, 1 move, 2 up; 1 = taken); the engine keeps the position. */
 enum { TEXT_ROUTE_PANEL = -2, TEXT_ROUTE_MODE = 0, TEXT_ROUTE_FULL = 1, TEXT_ROUTE_WALLS = 2, TEXT_ROUTE_TOP = 3, TEXT_ROUTE_SPEEDS = 4, TEXT_ROUTE_NAMES = 5, TEXT_ROUTE_FOLLOW = 16 };
@@ -295,10 +298,14 @@ uint32_t text_hud_route(uint32_t fb_width, uint32_t fb_height);
 int32_t text_hud_route_hit(double x, double y);
 int32_t text_hud_route_drag(int32_t phase, double x, double y);
 
-enum { TEXT_REPLAY_PLAY = 0, TEXT_REPLAY_SLOWER = 1, TEXT_REPLAY_FASTER = 2, TEXT_REPLAY_EXIT = 3, TEXT_REPLAY_TIMELINE = 4, TEXT_REPLAY_SPEED = 5, TEXT_REPLAY_KEYS = 6, TEXT_REPLAY_COPY = 7, TEXT_REPLAY_TRACK = 8 };
-enum { TEXT_REPLAY_F_PLAYING = 1, TEXT_REPLAY_F_KEYS = 2, TEXT_REPLAY_F_KEYS_ON = 4, TEXT_REPLAY_F_COPY = 8, TEXT_REPLAY_F_TRACK = 16, TEXT_REPLAY_F_TRACK_RECORDED = 32, TEXT_REPLAY_F_TRACK_SIM = 64, TEXT_REPLAY_F_LOADING = 128 };
+enum { TEXT_REPLAY_PLAY = 0, TEXT_REPLAY_SLOWER = 1, TEXT_REPLAY_FASTER = 2, TEXT_REPLAY_EXIT = 3, TEXT_REPLAY_TIMELINE = 4, TEXT_REPLAY_SPEED = 5, TEXT_REPLAY_KEYS = 6, TEXT_REPLAY_COPY = 7, TEXT_REPLAY_TRACK = 8, TEXT_REPLAY_DOWNLOAD = 9 };
+enum { TEXT_REPLAY_F_PLAYING = 1, TEXT_REPLAY_F_KEYS = 2, TEXT_REPLAY_F_KEYS_ON = 4, TEXT_REPLAY_F_COPY = 8, TEXT_REPLAY_F_TRACK = 16, TEXT_REPLAY_F_TRACK_RECORDED = 32, TEXT_REPLAY_F_TRACK_SIM = 64, TEXT_REPLAY_F_LOADING = 128, TEXT_REPLAY_F_DOWNLOAD = 256 };
 uint32_t text_hud_replay_bar(uint32_t fb_width, uint32_t fb_height, double t, double duration, uint32_t flags, double speed, const uint8_t* info, uint32_t info_len);
 int32_t text_hud_replay_hit(double x, double y, double* fraction);
+enum { TEXT_REPLAY_NONE = -1, TEXT_REPLAY_NOT_BAR = -2 };
+enum { TEXT_REPLAY_P_TAKEN = 1, TEXT_REPLAY_P_EVERY_MOVE = 2 };
+typedef struct TextReplayPointer { double fraction; uint32_t hand, dragging; } TextReplayPointer;   /* hand: show the hand pointer */
+int32_t text_hud_replay_pointer(uint32_t kind, double x, double y, double time_ms, uint32_t flags, TextReplayPointer* out);
 /* The strip at the bottom of the screen that is the bar's own (additive): while a replay shows, the host renders the 3D view into fb_width x (fb_height - strip) at the top, lays the HUD out for that height
    (text_hud_begin keeps the full fb_height) and passes the full size to text_hud_replay_bar, which fills the strip. */
 uint32_t text_hud_replay_strip(uint32_t fb_width, uint32_t fb_height);

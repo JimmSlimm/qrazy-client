@@ -196,7 +196,7 @@ bool bindCoreTable(void* library, std::string& missing, bool bind) {
     "qc_rp_reproduces",
     "qc_rp_shots",
     "qc_rp_step",
-    "text_hud_replay_hit",
+    "text_hud_replay_pointer",
     "text_hud_replay_strip",
   };
   void* found[sizeof splitNames / sizeof *splitNames];

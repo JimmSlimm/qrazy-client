@@ -36,13 +36,13 @@ public:
   void prepareWorld(VkRenderPass scenePass, VkSampleCountFlagBits samples);
   void refreshPicmip();
   void setPixelDensity(float density);
-  int hit(double x, double y, double& fraction) const;   // framebuffer pixels
   int prepare();
   void close();
   void setBackground(bool background);   // unfocused: muted when the setting says so
   void log(const J& message);   // the page's log view operations, as the match's "log" field
   ReplaySession& session() { return replay_; }
-  void pointer(int kind, double x, double y) { hud_.pointer(kind, 0, x, y, 0, 0); }   // CR_POINTER_*, framebuffer pixels: the core's HUD says what it hit
+  void pointer(int kind, int button, double x, double y, unsigned mods, double wheel) { hud_.pointer(kind, button, x, y, mods, wheel); }   // as Hud::pointer: the core says what it means
+  bool pointerOver() const { return hud_.over(); }
 
 private:
   ReplaySession replay_;

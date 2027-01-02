@@ -36,7 +36,7 @@ struct ReplayCore {
   decltype(&qc_rp_fx_commands) fx_commands = nullptr;
   decltype(&qc_rp_shots) shots = nullptr;
   decltype(&qc_rp_end) end = nullptr;
-  decltype(&text_hud_replay_hit) hit = nullptr;
+  decltype(&text_hud_replay_pointer) pointer = nullptr;   // never called: a core without it does not answer the pointer in a replay (CR_POINTER), so this client does not load it
   decltype(&text_hud_replay_strip) strip = nullptr;
 };
 struct ReplaySetup {

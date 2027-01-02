@@ -216,9 +216,7 @@ int rc_relief_v1(int op, uint8_t* pixels, int len, int width, int height);
    Returns the rc_variant_ptr record length, zero for no matches, negative for unsupported.
    1 + recipe ID derives in place like rc_relief_v1(2), a/b = width/height. Worker-local usage[2]
    starts at {0,0} per generation and counts accepted textures and base bytes.
-   Medium and higher: 6 fills one emission stage mask per material and returns the number of sources.
-   7 builds the mask program for material a at rc_variant_ptr. 8/9 copy horizontal/vertical
-   filter GLSL into data[len] and return the byte length. Negative means unsupported.
+   6-9 were bloom (removed): unsupported.
    High: 13 is like 1 with a material probe (US_STAGE_DATA arg 1) and a shared shadow block.
    14 adds current-view color and depth samplers (US_DIFFUSE args 2,3) to 13.
    15 fills data[len=material count] with allowed opaque reflection sources.

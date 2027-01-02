@@ -7,6 +7,7 @@
 #include "include/cef_task.h"
 #include "include/cef_download_handler.h"
 #include <SDL3/SDL.h>
+#include "file_access.h"
 
 namespace DemoDownload {
 inline bool TrustedBlob(const std::string& url,const std::string& origin) {
@@ -14,10 +15,7 @@ inline bool TrustedBlob(const std::string& url,const std::string& origin) {
   return url.size()>prefix.size() && url.compare(0,prefix.size(),prefix)==0;
 }
 inline bool ExportName(const std::string& name) {
-  const auto dot=name.rfind('.');
-  const auto extension=dot==std::string::npos?std::string():name.substr(dot);
-  return dot!=std::string::npos && dot>0 && name.size()<=128 && (extension==".qdemo" || extension==".cfg" || extension==".json") &&
-    name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")==std::string::npos;
+  return !FileAccess::SaveType(name).empty();
 }
 inline std::atomic<bool> active{false};
 inline void (*log)(const char*)=nullptr;  /* save-step diagnostics; unset = silent */
@@ -73,7 +71,7 @@ inline void Save(SDL_Window* window,const std::string& name,CefRefPtr<CefBeforeD
   if(active.exchange(true)){Note("refused, another save dialog is open");return;}
   auto task=new CefRefPtr<SaveTask>(new SaveTask(callback));
   (*task)->extension=name.substr(name.rfind('.'));
-  static const SDL_DialogFileFilter filter{"Qrazy exports","qdemo;cfg;json"};
+  static const SDL_DialogFileFilter filter{"Qrazy exports","qdemo;cfg;json;txt;png"};
   beat=SDL_GetTicks();Note("dialog requested");Watch(++serial);
   SDL_ShowSaveFileDialog(Chosen,task,window,&filter,1,name.c_str());
   Note("dialog call returned to the client");

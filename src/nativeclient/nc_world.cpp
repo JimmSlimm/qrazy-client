@@ -275,7 +275,7 @@ static ScObjectIn objectIn(uint32_t what, int handle = -1);
 static int objectCall(World::Impl& w, ScObjectIn& in, ScObject* out = nullptr);
 static void placeObject(World::Impl& w, int handle, const double pos[3], double yaw, bool visible, double haloY);
 static void warmObjects(World::Impl& w, bool replay);
-static int gunCall(World::Impl& w, ScObjectIn& in);
+static int gunCall(World::Impl& w, ScObjectIn& in, ScObject* answer = nullptr);
 static bool coreGunFires(const World::Impl& w, int handle);
 static void playClips(World::Impl& w, int handle, int action, double dt = 0, bool attacking = false);
 static uint64_t addressOf(const void* p) { return (uint64_t)(uintptr_t)p; }
@@ -610,10 +610,6 @@ void World::fxSetMarkTime(double seconds) { ResourceScope own(&m->owned); ScObje
 void World::updateShadows(const QcShadow* shadows, int count) { ScObjectIn in = objectIn(SC_OBJ_SHADOWS); in.a[0] = addressOf(shadows); in.n[0] = (uint32_t)std::clamp(count, 0, int(SHADOWS)); objectCall(*m, in); }
 
 int World::addAvatarBody(const float rgb[3], int uniqueId) { ResourceScope own(&m->owned); ScObjectIn in = objectIn(SC_OBJ_BODY); in.i[0] = uniqueId; for (int k = 0; k < 3; ++k) in.d[k] = rgb[k]; return objectCall(*m, in); }
-bool World::addCharacter(const std::string& id, const std::vector<uint8_t>& file, const std::vector<uint8_t>& skin, int w, int h) { ResourceScope own(&m->owned);
-  ScObjectIn in = objectIn(SC_OBJ_CHARACTER); in.i[0] = w; in.i[1] = h; in.a[0] = addressOf(file.data()); in.n[0] = (uint32_t)file.size(); in.a[1] = addressOf(id.data()); in.n[1] = (uint32_t)id.size(); in.a[2] = addressOf(skin.data()); in.n[2] = (uint32_t)skin.size();
-  return objectCall(*m, in) > 0;
-}
 int World::addAvatarGun(int weapon, int uniqueId) { ResourceScope own(&m->owned); ScObjectIn in = objectIn(SC_OBJ_PEER_GUN); in.i[0] = weapon; in.i[1] = uniqueId; return objectCall(*m, in); }
 int World::addAvatarAccessory(const float rgb[3], int uniqueId) { ResourceScope own(&m->owned); ScObjectIn in = objectIn(SC_OBJ_ACCESSORY); in.i[0] = uniqueId; for (int k = 0; k < 3; ++k) in.d[k] = rgb[k]; return objectCall(*m, in); }
 int World::addPlate(const uint8_t* rgba, int tw, int th) { ResourceScope own(&m->owned);
@@ -629,12 +625,14 @@ int World::addRaceFlag() { ResourceScope own(&m->owned); ScObjectIn in = objectI
 void World::setRaceFlag(int handle, const double pos[3], int kind, bool taken, bool expected, double markerScale) { ResourceScope own(&m->owned);
   ScObjectIn in = objectIn(SC_OBJ_SET_FLAG, handle); in.i[0] = kind; in.i[1] = expected; put3(in.d, pos); in.d[3] = markerScale; objectCall(*m, in);
 }
-int World::addViewWeaponGlb(const std::vector<uint8_t>& glb, double scale) { ResourceScope own(&m->owned);
-  ScObjectIn in = objectIn(SC_OBJ_GUN_CUSTOM); in.d[0] = scale; in.a[0] = addressOf(glb.data()); in.n[0] = (uint32_t)glb.size(); return gunCall(*m, in);
-}
-
-int World::addObjectGlb(const std::vector<uint8_t>& glb, double size, uint32_t glow) { ResourceScope own(&m->owned);
-  ScObjectIn in = objectIn(SC_OBJ_PICKUP_FILE); in.i[0] = (int32_t)glow; in.d[0] = size; in.a[0] = addressOf(glb.data()); in.n[0] = (uint32_t)glb.size(); return objectCall(*m, in);
+World::Given World::give(const PageObject& object, const double feet[3], double yaw) { ResourceScope own(&m->owned);
+  std::vector<ScFile> files; for (const auto& f : object.files) files.push_back({addressOf(f.bytes.data()), (uint32_t)f.bytes.size(), f.w, f.h, 0});
+  ScObjectIn in = objectIn(SC_OBJ_GIVEN); in.i[0] = object.type; in.i[1] = (int32_t)std::min(object.numbers.size(), PageObject::NUMBERS); for (int k = 0; k < in.i[1]; ++k) in.d[k] = object.numbers[k];
+  in.a[0] = addressOf(files.data()); in.n[0] = (uint32_t)files.size(); in.a[1] = addressOf(object.text.data()); in.n[1] = (uint32_t)object.text.size(); put3(in.d + 8, feet); in.d[11] = yaw;
+  ScObject out; Given given; given.handle = gunCall(*m, in, &out);
+  if (given.handle == SC_OBJ_NEEDS_IMAGE) { given.image = (int)out.value[0]; given.at = out.value[1]; given.bytes = out.value[2]; }
+  else if (given.handle >= 0 && (out.flags & SC_OBJ_HOLD)) { given.weapon = (int)out.value[0]; given.own = out.value[1] == 0; }
+  return given;
 }
 
 int World::addViewWeaponFile(const std::string& glbRel, int fitKind) { ResourceScope own(&m->owned);

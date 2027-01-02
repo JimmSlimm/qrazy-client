@@ -284,7 +284,7 @@ int qc_sim_item_count(void);
 int qc_sim_item(int index, QcItem* out);   // item spot `index` (the id the sim's item-visibility events carry); 0 = no such spot
 int qc_sim_item_visible(int index);   // local sim visibility now: 1 visible, 0 hidden or invalid index
 // The loaded map's item spots as a load with this physics (vql) / weapon set (strafe) / hook mode would have them: for drawing a watched player's floor items. Reads only; the live sim is not touched.
-// takenEntities: the entity indices of the watched player's "world" message ("it"[k][0]); takenCount < 0: no world message yet. visible 0: listed there, or an item with a targetname (not present until brought in).
+// takenEntities: the entity indices of the watched player's "world" message ("it"[k][0]); takenCount < 0: no world message yet. visible 0: listed there (the list has every item that is not present, also a targetname item not brought in yet), or, without a world message, an item with a targetname.
 // out = NULL with capacity 0 returns the count; -1 on invalid arguments or a short buffer; 0 with no map loaded. World axes.
 typedef struct QcViewItem { double pos[3]; char classname[48]; int32_t visible, reserved; } QcViewItem;   // 80 bytes
 int qc_view_items(int vql, int strafe, int hook, const int32_t* takenEntities, int takenCount, QcViewItem* out, int capacity);
@@ -784,8 +784,8 @@ enum { QC_COMPOSE_GHOST=1,                      // slot 0 holds the run to show
   QC_COMPOSE_HIDDEN=8,                          // the host hides ghosts (a race)
   QC_COMPOSE_NO_PATH=16,                        // a view without route line or minimap track (a demo, the route camera)
   QC_COMPOSE_FOLLOWING=32,                      // spectating a player: the clock is theirs
-  QC_COMPOSE_FOLLOW_RUNNING=64, QC_COMPOSE_FOLLOW_PAUSED=128 };
-// now / followAt: host monotonic seconds. followT: the followed run time reported at followAt. duration: the ghost run's time.
+  QC_COMPOSE_FOLLOW_RUNNING=64, QC_COMPOSE_FOLLOW_PAUSED=128 };   // these two, followT and followAt: not read any more, the core has the followed run from the player's own "run" line
+// now: host monotonic seconds. duration: the ghost run's time.
 // ownRun / ownElapsed: ownRun -1 = the loaded sim's own run (what a host passes); else 0 ready, 1 running, 2 finished.
 typedef struct QcComposeIn { double now, duration, followT, followAt, ownElapsed; int32_t flags, ownRun, plateKey, reserved; } QcComposeIn;   // 56 bytes: flags 40
 // track: draw the minimap's ghost track up to pathSample; path: draw the route line up to pathSample. color / pathColor: 0xRRGGBB.

@@ -53,6 +53,7 @@
 #define NC_WIN 0
 #endif
 #include <atomic>
+#include <deque>
 #include <future>
 #include <stdexcept>
 #include <map>
@@ -102,8 +103,9 @@ static bool optRunway = false;   // --runway: the built-in runway (no BSP; the c
 static std::string optOp;   // --op JSON: a sim op the page would send (respawn, mode ...), applied at frame 20 (for captures and checks)
 static bool g_showTriggers = false, optShowTriggers = false;   // the page's host.showTriggers (!showtriggers); --show-triggers forces the overlay on (for captures)
 static double optFov = 0; static std::vector<std::pair<std::string, std::vector<std::string>>> optBinds;
-struct PageMessage { std::string json; int64_t receivedAt; };
-static std::mutex g_opMu; static std::vector<PageMessage> g_ops; void appSimOp(const std::string& json) { std::lock_guard<std::mutex> g(g_opMu); if (g_ops.size() < 256) g_ops.push_back({json, nc::qpcNow()}); }   // the page's ops for the running sim (respawn, mode, cmd ...), any thread; applied before the next tick
+struct PageMessage { std::string json; int64_t receivedAt; std::shared_ptr<nc::PageObject> object{}; };
+static std::mutex g_opMu; static std::vector<PageMessage> g_ops; void appSimOp(const std::string& json) { std::lock_guard<std::mutex> g(g_opMu); if (g_ops.size() < 256) g_ops.push_back({json, nc::qpcNow(), nullptr}); }   // the page's ops for the running sim (respawn, mode, cmd ...), any thread; applied before the next tick
+void appGive(std::shared_ptr<nc::PageObject> object) { std::lock_guard<std::mutex> g(g_opMu); if (object && g_ops.size() < 256) g_ops.push_back({{}, nc::qpcNow(), std::move(object)}); }
 // One timestamped log line per stall the player may have felt, at most 5 a second.
 static void hitchLog(const char* what, double ms) {
   static time_t second = 0; static int lines = 0;
@@ -375,7 +377,7 @@ static void saveRecording() {
   fclose(file);
   nc::logf("recording saved");
 }
-int appPointerEvent(SDL_Window* window, const SDL_Event& e) {   // an SDL mouse event for the HUD (appPointer); the window lost the pointer or the focus: a drag ends
+int appPointerEvent(SDL_Window* window, const SDL_Event& e, bool replay) {   // an SDL mouse event for the HUD (appPointer, or the replay's); the window lost the pointer or the focus: a drag ends
   int kind = -1, button = 0; double x = 0, y = 0, notches = 0;
   switch (e.type) {
     case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP:
@@ -387,7 +389,9 @@ int appPointerEvent(SDL_Window* window, const SDL_Event& e) {   // an SDL mouse 
     default: return 0;
   }
   const double d = SDL_GetWindowPixelDensity(window); const SDL_Keymod held = SDL_GetModState();
-  return appPointer(kind, button, x * d, y * d, (held & SDL_KMOD_SHIFT ? 1u : 0u) | (held & SDL_KMOD_CTRL ? 2u : 0u) | (held & SDL_KMOD_ALT ? 4u : 0u), notches);
+  const unsigned mods = (held & SDL_KMOD_SHIFT ? 1u : 0u) | (held & SDL_KMOD_CTRL ? 2u : 0u) | (held & SDL_KMOD_ALT ? 4u : 0u);
+  if (replay) { appReplayPointer(kind, button, x * d, y * d, mods, notches); return 0; }
+  return appPointer(kind, button, x * d, y * d, mods, notches);
 }
 static Plat platCreate(NativeWindow host, bool windowed, int w, int h) {
   Plat p; if (host) { p.win = g_platWin = host; return p; }
@@ -465,6 +469,9 @@ struct ReplayMessage {
   int action = 0;
   double x = 0, y = 0;
   std::string log;
+  int button = 0;
+  unsigned mods = 0;
+  double wheel = 0;
 };
 std::mutex replayMutex;
 std::vector<ReplayMessage> replayMessages;
@@ -503,15 +510,15 @@ void appResetReplay() {
 }
 bool appReplayActive() { return replayVisibleId.load() != 0; }
 bool appReplayHand() { return replayHand.load(); }
-void appReplayPointer(int phase, double x, double y) {
+void appReplayPointer(int kind, int button, double x, double y, unsigned mods, double wheel) {
   std::lock_guard<std::mutex> lock(replayMutex);
   const int id = replayVisibleId.load();
   if (!id) return;
-  if (!phase && !replayMessages.empty() && replayMessages.back().kind == ReplayMessage::Kind::Pointer &&
-      !replayMessages.back().action) {
+  if (kind == CR_POINTER_MOVE && !replayMessages.empty() && replayMessages.back().kind == ReplayMessage::Kind::Pointer &&
+      replayMessages.back().action == CR_POINTER_MOVE) {
     replayMessages.back().x = x;
     replayMessages.back().y = y;
-  } else replayMessages.push_back({ReplayMessage::Kind::Pointer, id, {}, {}, {}, phase, x, y});
+  } else replayMessages.push_back({ReplayMessage::Kind::Pointer, id, {}, {}, {}, kind, x, y, {}, button, mods, wheel});
 }
 void appReplayKey(int action, double seekBy) {
   std::lock_guard<std::mutex> lock(replayMutex);
@@ -848,8 +855,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   std::vector<double> routeIntervals;
   if (traceMapLoad) routeIntervals.reserve(32768);
   nc::FollowClock ghostClock; ghostClock.clear(); QcComposeOut compose{}; QcMinimapOut mmView{}; bool mmReset = true; static float mmGhost[QC_MINIMAP_TRACK_POINTS * 2];   // the world composition: the core decides, the client draws
-  std::map<int, int> ownGun; struct CustomItem { int handle; double pos[3]; }; std::vector<CustomItem> customItems;   // /custommodel (ownGun: the built-in handle a custom one replaced), /custompickup
-  int64_t followClockBoundary = 0, ghostClockReceived = 0;
+    int64_t followClockBoundary = 0, ghostClockReceived = 0;
   const bool traceFollowHud = std::getenv("QRAZY_TRACE_FOLLOW_HUD") != nullptr;
   int tracedCoreKeys = -2, tracedHudKeys = -1;
   double followShotSeen = -1e9; int followShotKey = -1;   // spectator POV: the followed player's last shot already given to the gun animation (per player and weapon)
@@ -859,7 +865,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   bool tabHeld = false;        // Tab is physically down: the only time the information board is drawn in a match
   double slickCheckAt = 0;
   bool slickBelow = false;
-  std::map<int, int> gunHandle;
+  std::map<int, int> gunHandle, givenGun;   // weapon -> its view model: the game's own, and one the page gave instead (SC_OBJ_HOLD)
+  const auto viewGun = [&](int weapon) { auto g = givenGun.find(weapon); if (g == givenGun.end() && (g = gunHandle.find(weapon)) == gunHandle.end()) return -1; return g->second; };
   std::map<std::string, RcPickupVisual> pickupVisuals;
   std::vector<QcRaceFlag> raceFlags;
   std::vector<int> raceFlagHandles;
@@ -980,16 +987,14 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     }
   }
 
-  // the pickups' motion records (qc_ses_items): the map's pickups first, then the custom ones; room for every one made now
-  constexpr size_t CUSTOM_ITEMS = 24; std::vector<QcItemSpin> spins; double itemsAt = -1;
+  // the pickups' motion records (qc_ses_items)
+  std::vector<QcItemSpin> spins; double itemsAt = -1;
   const auto addSpin = [&](const double p[3], bool visible = true) { QcItemSpin it{}; it.baseY = it.y = p[1]; it.phase = fmod(p[0] * 0.013 + p[2] * 0.017, 6.283); it.visible = visible; spins.push_back(it); };
   const auto resetPickupSpins = [&] {
     spins.clear();
-    spins.reserve(pickups.size() + CUSTOM_ITEMS);
+    spins.reserve(pickups.size());
     for (const Pickup& pk : pickups) addSpin(pk.pos, pk.index < 0 ? pk.visible : sim.itemVisible(pk.index));
-    for (const CustomItem& item : customItems) addSpin(item.pos);
   };
-  customItems.reserve(CUSTOM_ITEMS);
   resetPickupSpins();
   // the !showtriggers overlay for the held map and physics: built hidden at every load and again after a mode op (the physics decides which entities exist); its label images are uploaded here
   bool renderVql = !optPql;   // the physics version the render world shows: ours, or the first-person followed player's
@@ -1055,71 +1060,69 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   int64_t nextTestSound = 0;
   addRunwayBoards();
   int shownFps = -1; double p_listener[3] = {0, 0, 0}; std::array<QcCue, 128> cueBuf;
-  // {op:'soundpack'}: sound archives added to the running match. A worker opens and indexes each one; this thread only appends the result.
-  std::set<std::string> soundPacks;   // files mounted or being opened
-  for (const auto& [spec, tier] : optPk3) soundPacks.insert(spec.substr(0, spec.rfind('@')));
-  std::vector<std::pair<std::string, std::future<std::unique_ptr<nc::FileSource>>>> openingPacks;
-  const auto addSoundPack = [&](const std::string& file) {
-    if (!haveAudio || file.empty() || !soundPacks.insert(file).second) return;
-    openingPacks.emplace_back(file, std::async(std::launch::async, [file]() -> std::unique_ptr<nc::FileSource> {
+  // Archives the page adds to the running match. A worker opens and indexes each one; this thread only appends the result.
+  std::set<std::string> mounted;   // files mounted or being opened
+  for (const auto& [spec, tier] : optPk3) mounted.insert(spec.substr(0, spec.rfind('@')));
+  std::vector<std::pair<std::string, std::future<std::unique_ptr<nc::FileSource>>>> openingArchives;
+  const auto addArchive = [&](const std::string& file, uint64_t offset) {
+    if (file.empty() || openingArchives.size() >= 64 || !mounted.insert(file).second) return;
+    openingArchives.emplace_back(file, std::async(std::launch::async, [file, offset]() -> std::unique_ptr<nc::FileSource> {
       auto pack = std::make_unique<nc::FileSource>();
-      if (!pack->mountZip(file, nullptr, 4096)) return nullptr;   // the asset store's QAS1 header
+      if (!pack->mountZip(file, nullptr, offset)) return nullptr;
       return pack;
     }));
   };
-  const auto adoptSoundPacks = [&] {
-    for (auto it = openingPacks.begin(); it != openingPacks.end();) {
+  const auto adoptArchives = [&] {
+    for (auto it = openingArchives.begin(); it != openingArchives.end();) {
       if (it->second.wait_for(std::chrono::seconds(0)) != std::future_status::ready) { ++it; continue; }
       if (auto pack = it->second.get()) {
         fs.append(std::move(*pack));
-        audio.filesChanged();
-        nc::logf("sound pack added: %s", it->first.c_str());
-      } else soundPacks.erase(it->first);   // not stored (yet): a later request may succeed
-      it = openingPacks.erase(it);
+        if (haveAudio) audio.filesChanged();
+        nc::logf("archive added: %s", it->first.c_str());
+      } else mounted.erase(it->first);   // not stored (yet): a later request may succeed
+      it = openingArchives.erase(it);
     }
   };
-  // {op:'character'}: a stored player model. A worker unpacks it and its skin; the frame loop hands it to the core, which draws it from then on.
-  struct PlayerModel { std::string id; std::vector<uint8_t> file, skin; int w = 0, h = 0; };
-  std::set<std::string> playerModels;   // ids handed over or being unpacked
-  std::vector<std::future<PlayerModel>> openingModels;
-  const auto openPlayerModel = [&](const std::string& id, const std::string& file) {
-    if (id.empty() || file.empty() || !playerModels.insert(id).second) return;
-    openingModels.push_back(std::async(std::launch::async, [id, file] {
-      PlayerModel model; model.id = id; nc::FileSource pack; ScCharacterFile head;
-      if (!pack.mountZip(file, nullptr, 4096) || !pack.read("players/" + id + ".qchr", model.file) || model.file.size() < sizeof head) { model.file.clear(); return model; }
-      memcpy(&head, model.file.data(), sizeof head);
-      const size_t at = head.image < 0 ? model.file.size() : (size_t)head.image;
-      if (head.imageBytes <= 0 || at >= model.file.size() || (size_t)head.imageBytes > model.file.size() - at ||
-          !nc::decodeEncodedImage(model.file.data() + at, (size_t)head.imageBytes, model.skin, model.w, model.h)) model.file.clear();
-      return model;
-    }));
+  // Objects the page gives the running match, one at a time and in its order. A worker reads and unpacks the files; the frame loop hands them to the core, which knows what they are.
+  struct Giving { std::shared_ptr<nc::PageObject> object; std::future<bool> work; int images = 0; };
+  std::deque<Giving> giving;
+  const auto give = [&](const std::shared_ptr<nc::PageObject>& object) {
+    if (object->mount) for (const auto& file : object->files) addArchive(file.archive, file.offset);
+    else if (giving.size() < 256) giving.push_back({object, object->files.empty() ? std::future<bool>() : std::async(std::launch::deferred, [object] { return nc::readPageObject(*object); })});
   };
-  const auto adoptPlayerModel = [&] {   // one per frame
-    for (auto it = openingModels.begin(); it != openingModels.end(); ++it) {
-      if (it->wait_for(std::chrono::seconds(0)) != std::future_status::ready) continue;
-      const PlayerModel model = it->get(); openingModels.erase(it);
-      const bool ok = !model.file.empty() && world.addCharacter(model.id, model.file, model.skin, model.w, model.h);
-      if (!ok) playerModels.erase(model.id);
-      nc::logf("player model %s: %s", model.id.c_str(), ok ? "added" : "not added");
-      return;
+  const auto serviceGiving = [&] {   // one step per frame, only while there is something
+    Giving& g = giving.front(); const std::shared_ptr<nc::PageObject> object = g.object; bool ok = true;
+    if (g.work.valid()) {
+      const auto state = g.work.wait_for(std::chrono::seconds(0));
+      if (state == std::future_status::deferred) { g.work = std::async(std::launch::async, [object] { return nc::readPageObject(*object); }); return; }   // its turn
+      if (state != std::future_status::ready) return;
+      ok = g.work.get();
     }
+    if (ok) {
+      const nc::World::Given made = world.give(*object, cur.pos, g_input.yaw);
+      if (made.image >= 0 && g.images++ < nc::PageObject::IMAGES) { g.work = std::async(std::launch::async, [object, made] { return nc::unpackPageImage(*object, made.image, made.at, made.bytes); }); return; }
+      ok = made.handle >= 0;
+      if (ok && made.weapon) { if (made.own) givenGun.erase(made.weapon); else givenGun[made.weapon] = made.handle; }
+    }
+    nc::logf("object from the page, type %d %s: %s", object->type, object->text.c_str(), ok ? "added" : "not added");
+    giving.pop_front();
   };
   // Archives that were not stored yet when the match started may be by now.
   audio.onLateSample([&] {
-    int64_t mountT0 = 0; bool mounted = false;
+    int64_t mountT0 = 0; bool opened = false;
     for (auto pack = funnyPacks.begin(); pack != funnyPacks.end();) {
       std::error_code ec;
-      if (soundPacks.count(pack->first)) pack = funnyPacks.erase(pack);   // {op:'soundpack'} has it
-      else if (std::filesystem::is_regular_file(pack->first, ec) && (mountT0 = nc::qpcNow(), mounted = fs.mountZip(pack->first, nullptr, pack->second),
-                 (double(nc::qpcNow() - mountT0) * 1000.0 / double(nc::qpcFrequency()) > 1.0 ? nc::logf("QRAZY funny-pack mount %s: %.2f ms (main thread)", pack->first.c_str(), double(nc::qpcNow() - mountT0) * 1000.0 / double(nc::qpcFrequency())) : (void)0), mounted)) {
-        soundPacks.insert(pack->first);
+      if (mounted.count(pack->first)) pack = funnyPacks.erase(pack);   // the page added it meanwhile
+      else if (std::filesystem::is_regular_file(pack->first, ec) && (mountT0 = nc::qpcNow(), opened = fs.mountZip(pack->first, nullptr, pack->second),
+                 (double(nc::qpcNow() - mountT0) * 1000.0 / double(nc::qpcFrequency()) > 1.0 ? nc::logf("QRAZY funny-pack mount %s: %.2f ms (main thread)", pack->first.c_str(), double(nc::qpcNow() - mountT0) * 1000.0 / double(nc::qpcFrequency())) : (void)0), opened)) {
+        mounted.insert(pack->first);
         audio.filesChanged();
         pack = funnyPacks.erase(pack);
       } else ++pack;
     }
   });
   const auto drainAudio = [&] {
-    adoptSoundPacks();
+    adoptArchives();
     if (haveAudio) audio.service();
     else if (sessionAudio) for (int n; (n = qc_ses_cues(cueBuf.data(), int(cueBuf.size()))) > 0 || n == -2;) {}   // no output: nobody hears them (-2: some were lost)
   };
@@ -1247,8 +1250,6 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       else nc::logf("capture %d: command refused (%lld)", serial, (long long)id);
     }
     else if (op == "watchsound") { const std::string t = j.str("text"); qc_watch_sound((int)j.num("kind", 0), (int)j.num("value", 0), t.data(), (int)t.size()); }
-    else if (op == "soundpack") addSoundPack(j.str("file"));
-    else if (op == "character") openPlayerModel(j.str("id"), j.str("file"));
     else if (op == "soundfact") {
       if (pageSoundFeed) {
         audio.fact(j);
@@ -1321,16 +1322,8 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
   int replayId = 0;
   int replayTicks = 0;
   double replayProgress = 0;
-  bool replayReady = false, replayDrag = false;
+  bool replayReady = false;
   double replayTime = 0;
-  auto lastDrag = nc::ReplayClock::Clock::time_point{};
-  const auto replayClick = [&](int action, double fraction) {
-    if (!g_pageJs) return;
-    char js[192];
-    snprintf(js, sizeof js, "window.qrazyNativeClick&&window.qrazyNativeClick({element:42,index:%d,x:%.17g})",
-             action, std::clamp(fraction, 0.0, 1.0));
-    g_pageJs(js);
-  };
   int64_t replayTextAt = 0;
   const auto clearReplay = [&] {
     if (nc::tf::state()) {   // an open console does not leak into the menu or the match
@@ -1340,7 +1333,6 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     replay->close();
     replayVisibleId.compare_exchange_strong(replayId, 0);
     replayId = 0;
-    replayDrag = false;
     replayHand = false;
   };
   const auto replayState = [&](int id, const char* state, const std::string& fields = {}) {
@@ -1628,7 +1620,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           if (replayId) replayState(replayId, "ended");
           replayId = message.id;
           endSplit();   // replays run outside split mode
-          replayReady = replayDrag = false;
+          replayReady = false;
           replayTime = 0;
           replayHand = false;
           replayTicks = 0;
@@ -1654,25 +1646,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
             if (!message.id) replayState(replayId, "ended");
             clearReplay();
           } else if (message.kind == ReplayMessage::Kind::Pointer) {
-            double fraction;
-            const int index = replay->hit(message.x, message.y, fraction);
-            replayHand = index >= 0;
-            const auto time = nc::ReplayClock::Clock::now();
-            // A chat box / console is open: off the bar the pointer is the core text field's (result folds, links, selection), never play / pause.
-            const bool typing = (nc::tf::state() & (TF_STATE_CHAT | TF_STATE_TEAM | TF_STATE_CONSOLE)) != 0;
-            if (typing && !replayDrag && (message.action != 1 || index < 0)) {
-              replay->pointer(message.action == 1 ? CR_POINTER_DOWN : message.action == 2 ? CR_POINTER_UP : CR_POINTER_MOVE,
-                              message.x, message.y);
-            } else if (message.action == 1) {
-              replayDrag = index == TEXT_REPLAY_TIMELINE;
-              lastDrag = time;
-              replayClick(index < 0 ? TEXT_REPLAY_PLAY : index, fraction);
-            } else if (message.action == 2) replayDrag = false;
-            else if (replayDrag && index == TEXT_REPLAY_TIMELINE &&
-                     time - lastDrag >= std::chrono::milliseconds(34)) {
-              replayClick(index, fraction);
-              lastDrag = time;
-            }
+            replay->pointer(message.action, message.button, message.x, message.y, message.mods, message.wheel);   // what it means comes back with the next picture (CR_UI_ACTION)
           } else if (message.kind == ReplayMessage::Kind::TextKey) {
             nc::CoreDispatchScope dispatch(replay->session().core().dispatch());
             const uint32_t before = nc::tf::state();
@@ -1681,7 +1655,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           } else if (message.kind == ReplayMessage::Kind::PageKey) {
             const int code = int(message.x);
             const bool down = (message.action & 1) != 0, repeat = (message.action & 2) != 0;
-            if (code < 1000) g_input.replayNoteKey(code, down, repeat);
+            if (code < 1000) { nc::CoreDispatchScope dispatch(replay->session().core().dispatch()); g_input.replayNoteKey(code, down, repeat); }   // the box it may open is the replay's
             const char* name = g_input.domName(code);
             if (g_pageJs && *name) {
               char js[192];
@@ -1703,7 +1677,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
             const double duration = replay->session().info().duration;
             const double fraction = message.x == -1e9 ? 0 : message.x == 1e9 ? 1 :
                                     duration > 0 ? (replayTime + message.x * replay->session().pageClock().seek) / duration : 0;
-            replayClick(message.action, fraction);
+            nc::tf::pageClick(HUD_BOX_REPLAY, message.action, std::clamp(fraction, 0.0, 1.0));
           }
         }
       }
@@ -1786,6 +1760,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           nc::CoreDispatchScope dispatch(replay->session().core().dispatch());   // beginScene may build the replay world's pipelines
           target = beginScene(&replay->world(), *replay->settings(), image);
           drawn = replay->update(cb, sc.w, sc.h, now, postNow, replayTime);
+          if (drawn) replayHand = replay->pointerOver();
         }
         if (drawn) {
           replay->record(cb, target.fb, target.rw, target.rh, target.usePost || target.useAa ? std::function<void(VkCommandBuffer)>() : replayHud);
@@ -1875,7 +1850,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         parkView();
         netService(true);
         soundMute(false);
-        { std::vector<PageMessage> ops, keep; { std::lock_guard<std::mutex> g(g_opMu); ops.swap(g_ops); } for (PageMessage& o : ops) { nc::J j; if (!(nc::parseJson(o.json, j) && j.t == nc::J::Obj && reportOp(j, j.str("op")))) keep.push_back(std::move(o)); } std::lock_guard<std::mutex> g(g_opMu); g_ops.insert(g_ops.begin(), std::make_move_iterator(keep.begin()), std::make_move_iterator(keep.end())); }
+        { std::vector<PageMessage> ops, keep; { std::lock_guard<std::mutex> g(g_opMu); ops.swap(g_ops); } for (PageMessage& o : ops) { if (o.object) { give(o.object); continue; } nc::J j; if (!(nc::parseJson(o.json, j) && j.t == nc::J::Obj && reportOp(j, j.str("op")))) keep.push_back(std::move(o)); } std::lock_guard<std::mutex> g(g_opMu); g_ops.insert(g_ops.begin(), std::make_move_iterator(keep.begin()), std::make_move_iterator(keep.end())); }
         drainAudio();
         if (sharedMatch && g_pageJs) g_runs.service(nc::inputSeconds(nc::qpcNow()), g_pageJs);
         if (optSim && g_simOut && (!wasHidden || nc::inputSeconds(nc::qpcNow()) - hiddenPushAt >= 0.25)) {   // behind the menu the page draws the background: it keeps the run's timer, not 00:00.000
@@ -2031,14 +2006,6 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           const int64_t id = split.follow(n);
           if (id > 0) pending[id] = {QC_CMD_FOLLOW, n, message.receivedAt};
           else if (n > 0 && g_pageJs) g_pageJs(("if(window.qrazyNativeFollow)window.qrazyNativeFollow({n:" + std::to_string(n) + ",ok:false,reason:'core'})").c_str()); }
-        else if (op == "custommodel") { const int w = (int)j.num("weapon", 0); const nc::J* cl = j.get("clear");
-          if (cl && cl->t == nc::J::Bool && cl->b) { auto f = ownGun.find(w); if (f != ownGun.end()) { if (f->second < 0) gunHandle.erase(w); else gunHandle[w] = f->second; ownGun.erase(f); } }
-          else if (haveWorld && w >= 1 && w <= 10) { const int h = world.addViewWeaponGlb(nc::unbase64(j.str("glb")), j.num("scale", 1)); if (h >= 0) { if (!ownGun.count(w)) ownGun[w] = gunHandle.count(w) ? gunHandle[w] : -1; gunHandle[w] = h; } nc::logf("custommodel weapon %d: %s", w, h >= 0 ? "loaded" : "refused"); } }
-        else if (op == "custompickup") { const nc::J* cl = j.get("clear");
-          if (cl && cl->t == nc::J::Bool && cl->b) { const double away[3] = {0, -1e5, 0}; for (const CustomItem& c2 : customItems) world.setObject(c2.handle, away, 0, false); customItems.clear(); spins.resize(pickups.size()); }
-          else if (haveWorld && customItems.size() < CUSTOM_ITEMS) { double size = j.num("size", 0); const auto visual = pickupVisuals.find(j.str("classname")); if (!(size > 0)) size = visual == pickupVisuals.end() ? 26 : visual->second.size;
-            const uint32_t glow = visual == pickupVisuals.end() ? 0xffffffu : visual->second.glow;
-            const int h = world.addObjectGlb(nc::unbase64(j.str("glb")), size, glow); if (h >= 0) customItems.push_back({h, {cur.pos[0] + 40 * sin(g_input.yaw), cur.pos[1] + 15, cur.pos[2] + 40 * cos(g_input.yaw)}}); if (h >= 0) addSpin(customItems.back().pos); nc::logf("custompickup: %s", h >= 0 ? "placed" : "refused"); } }
         else if (op == "spray") {   // the page's sprays (it decides which exist and computes their geometry): {id, mv, pos, normal, right, up, size, verts, w, h, rgba} | {id, remove} | {clear}
           const nc::J* cl = j.get("clear"); const nc::J* rm = j.get("remove"); const int id = (int)j.num("id", 0);
           if (!haveWorld) continue;
@@ -2201,7 +2168,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
         if (nc::activeRouteTrace && (e.type == QC_EV_FIRE || e.type == QC_EV_EXPLOSION ||
             e.type == QC_EV_IMPACT || e.type == QC_EV_WEAPON_PICKUP || e.type == QC_EV_PICKUP))
           routeTrace.add("simulation-event", 1, "type=%d weapon=%d id=%d", e.type, e.weapon, e.id);
-        if (e.type == QC_EV_SHOT) { const auto g = gunHandle.find(e.weapon); if (followN < 0 && g != gunHandle.end()) world.viewGunFired(g->second); }
+        if (e.type == QC_EV_SHOT) { const int g = viewGun(e.weapon); if (followN < 0 && g >= 0) world.viewGunFired(g); }
         if (haveNet) hub.event(nc::Sim::record(e));
         if (e.type == QC_EV_RESET) pushRun = -1;
       }
@@ -2275,7 +2242,6 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       qc_ses_items(composeTime, itemsAt < 0 ? 0 : std::min(0.1, composeTime - itemsAt), spins.data(), (int)spins.size()); itemsAt = composeTime;
       const auto placeItem = [&](int handle, const double pos[3], const QcItemSpin& it) { const double p[3] = {pos[0], it.y, pos[2]}; world.setObject(handle, p, it.yaw, it.visible != 0, it.baseY - it.y); };
       for (size_t i = 0; i < pickups.size(); ++i) placeItem(pickups[i].handle, pickups[i].pos, spins[i]);
-      for (size_t i = 0; i < customItems.size() && pickups.size() + i < spins.size(); ++i) placeItem(customItems[i].handle, customItems[i].pos, spins[pickups.size() + i]);
       const bool viewMovers = optSim && followN > 0 && haveFollow && watchedMoversFollow == followN;
       if (!viewMovers && viewingMovers) { qc_dry_set_movers(nullptr, 0); viewingMovers = false; poseDirty = true; }
       if (optSim && poseDirty) { nPoses = sim.poses(poseBytes); poseDirty = false; moversNew = true; }
@@ -2291,7 +2257,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
     hudFacts.followed = followN < 0 ? -1 : followN;   // the HUD's raw facts of this frame: what they mean is the core's to decide
     hudFacts.flags |= (following ? CR_HUD_F_FOLLOW_POSE : 0) | (host ? CR_HUD_F_EMBEDDED : 0) | (tabHeld ? CR_HUD_F_TAB_DOWN : 0);
     nc::HudNumbers gunState{};
-    if (optSim && !gunHandle.empty()) liveNumbers(gunState);
+    if (optSim && !(gunHandle.empty() && givenGun.empty())) liveNumbers(gunState);
     if (sharedMatch && haveHud) {
       if (sessionHud.chatFirst != shownChatFirst || sessionHud.chatEnd != shownChatEnd) {
         shownChatFirst = sessionHud.chatFirst;
@@ -2319,7 +2285,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
       in.mode = following ? 1 : 0;
       in.drawGun = followN == 0 ? 0 : g_set->drawGun;   // the other camera settings are the core's own
       in.weapon = held > 0 ? held : 0;   // the weapon shown: picks its cg_<w>_gun offsets
-      { const auto g = gunHandle.find(held); in.customFire = g != gunHandle.end() && world.viewGunAnimatesFire(g->second); }   // a model that animates its own shots gets no kick
+      { const int g = viewGun(held); in.customFire = g >= 0 && world.viewGunAnimatesFire(g); }   // a model that animates its own shots gets no kick
       QcCamera next{};
       int result = qc_view_camera(nc::clockNs(), &in, &next);
       if (result == QC_E_STALE) { newSnapshot |= split.acquire(view); result = qc_view_camera(nc::clockNs(), &in, &next); }   // this thread stalled for a whole lap of the input ring
@@ -2448,7 +2414,7 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
             }
           }
         }
-        if (haveWorld && !openingModels.empty()) adoptPlayerModel();
+        if (haveWorld && !giving.empty()) serviceGiving();
         if (haveWorld) {   // the other players and the leaderboard ghost: the core's node records for this frame's camera
           QcPeerCamera pc; for (int k = 0; k < 3; ++k) { pc.eye[k] = cam.pos[k]; pc.forward[k] = -cam.view[k * 4 + 2]; }
           memcpy(pc.quat, camera.quaternion, sizeof pc.quat);
@@ -2523,22 +2489,22 @@ int appRun(int argc, char** argv, NativeWindow host, const std::atomic<bool>* ho
           }
           world.fxUpdate(std::min(0.1, ft), cam);
         }
-        if (!gunHandle.empty()) {
+        if (!(gunHandle.empty() && givenGun.empty())) {
           const bool firing = following ? ta - followPose.reserved[0] < 0.15 : gunState.weaponState == 1;
           const bool attack = following ? (held == 1 ? (followPose.flags & 16) != 0 : firing)
                                         : followN < 0 && (heldMask & (1u << 7));
-          const auto it = gunHandle.find(held);
-          world.placeViewGun(it == gunHandle.end() ? -1 : it->second, camera.gun);
+          const int gun = viewGun(held);
+          world.placeViewGun(gun, camera.gun);
           world.setViewGunLook(followN == 0 ? 0 : g_set->drawGun);
           if (following) {   // every weapon: each new shot of the followed player plays the gun's fire animation (their shots are not our sim events)
             const int key = followN * 64 + held;
             const double shot = followPose.reserved[0];
             if (key != followShotKey) { followShotKey = key; followShotSeen = shot; }   // new player or weapon: a shot from before is not replayed
-            else if (shot > followShotSeen) { followShotSeen = shot; if (it != gunHandle.end() && ta - shot < 0.25) world.viewGunFired(it->second); }
+            else if (shot > followShotSeen) { followShotSeen = shot; if (gun >= 0 && ta - shot < 0.25) world.viewGunFired(gun); }
           } else followShotKey = -1;
-          if (camera.gun[0] != 0) world.viewGunUpdate(it == gunHandle.end() ? -1 : it->second, cameraDelta, attack);
+          if (camera.gun[0] != 0) world.viewGunUpdate(gun, cameraDelta, attack);
           if (!attack || followN >= 0) emptyClicked = false;
-          else if (!emptyClicked && it != gunHandle.end() && gunState.ammo == 0) { emptyClicked = true; world.viewGunEmptied(it->second); }
+          else if (!emptyClicked && gun >= 0 && gunState.ammo == 0) { emptyClicked = true; world.viewGunEmptied(gun); }
           uint32_t glow = following ? (uint32_t)qc_ses_follow_glow() : 0;
           if (followN < 0) for (uint32_t i = 0; i < gunState.puCount && i < 8; ++i) glow |= gunState.puIndex[i] == 0 ? 1u : gunState.puIndex[i] == 3 ? 2u : gunState.puIndex[i] == 1 ? 4u : 0u;
           world.setGunGlow(glow, ta);

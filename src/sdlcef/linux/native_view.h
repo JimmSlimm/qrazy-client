@@ -115,8 +115,7 @@ class View {
     if (!code.empty()) packet->SetString("code", code);
     if (!reason.empty()) packet->SetString("reason", reason);
     if (std::strcmp(state, "started") == 0) {
-      packet->SetInt("soundPack", 1);   // the page may send {op:'soundpack'}
-      packet->SetInt("characters", 1);   // and {op:'character'}: player models
+      if (QrazyNativeMatch::CoreTakesObjects()) packet->SetInt("objects", 1);   // the page may send {op:'object'}
       if (appHudFeed()) packet->SetInt("hudFeed", 1);
       if (appAudioFeed()) packet->SetInt("audioFeed", 1);
     }
@@ -267,6 +266,7 @@ class View {
       State(frame, "refused", request.code, request.error);
       return;
     }
+    if (request.object) { if (running_) appGive(std::move(request.object)); return; }
     if (request.start || request.resume || request.stop) EndReplay(window, frame);
     if (request.stop) { Stop(window, frame); return; }
     if (request.menu) { if (started_ && shown_) appSimOp(payload); return; }   // the Esc path, only while the match is shown
@@ -322,13 +322,7 @@ class View {
       return;
     }
     if (replayShown_) {
-      const double scale = SDL_GetWindowPixelDensity(window);
-      if (event.type == SDL_EVENT_MOUSE_MOTION)
-        appReplayPointer(0, event.motion.x * scale, event.motion.y * scale);
-      if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
-          event.button.button == SDL_BUTTON_LEFT)
-        appReplayPointer(event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? 1 : 2,
-                         event.button.x * scale, event.button.y * scale);
+      appPointerEvent(window, event, true);
       if (event.type == SDL_EVENT_TEXT_INPUT || event.type == SDL_EVENT_TEXT_EDITING) appOnSdlEvent(event);
       if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) appReplayReleasePageKeys();
       if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&

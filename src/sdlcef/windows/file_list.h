@@ -88,13 +88,13 @@ inline bool Scan(const std::filesystem::path& where,const std::string& types,std
   return true;
 }
 /* Read on its own thread: a dead drive or a cloud folder may take long, the game keeps running and Cancel keeps working. */
-inline void Read(){
+inline void Read(bool pick=false){
   const unsigned id=++request;
-  std::thread([id,target=folder,types=pattern,out=shared]{
+  std::thread([id,pick,target=folder,types=pattern,out=shared]{
     auto listing=std::make_unique<Listing>();listing->request=id;
     auto where=target;std::error_code type_error;
     if(!where.empty()&&std::filesystem::is_regular_file(where,type_error)){   /* a file's path typed in the address bar: pick it, or show its folder when it is the wrong type */
-      if(Matches(where.filename().wstring(),types)){listing->picked=where.wstring();std::lock_guard<std::mutex> lock(out->mutex);out->ready=std::move(listing);return;}
+      if(pick&&Matches(where.filename().wstring(),types)){listing->picked=where.wstring();std::lock_guard<std::mutex> lock(out->mutex);out->ready=std::move(listing);return;}
       where=where.parent_path();
     }
     listing->folder=where.wstring();
@@ -174,19 +174,19 @@ inline std::string Open(SDL_DialogFileCallback callback,void* data,const std::st
   Note("opened for "+pattern);Read();
   return Script(true,false);
 }
-/* The page's answer. Returns the script to run next, empty when nothing changes. */
-inline std::string Answer(int for_serial,const std::string& action,int index,const std::string& typed){
+/* The page's answer. Returns the script to run next, empty when nothing changes. The page draws the list, so a file is only taken with `player`: the client itself saw a click, Enter or Space just now. */
+inline std::string Answer(int for_serial,const std::string& action,int index,const std::string& typed,bool player){
   if(!chosen||static_cast<unsigned>(for_serial)!=serial)return {};
   if(action=="cancel"){Finish({});return CloseScript();}
   if(action=="up"){folder=folder==folder.root_path()?std::filesystem::path():folder.parent_path();}
   else if(action=="go")folder=Tidy(std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(typed.c_str()))));   /* typed in the address bar; empty: the drives */
   else if(action=="place"&&index>=0&&index<static_cast<int>(places.size()))folder=Tidy(places[index].path);
   else if(action=="tree"&&index>=0&&index<static_cast<int>(tree.size()))folder=tree[index].path;
-  else if(action=="row"&&index>=0&&index<static_cast<int>(rows.size())){
+  else if(action=="row"&&player&&index>=0&&index<static_cast<int>(rows.size())){
     const Entry row=rows[index];
     Remember();Finish(Utf8(row.path));return CloseScript();
   }else return {};
-  rows.clear();total=0;Read();
+  rows.clear();total=0;Read(player&&action=="go");
   return Script(true,false);
 }
 inline void Abort(){aborted=true;}   /* the page is gone (reload, crash, closing): any thread */

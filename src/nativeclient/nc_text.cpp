@@ -32,6 +32,9 @@ static std::string jsString(const std::string& t) {   // a JS / JSON string lite
 }
 static void emit(const std::string& js) { if (g_js) g_js(js.c_str()); }
 void pageClick(int element, int index) { emit("window.qrazyNativeClick&&window.qrazyNativeClick({element:" + std::to_string(element) + ",index:" + std::to_string(index) + "})"); }
+void pageClick(int element, int index, double value) {
+  char js[192]; snprintf(js, sizeof js, "window.qrazyNativeClick&&window.qrazyNativeClick({element:%d,index:%d,x:%.17g})", element, index, value); emit(js);
+}
 void setCaret(float x, float y, float w, float h) { std::lock_guard<std::mutex> lk(g_caretMu); g_caret[0] = x; g_caret[1] = y; g_caret[2] = w; g_caret[3] = h; }
 void caretRect(float out[4]) { std::lock_guard<std::mutex> lk(g_caretMu); for (int i = 0; i < 4; ++i) out[i] = g_caret[i]; }
 uint32_t state() { return g_state.load(); }

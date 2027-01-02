@@ -20,6 +20,7 @@ struct FileSource {
   FileSource snapshot() const;   // capture the current mounts before handing reads to another thread
   bool mountZip(const std::string& path, std::string* error = nullptr, uint64_t offset = 0, int shaderTier = 2);   // offset: where the archive starts inside the file (the asset store's QAS1 header is 4096 bytes)   // false = unreadable / not a zip
   bool read(const std::string& rel, std::vector<uint8_t>& out, int* archive = nullptr, std::string* actualName = nullptr) const;
+  bool readAtMost(const std::string& rel, size_t limit, std::vector<uint8_t>& out) const;   // from an archive; a larger entry is not unpacked
   bool exists(const std::string& rel) const;
   std::vector<std::string> listArchiveEntries(int archive) const;   // entry names of one mounted archive only (empty if out of range)
   // Every archive entry named `stem` + one of `exts`, where the '#' in stem stands for any digits, in mount order and without its extension.
@@ -51,7 +52,7 @@ struct AddTime {
 };
 
 bool loadImage(const FileSource& fs, const std::string& name, std::vector<uint8_t>& rgba, int& w, int& h);
-bool decodeEncodedImage(const uint8_t* data, size_t len, std::vector<uint8_t>& rgba, int& w, int& h);   // PNG / JPEG in memory
+bool decodeEncodedImage(const uint8_t* data, size_t len, std::vector<uint8_t>& rgba, int& w, int& h, int maxSide = 0);   // PNG / JPEG in memory; maxSide: a larger one is refused before it is unpacked
 
 // Bound temporary staging memory while warming a map. Flush before drawing its images.
 class TextureUploadBatch {

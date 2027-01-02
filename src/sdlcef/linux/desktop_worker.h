@@ -118,7 +118,7 @@ class DesktopWorker {
  public:
   bool Submit(int id,unsigned context,const std::string& request) {
     std::lock_guard<std::mutex> guard(mutex);
-    if(stopping||!thread.joinable()||pending>=16||request.size()>1500000)return false;
+    if(stopping||!thread.joinable()||pending>=16||request.size()>12000000)return false;
     ++pending;queue.push_back({id,context,request,{}});wake.notify_one();return true;
   }
   void Reset() {

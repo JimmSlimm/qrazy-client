@@ -11,6 +11,10 @@ constexpr bool ValidBackgroundFps(int value) {
   return value >= 0 && value <= kMaxBackgroundFps;
 }
 
+constexpr bool ValidMaxFps(int value) {
+  return value >= 30 && value <= 10000;
+}
+
 constexpr int BackgroundFps(int configured, int maxFps) {
   return std::min(configured, maxFps);
 }

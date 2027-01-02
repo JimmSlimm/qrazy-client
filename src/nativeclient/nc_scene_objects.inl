@@ -84,8 +84,8 @@ static void warmObjects(World::Impl& w, bool replay) {
 }
 
 // ---- view weapon clips: the core plays them and poses the nodes
-static int gunCall(World::Impl& w, ScObjectIn& in) {
-  ScObject out; const int handle = objectCall(w, in, &out);
+static int gunCall(World::Impl& w, ScObjectIn& in, ScObject* answer) {
+  ScObject out; const int handle = objectCall(w, in, &out); if (answer) *answer = out;
   if (handle >= 0 && (out.flags & SC_OBJ_FIRE_CLIP)) w.scene->fireClips.push_back(handle);
   return handle;
 }

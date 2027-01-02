@@ -2,13 +2,16 @@
 
 #include "include/cef_parser.h"
 #include "nc_coreload.h"
+#include "nc_page_object.h"
 #include "nc_vk.h"
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -16,7 +19,7 @@ namespace QrazyNativeMatch {
 
 inline constexpr std::size_t AssetHeader = 4096;
 
-struct NativeMatch{bool start=false;std::string code="unsupported";bool stop=false;bool resume=false;bool menu=false;bool simop=false;bool soundfact=false;std::string forward;std::string cmdline;std::string error;};
+struct NativeMatch{bool start=false;std::string code="unsupported";bool stop=false;bool resume=false;bool menu=false;bool simop=false;bool soundfact=false;std::string forward;std::string cmdline;std::string error;std::shared_ptr<nc::PageObject> object; /* for the running match, also behind the menu */};
 inline bool NativeText(const std::string& s,size_t max){if(s.empty()||s.size()>max)return false;for(unsigned char c:s)if(c<32||c==127||c=='"')return false;return true;}
 inline CefRefPtr<CefDictionaryValue> NativeAssetHeader(const std::filesystem::path& path){   /* QAS1 header: "QAS1", u32 json length, json with kind, key, size */
   std::ifstream in(path,std::ios::binary);unsigned char header[AssetHeader];if(!in.read(reinterpret_cast<char*>(header),sizeof(header))||memcmp(header,"QAS1",4))return nullptr;
@@ -87,6 +90,42 @@ inline bool PlanVirtualPath(const std::string& p,const char* folder,const char* 
   return NativeText(p,128)&&p.rfind(folder,0)==0&&p.size()>std::strlen(folder)+e.size()&&p.compare(p.size()-e.size(),e.size(),e)==0&&p.find("..")==std::string::npos&&p.find_first_of("=+@")==std::string::npos;
 }
 
+/* The rows CR_PAGE_GIVE ... CR_PAGE_MOUNT: an object for the running match. This client's own limits; what the object is, only the core knows. nullptr with out.error: refused, which ends no match. */
+template <class Stored>
+std::shared_ptr<nc::PageObject> PlanObject(const CrPageAnswer& plan,const Stored& stored,std::string& error){
+  using nc::PageObject;
+  auto object=std::make_shared<PageObject>();bool given=false;
+  const auto refuse=[&](const char* why){error=why;return std::shared_ptr<PageObject>();};
+  for(uint32_t i=0;i<plan.count;++i){
+    CrPageRow row{};std::memcpy(&row,reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(plan.rows))+size_t(i)*plan.stride,std::min<size_t>(sizeof row,plan.stride));
+    if(row.what==CR_PAGE_GIVE){
+      if(given||object->mount||!object->files.empty())return refuse("more than one object in a message");
+      given=true;object->type=row.a;object->text=PlanText(row.name);
+      if(!object->text.empty()&&!NativeText(object->text,PageObject::TEXT))return refuse("object text unusable");
+      if(row.key.size%sizeof(double)||row.key.size/sizeof(double)>PageObject::NUMBERS)return refuse("object numbers unusable");
+      object->numbers.resize(row.key.size/sizeof(double));if(row.key.size)std::memcpy(object->numbers.data(),reinterpret_cast<const void*>(static_cast<uintptr_t>(row.key.data)),row.key.size);
+      for(double n:object->numbers)if(!std::isfinite(n))return refuse("object numbers unusable");
+      continue;
+    }
+    if(row.what!=CR_PAGE_STORED&&row.what!=CR_PAGE_BYTES&&row.what!=CR_PAGE_MOUNT){nc::logf("page object: row %u is not one of this client's",row.what);continue;}
+    if(object->files.size()>=PageObject::FILES||(row.what==CR_PAGE_MOUNT)==given)return refuse("object files unusable");
+    PageObject::File file;
+    if(row.what==CR_PAGE_BYTES){
+      if(!row.value.size||row.value.size>(PageObject::INLINE_BYTES+2)/3*4)return refuse("an object file is empty or larger than 8 MiB");
+      file.base64=PlanText(row.value);
+    }else{
+      const std::string kind=PlanText(row.kind);const auto path=stored(kind,PlanText(row.key));file.archive=path.string();file.entry=PlanText(row.value);
+      if(path.empty())return refuse("object file not stored");
+      if(!NativeText(file.archive,1024)||(!file.entry.empty()&&(!NativeText(file.entry,128)||file.entry.find("..")!=std::string::npos)))return refuse("object file unusable");
+      file.offset=kind=="map"&&path.extension()!=".asset"?0:AssetHeader;if(row.what==CR_PAGE_MOUNT)object->mount=true;
+    }
+    object->files.push_back(std::move(file));
+  }
+  return given||object->mount?object:refuse("no object");
+}
+/* Whether the loaded core reads {op:"object"}: then the page may send it (objects: 1 in the "started" answer). */
+inline bool CoreTakesObjects(){CrPageAnswer plan{};return nc::pagePlan("{\"op\":\"object\"}",plan)&&plan.route==CR_PAGE_OBJECT;}
+
 /* The core read the message (CR_PAGE_PLAN): this only looks its assets up in the own store and puts the rows, in order, into the match's command line. */
 template <class AssetPath>
 bool CarryOutPlan(const CrPageAnswer& plan,AssetPath assetPath,const std::filesystem::path& fixDir,const std::filesystem::path& store,NativeMatch& out){
@@ -97,6 +136,11 @@ bool CarryOutPlan(const CrPageAnswer& plan,AssetPath assetPath,const std::filesy
     std::error_code ec;auto path=NativeText(key,2048)?assetPath(kind,key):std::filesystem::path{};
     return path.empty()||!std::filesystem::is_regular_file(path,ec)?std::filesystem::path{}:path;
   };
+  if(plan.route==CR_PAGE_OBJECT){
+    std::string why=PlanText(plan.error);if(why.empty())out.object=PlanObject(plan,stored,why);
+    if(!out.object)nc::logf("page object refused: %.120s",why.c_str());
+    return true;
+  }
   for(uint32_t i=0;i<plan.count;++i){
     CrPageRow row{};std::memcpy(&row,reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(plan.rows))+size_t(i)*plan.stride,std::min<size_t>(sizeof row,plan.stride));
     const std::string option=PlanText(row.name),kind=PlanText(row.kind),key=PlanText(row.key),value=PlanText(row.value);

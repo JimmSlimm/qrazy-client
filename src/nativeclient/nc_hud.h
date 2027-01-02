@@ -43,6 +43,7 @@ void hideView();                                     // closed; an open console 
 void restoreConsole();                               // render thread, view shown: opens the remembered console again
 void setCaret(float x, float y, float w, float h);   // the Hud keeps the caret rect (framebuffer px) for the host
 void pageClick(int element, int index);              // render thread: the core says a click was the page's: window.qrazyNativeClick({element,index})
+void pageClick(int element, int index, double value);   // the same with x: how far along it
 }
 
 class Hud {
@@ -83,6 +84,7 @@ class Hud {
   // The pointer (CR_POINTER_*: down, move, up, wheel, leave), whenever the mouse is free: queued from any thread, sent to the core with the next frame. px / py in framebuffer pixels, wheel in notches (+ = up), mods 1 shift, 2 ctrl, 4 alt.
   // What a click meant comes back on the render thread and goes to the page (tf::pageClick) or opens a web address.
   void pointer(int kind, int button, double px, double py, uint32_t mods, double wheel);
+  bool over() const;           // render thread: the same for this HUD's last frame (a replay has its own)
   static bool pointerOver();   // any thread: as of the last frame the pointer is on something clickable: a press there is not the game's
   bool minimapBox(float out[4]) const;   // framebuffer pixels, after prepare()
   uint32_t minimapWanted(bool& rotate) const;   // what the minimap needs this frame: 1 the view, 2 the trail

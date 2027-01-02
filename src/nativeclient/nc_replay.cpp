@@ -142,11 +142,6 @@ const std::string* ReplaySession::newInfo() {
   return &clock_.info;
 }
 
-int ReplaySession::hit(double x, double y, double& fraction) const {
-  fraction = 0;
-  return clocked_ ? core_.api().hit(x, y, &fraction) : -1;
-}
-
 void ReplaySession::close() {
   if (begun_) core_.api().end();
   begun_ = ready_ = clocked_ = false;

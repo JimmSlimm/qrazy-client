@@ -1,6 +1,25 @@
 {
   "releases": [
     {
+      "version": "1.1.0",
+      "date": "2027-01-02",
+      "added": [
+        "Windows and Linux: During a replay, the mouse wheel scrolls the open chat or console."
+      ],
+      "changed": [
+        "Linux: Exporting a config no longer replaces an existing file. The new file gets a number after its name instead.",
+        "Windows and Linux: Holding Tab outside a native match now shows the same board as the browser version.",
+        "Windows and Linux: The frame rate limit and VSync settings are also saved while the Qrazy window is in the background.",
+        "Windows and Linux: The hand pointer stays while you drag the replay's timeline, also when the mouse leaves the bar.",
+        "Linux: Alt+Enter also works with the Enter key of the number pad in the menu."
+      ],
+      "fixed": [
+        "Windows and Linux: The console key and the Enter key in chat now work in a replay opened before you have played a map.",
+        "Windows and Linux: A map file you put in the game folder yourself is never deleted as an old version of a requested map.",
+        "Windows: If text could not be copied, the game now says so."
+      ]
+    },
+    {
       "version": "1.0.7",
       "date": "2027-01-01",
       "added": [],

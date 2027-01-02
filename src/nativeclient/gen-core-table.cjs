@@ -66,7 +66,7 @@ function generate(dir) {
 }
 
 const RECORD_ENTRY = ['core_frame', 'core_capabilities'];   // interface/core_records.h
-// The record types the client announces (nc_coreload.cpp announceRecords, nc_gpuexec.cpp kExecTypes), all at version 1.
+// The record types the client announces (nc_coreload.cpp announceRecords, nc_gpuexec.cpp kExecTypes); the versions are theirs.
 function announcedRecords() {
   const block = (file, re) => { const m = re.exec(fs.readFileSync(path.join(__dirname, file), 'utf8')); if (!m) throw new Error('no record list in ' + file); return m[0].replace(/\/\/[^\n]*/g, ''); };
   const text = block('nc_gpuexec.cpp', /kExecTypes\[\][\s\S]*?\};/) + block('nc_coreload.cpp', /static void announceRecords\([^;{]*\) \{[\s\S]*?gpuExecutorCaps/);

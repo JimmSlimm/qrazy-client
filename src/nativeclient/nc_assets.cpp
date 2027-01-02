@@ -73,6 +73,15 @@ bool FileSource::readEntry(int a, unsigned index, std::vector<uint8_t>& out) con
   if (!mz_zip_reader_extract_to_mem(&z->z, index, out.data(), out.size(), 0)) { out.clear(); return false; }
   return true;
 }
+bool FileSource::readAtMost(const std::string& rel, size_t limit, std::vector<uint8_t>& out) const {
+  const std::string key = normName(rel);
+  for (int a = 0; a < (int)zips_.size(); ++a) {
+    const auto entry = zips_[a]->index.find(key); if (entry == zips_[a]->index.end()) continue;
+    { std::lock_guard<std::mutex> lock(zips_[a]->readerMutex); mz_zip_archive_file_stat st; if (!mz_zip_reader_file_stat(&zips_[a]->z, entry->second, &st) || st.m_uncomp_size > limit) return false; }
+    return readEntry(a, entry->second, out);
+  }
+  return false;
+}
 bool FileSource::mountFile(const std::string& virtualPath, const std::string& path, uint64_t offset, uint64_t size) { vfiles_.push_back({normName(virtualPath), path, offset, size}); return true; }
 
 bool FileSource::read(const std::string& rel, std::vector<uint8_t>& out, int* archive, std::string* actualName) const {
@@ -205,20 +214,22 @@ static IWICImagingFactory* wicFactory() {
   return factory.fac;
 }
 
-bool decodeEncodedImage(const uint8_t* data, size_t len, std::vector<uint8_t>& rgba, int& w, int& h) {
+bool decodeEncodedImage(const uint8_t* data, size_t len, std::vector<uint8_t>& rgba, int& w, int& h, int maxSide) {
   IWICImagingFactory* fac = wicFactory(); if (!fac) return false;
   IWICStream* st = nullptr; IWICBitmapDecoder* dec = nullptr; IWICBitmapFrameDecode* fr = nullptr; IWICFormatConverter* cv = nullptr; bool ok = false;
   if (SUCCEEDED(fac->CreateStream(&st)) && SUCCEEDED(st->InitializeFromMemory((WICInProcPointer)data, (DWORD)len)) &&
       SUCCEEDED(fac->CreateDecoderFromStream(st, nullptr, WICDecodeMetadataCacheOnDemand, &dec)) && SUCCEEDED(dec->GetFrame(0, &fr)) && SUCCEEDED(fac->CreateFormatConverter(&cv)) &&
       SUCCEEDED(cv->Initialize(fr, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) {
-    UINT uw, uh; cv->GetSize(&uw, &uh); w = (int)uw; h = (int)uh; rgba.resize((size_t)w * h * 4); ok = SUCCEEDED(cv->CopyPixels(nullptr, uw * 4, (UINT)rgba.size(), rgba.data()));
+    UINT uw, uh; cv->GetSize(&uw, &uh); w = (int)uw; h = (int)uh;
+    if (!maxSide || (uw <= (UINT)maxSide && uh <= (UINT)maxSide)) { rgba.resize((size_t)w * h * 4); ok = SUCCEEDED(cv->CopyPixels(nullptr, uw * 4, (UINT)rgba.size(), rgba.data())); }
   }
   if (cv) cv->Release(); if (fr) fr->Release(); if (dec) dec->Release(); if (st) st->Release();
   return ok;
 }
 #else
-bool decodeEncodedImage(const uint8_t* data, size_t len, std::vector<uint8_t>& rgba, int& w, int& h) {
-  int comp = 0; unsigned char* px = stbi_load_from_memory(data, (int)len, &w, &h, &comp, 4); if (!px) return false;
+bool decodeEncodedImage(const uint8_t* data, size_t len, std::vector<uint8_t>& rgba, int& w, int& h, int maxSide) {
+  int comp = 0; if (maxSide && (!stbi_info_from_memory(data, (int)len, &w, &h, &comp) || w > maxSide || h > maxSide)) return false;
+  unsigned char* px = stbi_load_from_memory(data, (int)len, &w, &h, &comp, 4); if (!px) return false;
   rgba.assign(px, px + (size_t)w * (size_t)h * 4); stbi_image_free(px); return w > 0 && h > 0;
 }
 #endif

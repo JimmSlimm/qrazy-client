@@ -20,3 +20,18 @@ class ImageStrengthSink : public CefV8Handler {
  }
  IMPLEMENT_REFCOUNTING(ImageStrengthSink);
 };
+// Browser process. True: the message was the page's ambient occlusion value (handled here).
+inline bool TakeImageStrength(CefProcessId source, CefRefPtr<CefFrame> frame, CefRefPtr<CefProcessMessage> msg){
+  if(source!=PID_RENDERER || !frame || !frame->IsMain() || msg->GetName()!="qrazy.imageStrength")return false;
+  auto args=msg->GetArgumentList();
+  if(args->GetSize()==1 && args->GetType(0)==VTYPE_INT){
+    int v=args->GetInt(0);
+    // Keep the 200 offset compatible with existing AO bridges.
+    if(v==-1) qrazyOcclusionAvailable.store(false);
+    else if(v>=200 && v<=300){
+      qrazyOcclusion.store(v-200);
+      qrazyOcclusionAvailable.store(true);
+    }
+  }
+  return true;
+}

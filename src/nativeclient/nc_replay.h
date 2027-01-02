@@ -57,7 +57,6 @@ public:
   void resize(uint32_t width, uint32_t height);
   uint32_t viewHeight() const { return viewHeight_; }
   const std::string* newInfo();   // the control bar's text when it changed since the last call
-  int hit(double x, double y, double& fraction) const;
   bool track() const { return track_; }
   const QcReplayInfo& info() const { return info_; }
   const ReplayClock& pageClock() const { return clock_; }

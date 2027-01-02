@@ -1,62 +1,8 @@
 bool Trusted(const CefString& url) {
-  CefURLParts parts;
-  if (!CefParseURL(url, parts) || !CefString(&parts.username).empty() || !CefString(&parts.password).empty()) return false;
-  if (localhost_mode && private_mode)
-    return CefString(&parts.scheme) == "https" && CefString(&parts.host) == "qrazy.localhost" &&
-      CefString(&parts.port) == "5173";
-  if (localhost_mode) {
-    return CefString(&parts.scheme) == "http" && CefString(&parts.host) == "localhost" &&
-      CefString(&parts.port) == "5173";
-  }
-  return CefString(&parts.scheme) == "https" && CefString(&parts.host) == "qrazy-game.onrender.com" &&
-    (CefString(&parts.port).empty() || CefString(&parts.port) == "443");
-}
-// scheme://host[:port] of a trusted URL.
-std::string SteamOrigin(const CefString& url) {
-  CefURLParts parts;
-  if (!CefParseURL(url, parts)) return "";
-  std::string origin = CefString(&parts.scheme).ToString() + "://" + CefString(&parts.host).ToString();
-  if (!CefString(&parts.port).empty()) origin += ":" + CefString(&parts.port).ToString();
-  return origin;
-}
-// A trusted-origin URL whose path is `path` (or starts with it when `prefix`).
-bool SteamPath(const CefString& url, const char* path, bool prefix = false) {
-  CefURLParts parts;
-  if (!Trusted(url) || !CefParseURL(url, parts)) return false;
-  const std::string value = CefString(&parts.path).ToString();
-  return prefix ? value.rfind(path, 0) == 0 : value == path;
-}
-// URLs the client may open in the real browser for Steam sign-in: the game's /auth/steam/ pages or Steam's OpenID page.
-bool SteamExternalUrl(const CefString& url) {
-  if (SteamPath(url, "/auth/steam/", true)) return true;
-  CefURLParts parts;
-  return CefParseURL(url, parts) && CefString(&parts.scheme) == "https" && CefString(&parts.host) == "steamcommunity.com" &&
-    CefString(&parts.username).empty() && CefString(&parts.password).empty() && CefString(&parts.path).ToString().rfind("/openid/", 0) == 0;
+  return PageRules::Trusted(url, !localhost_mode ? PageRules::Site::Live : private_mode ? PageRules::Site::PrivateDev : PageRules::Site::PlainDev);
 }
 CefRefPtr<CefDictionaryValue> Dict() { return CefDictionaryValue::Create(); }
 
-class Native final : public CefV8Handler {
- public:
-  bool Execute(const CefString&, CefRefPtr<CefV8Value>, const CefV8ValueList& args,
-               CefRefPtr<CefV8Value>& value, CefString& exception) override {
-    auto context = CefV8Context::GetCurrentContext();
-    auto frame = context ? context->GetFrame() : nullptr;
-    if (!frame || !frame->IsMain() || !Trusted(frame->GetURL()) || args.size() != 3 || !args[2]->IsString() || args[2]->GetStringValue().length()>1500000 ||
-        !args[0]->IsString() || !args[1]->IsInt()) { exception = "Unauthorized native bridge call"; return true; }
-    const auto op = args[0]->GetStringValue().ToString();
-    if (op != "model-import" && op != "file-list" && op != "pointer-lock-state" && op != "pointer-lock-activate" && op != "refresh-hz-get" && op != "native-window-get" && op != "native-window-set" && op != "vsync-get" && op != "vsync-set" && op != "max-fps-get" && op != "max-fps-set" && op != "background-max-fps-get" && op != "background-max-fps-set" && op != "capture" && op != "release" && op != "clock" && op != "quit" && op != "core-state" && op != "fullscreen-state" && op != "fullscreen-toggle" && op != "assets" && op != "status" && op != "restart-game" && op != "refresh-game" && op != "retry" && op != "diagnostics" && op != "clipboard-write" && op != "config-import" && op != "config-export" && op != "update-notice" && op != "update-state" && op != "update-check" && op != "update-stage" && op != "update-install" && op != "update-rollback" && op != "changelog" && op != "steam-start" && op != "steam-cancel") {
-      exception = "Unknown native operation"; return true;
-    }
-    auto message = CefProcessMessage::Create("qrazy-command-v1");
-    message->GetArgumentList()->SetString(0, op);
-    message->GetArgumentList()->SetInt(1, args[1]->GetIntValue());
-    message->GetArgumentList()->SetString(2,args[2]->GetStringValue());
-    frame->SendProcessMessage(PID_BROWSER, message);
-    value = CefV8Value::CreateUndefined(); return true;
-  }
- private:
-  IMPLEMENT_REFCOUNTING(Native);
-};
 
 #ifdef QRAZY_TRUE_CLIENT
 /* Dev-only (true client, Stage 2): qrazyFrame(ArrayBuffer) hands the page's game state to the browser process, where the native renderer reads it. One argument, at most 8 KB, trusted main frame only. */
@@ -108,8 +54,7 @@ class PageSink final : public CefV8Handler {
 #endif
 
 class App final : public CefApp, public CefRenderProcessHandler {
-  struct Binding { CefRefPtr<CefV8Context> context; CefRefPtr<CefV8Value> dispatch; };
-  std::map<int, Binding> bindings;
+  PageBridge bridge{Trusted};
   std::map<int, bool> native_browsers; /* browser id -> created as a windowed (native) browser; set from the host's extra_info */
  public:
   std::map<int, bool> hub_browsers, replay_browsers, replay_track_browsers;
@@ -172,7 +117,7 @@ class App final : public CefApp, public CefRenderProcessHandler {
     QrazyDate::Install(context, Trusted, [](double ms, bool date, bool time, bool seconds, int) {
       return CefString(QrazyDate::FormatWindows(ms, date, time, seconds));
     });
-    auto native = CefV8Value::CreateFunction("qrazyNative", new Native);
+    auto native = bridge.Function();
 #ifdef QRAZY_NATIVE_CLIENT
     context->GetGlobal()->SetValue("qrazyImageStrength", CefV8Value::CreateFunction("qrazyImageStrength", new ImageStrengthSink), V8_PROPERTY_ATTRIBUTE_READONLY);
     ResetImageBridge(frame);
@@ -193,45 +138,17 @@ class App final : public CefApp, public CefRenderProcessHandler {
 #ifdef QRAZY_TRUE_CLIENT
     context->GetGlobal()->SetValue("qrazyFrame", CefV8Value::CreateFunction("qrazyFrame", new FrameSink), V8_PROPERTY_ATTRIBUTE_READONLY);
 #endif
-    // Temporary bootstrap slot; removed before any website script runs. Dispatcher stays private.
-    context->GetGlobal()->SetValue("__qrazyBootstrap", native, V8_PROPERTY_ATTRIBUTE_NONE);
     // Temporary mode flag, read synchronously by the bridge and removed together with the bootstrap slot.
     const auto mode = native_browsers.find(browser->GetIdentifier());
     const bool native_mode = mode != native_browsers.end() && mode->second;
     if (native_mode) context->GetGlobal()->SetValue("__qrazyNativeWindow", CefV8Value::CreateBool(true), V8_PROPERTY_ATTRIBUTE_NONE);
-    CefRefPtr<CefV8Value> dispatch; CefRefPtr<CefV8Exception> exception;
-    bool ok = context->Eval(bridge_source + "(__qrazyBootstrap,'windows')", "qrazy-native-bridge", 1, dispatch, exception);
-    context->GetGlobal()->DeleteValue("__qrazyBootstrap");
+    const bool installed = bridge.Install(browser, context, native, bridge_source, "windows");
     if (native_mode) context->GetGlobal()->DeleteValue("__qrazyNativeWindow");
-    if (ok && dispatch && dispatch->IsFunction()) {
-      bindings[browser->GetIdentifier()] = {context, dispatch};
-      std::fprintf(stderr, "PROTOTYPE trusted main-frame bridge installed\n");
-    }
-    else std::fprintf(stderr, "PROTOTYPE bridge bootstrap failed\n");
+    std::fputs(installed ? "PROTOTYPE trusted main-frame bridge installed\n" : "PROTOTYPE bridge bootstrap failed\n", stderr);
   }
-  void OnContextReleased(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefRefPtr<CefV8Context> context) override {
-    auto it = bindings.find(browser->GetIdentifier());
-    if (frame->IsMain() && it != bindings.end() && it->second.context->IsSame(context)) bindings.erase(it);
-  }
+  void OnContextReleased(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefRefPtr<CefV8Context> context) override { bridge.ContextReleased(browser, frame, context); }
   bool OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefProcessId source, CefRefPtr<CefProcessMessage> message) override {
-    if (source != PID_BROWSER || message->GetName() != "qrazy-event-v1" || !frame->IsMain() || !Trusted(frame->GetURL())) return false;
-    auto it = bindings.find(browser->GetIdentifier());
-    if (it == bindings.end() || !it->second.context->IsValid()) return true;
-    auto& binding = it->second;
-    binding.context->Enter();
-    auto args = message->GetArgumentList();
-    CefV8ValueList values{CefV8Value::CreateString(args->GetString(0))};
-    if (args->GetSize() == 2 && args->GetType(1) == VTYPE_BINARY) {
-      auto bytes = args->GetBinary(1);
-      const size_t size = bytes->GetSize();
-      auto store = size && size <= 1048576 ? CefV8BackingStore::Create(size) : nullptr;
-      if (store && bytes->GetData(store->Data(), size, 0) == size) {
-        auto buffer = CefV8Value::CreateArrayBufferFromBackingStore(store);
-        if (buffer) values.push_back(buffer);
-      }
-    }
-    binding.dispatch->ExecuteFunction(nullptr, values);
-    binding.context->Exit(); return true;
+    return bridge.Deliver(browser, frame, source, message);
   }
  private:
   IMPLEMENT_REFCOUNTING(App);

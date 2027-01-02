@@ -21,7 +21,7 @@ static const uint16_t kExecTypes[] = {CR_LOG, CR_GPU_BLOB, CR_GPU_IMAGE, CR_GPU_
 void gpuExecutorCaps(uint8_t* out, uint32_t& n, uint32_t cap) {
   for (uint16_t t : kExecTypes) {
     if (cap - n < 4) return;
-    out[n++] = (uint8_t)t; out[n++] = (uint8_t)(t >> 8); out[n++] = 1; out[n++] = 0;
+    out[n++] = (uint8_t)t; out[n++] = (uint8_t)(t >> 8); out[n++] = t == CR_UI_ACTION ? 2 : 1; out[n++] = 0;   // 2: a click with a value, and the core has a replay's pointer
   }
 }
 

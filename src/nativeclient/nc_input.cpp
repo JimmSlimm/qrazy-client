@@ -215,8 +215,9 @@ uint32_t Input::keyFact(int scan, bool down, bool repeat, uint8_t use) const {
 
 
 
-void Input::replayNoteKey(int scan, bool down, bool repeat) { if (textFact) textFact(scan, down, repeat, CR_TEXT_KEY_NOTE); }
-void Input::replayTextKey(int scan, bool down, bool repeat) { if (textFact) textFact(scan, down, repeat, CR_TEXT_KEY_FIELD); }
+// Straight to the core, never through textFact: that exists only once a match with a HUD ran, and a replay can be the first thing the player opens. The caller follows the field's state (textSync).
+void Input::replayNoteKey(int scan, bool down, bool repeat) { keyFact(scan, down, repeat, CR_TEXT_KEY_NOTE); }
+void Input::replayTextKey(int scan, bool down, bool repeat) { keyFact(scan, down, repeat, CR_TEXT_KEY_FIELD); }
 
 // INPUT: the choice between the game and the text field is made here, at capture time.
 bool Input::keyScan(int scan, bool down, bool repeat, int64_t at) {

@@ -2,6 +2,7 @@
 // Native Windows QAS1 store; same asset accounting and renderer contract.
 // Serialized background I/O only. No game download or gameplay logic.
 #include <bcrypt.h>
+#include "../host_command.h"
 #include "../native_match.h"
 #include <condition_variable>
 #include <deque>
@@ -47,44 +48,36 @@ class Hash {
   bool Add(const void* data,size_t size){if(!started_)Start();return hash_&&size<=UINT32_MAX&&BCryptHashData(hash_,reinterpret_cast<PUCHAR>(const_cast<void*>(data)),static_cast<ULONG>(size),0)>=0;}
   std::string Finish(){unsigned char bytes[32];if(!hash_||BCryptFinishHash(hash_,bytes,32,0)<0)return {};static const char hex[]="0123456789abcdef";std::string value;for(auto b:bytes){value+=hex[b>>4];value+=hex[b&15];}return value;}
 };
-inline std::string Serialize(CefRefPtr<CefDictionaryValue> d){auto v=CefValue::Create();v->SetDictionary(d);return CefWriteJSON(v,JSON_WRITER_DEFAULT);}
+using HostOps::Error;using HostOps::ReplyEnvelope;using HostOps::Serialize;using HostOps::Success;using HostOps::Value;
 inline bool Digest(const std::string& value){return value.size()==64&&value.find_first_not_of("0123456789abcdef")==std::string::npos;}
-inline CefRefPtr<CefDictionaryValue> Error(const char* text){auto d=CefDictionaryValue::Create();d->SetBool("ok",false);d->SetString("error",text);return d;}
-inline CefRefPtr<CefDictionaryValue> Success(CefRefPtr<CefValue> value=nullptr){auto d=CefDictionaryValue::Create();d->SetBool("ok",true);if(value)d->SetValue("data",value);return d;}
-inline CefRefPtr<CefValue> Value(CefRefPtr<CefDictionaryValue> d){auto v=CefValue::Create();v->SetDictionary(d);return v;}
-inline CefRefPtr<CefDictionaryValue> ModelRead(CefRefPtr<CefListValue> args) {
-  if(!args||args->GetSize()!=1||args->GetType(0)!=VTYPE_STRING)return Error("Invalid model selection");
-  std::filesystem::path path(args->GetString(0).ToWString());auto ext=path.extension().wstring();
-  std::transform(ext.begin(),ext.end(),ext.begin(),[](wchar_t ch){return static_cast<wchar_t>(towlower(ch));});
-  if(!path.is_absolute()||ext!=L".glb"||!NoReparse(path))return Error("Expected a regular GLB file");
-  File file;if(!file.Open(path,GENERIC_READ,OPEN_EXISTING))return Error("Model file unavailable");
-  const auto size=file.Size();if(size<4||size>8ull*1024*1024)return Error("Model must be at most 8 MiB");
-  std::vector<char> bytes(static_cast<size_t>(size));if(!file.Read(bytes.data(),static_cast<DWORD>(size)))return Error("Model read failed");
-  if(std::memcmp(bytes.data(),"glTF",4)!=0)return Error("Expected a GLB file");
-  auto data=CefDictionaryValue::Create();data->SetBool("cancelled",false);data->SetString("name",path.filename().wstring());data->SetString("base64",CefBase64Encode(bytes.data(),bytes.size()));return Success(Value(data));
+// A file the player picked (file_list.h): [path, "ext;ext", largest size]. Paths come only from the host, never from the page.
+inline CefRefPtr<CefDictionaryValue> ReadChosen(CefRefPtr<CefListValue> args) {
+  if(!args||args->GetSize()!=3||args->GetType(0)!=VTYPE_STRING||args->GetType(1)!=VTYPE_STRING||args->GetType(2)!=VTYPE_INT)return Error("Invalid file selection");
+  const std::filesystem::path path(args->GetString(0).ToWString());const int limit=args->GetInt(2);
+  if(!path.is_absolute()||!FileAccess::HasType(args->GetString(0).ToString(),args->GetString(1).ToString())||!NoReparse(path))return Error("Expected a regular file of the chosen type");
+  File file;if(!file.Open(path,GENERIC_READ,OPEN_EXISTING))return Error("The file could not be opened");
+  const auto size=file.Size();
+  if(limit<1||limit>FileAccess::MaxBytes||size>static_cast<uint64_t>(limit))return Error(("The file is larger than "+(limit>=1048576?std::to_string(limit/1048576)+" MiB":std::to_string(limit)+" bytes")).c_str());
+  std::vector<char> bytes(static_cast<size_t>(size));if(size&&!file.Read(bytes.data(),static_cast<DWORD>(size)))return Error("The file could not be read");
+  auto data=CefDictionaryValue::Create();data->SetBool("cancelled",false);data->SetString("name",path.filename().wstring());data->SetInt("size",static_cast<int>(size));data->SetString("base64",bytes.empty()?CefString():CefBase64Encode(bytes.data(),bytes.size()));return Success(Value(data));
 }
-inline CefRefPtr<CefDictionaryValue> Config(const std::string& op,CefRefPtr<CefListValue> args) {
-  if(!args||args->GetSize()!=(op=="config-write"?2u:1u)||args->GetType(0)!=VTYPE_STRING)return Error("Invalid config selection");
-  std::filesystem::path path(args->GetString(0).ToWString());auto extension=path.extension().wstring();
-  std::transform(extension.begin(),extension.end(),extension.begin(),[](wchar_t ch){return static_cast<wchar_t>(towlower(ch));});
-  if(!path.is_absolute()||extension!=L".cfg"||!NoReparse(path))return Error("Expected a regular cfg file");
-  auto result=CefDictionaryValue::Create();result->SetBool("cancelled",false);
-  if(op=="config-read") {
-    File file;if(!file.Open(path,GENERIC_READ,OPEN_EXISTING)||file.Size()>AssetChunk)return Error("Config is unavailable or exceeds 1 MiB");
-    std::string text(static_cast<size_t>(file.Size()),'\0');if(!file.Read(text.data(),static_cast<DWORD>(text.size())))return Error("Config read failed");
-    if(text.rfind("\xef\xbb\xbf",0)==0)text.erase(0,3);
-    if(text.find('\0')!=std::string::npos||(!text.empty()&&!MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,text.data(),static_cast<int>(text.size()),nullptr,0)))return Error("Expected UTF-8 config text");
-    result->SetString("name",path.filename().wstring());result->SetString("text",text);
-  }else {
-    if(args->GetType(1)!=VTYPE_STRING)return Error("Invalid config text");std::string text=args->GetString(1);
-    if(text.size()>AssetChunk||text.find('\0')!=std::string::npos)return Error("Config exceeds 1 MiB or contains invalid text");
-    unsigned char random[16];if(BCryptGenRandom(nullptr,random,sizeof(random),BCRYPT_USE_SYSTEM_PREFERRED_RNG)<0)return Error("Config save unavailable");Hash hash;hash.Add(random,sizeof(random));
-    auto temp=path.parent_path()/(L"."+path.filename().wstring()+L"."+CefString(hash.Finish()).ToWString()+L".partial");
-    File file;if(!file.Open(temp,GENERIC_WRITE,CREATE_NEW,0))return Error("Config save unavailable");
-    bool ok=file.Write(text.data(),static_cast<DWORD>(text.size()))&&FlushFileBuffers(file.handle);file.Close();
-    if(ok&&NoReparse(path))ok=MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);else ok=false;
-    if(!ok){DeleteFileW(temp.c_str());return Error("Config replacement failed; original file retained");}
-  }return Success(Value(result));
+// A file to save: [folder, name, base64]; the name was checked by the host (FileAccess::SaveType). Never over an existing file: "name (2).ext" when taken. `saved`: where it is.
+inline CefRefPtr<CefDictionaryValue> WriteChosen(CefRefPtr<CefListValue> args,std::string& saved) {
+  const std::string name=args->GetString(1),type=FileAccess::SaveType(name);const CefString folder=args->GetString(0);
+  auto data=CefBase64Decode(args->GetString(2));std::vector<char> bytes(data?data->GetSize():0);
+  if(type.empty()||folder.empty()||bytes.size()>static_cast<size_t>(FileAccess::MaxBytes)||(bytes.empty()&&!args->GetString(2).empty()))return Error("This file cannot be saved");
+  if(!bytes.empty())data->GetData(bytes.data(),bytes.size(),0);
+  for(int n=1;n<1000;++n) {
+    const std::string leaf=n==1?name:name.substr(0,name.size()-type.size())+" ("+std::to_string(n)+")"+type;
+    const auto path=std::filesystem::path(folder.ToWString())/CefString(leaf).ToWString();
+    // CREATE_NEW also refuses a link of that name. The folder itself may be a link: Downloads is one on some PCs.
+    File file;file.handle=CreateFileW(path.c_str(),GENERIC_WRITE|DELETE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(file.handle==INVALID_HANDLE_VALUE){if(GetLastError()==ERROR_FILE_EXISTS||GetLastError()==ERROR_ALREADY_EXISTS)continue;break;}
+    if(!file.Write(bytes.data(),static_cast<DWORD>(bytes.size()))||!FlushFileBuffers(file.handle)){file.Close();DeleteFileW(path.c_str());break;}
+    saved=CefString(path.wstring()).ToString();
+    auto result=CefDictionaryValue::Create();result->SetBool("cancelled",false);result->SetString("name",leaf);return Success(Value(result));
+  }
+  return Error("Could not save to the Downloads folder");
 }
 struct Transfer {
   File file;Hash hash;
@@ -149,7 +142,9 @@ class Assets {
     for(const auto& leaf:{name,t.destination.stem().string()+".pk3"}){
       const auto target=directory_/std::filesystem::u8path(leaf);
       if(!NoReparse(target))continue;
-      if(MoveFileExW(t.temporary.c_str(),target.c_str(),MOVEFILE_WRITE_THROUGH))t.temporary.clear();
+      // `made`: this client wrote the file, so it may delete it again. An identical file that was there already is the player's own, unless an entry says otherwise.
+      bool made=MoveFileExW(t.temporary.c_str(),target.c_str(),MOVEFILE_WRITE_THROUGH)!=0;
+      if(made)t.temporary.clear();else made=Made("map").count(CefString(leaf).ToWString())!=0;
       if(!Verify(target,t.size,d->GetString("sha256"))){
         if(t.temporary.empty())return false;
         continue;
@@ -159,7 +154,7 @@ class Assets {
       if(!index.file.Open(temp,GENERIC_WRITE,CREATE_NEW))return false;
       index.temporary=temp;
       auto meta=d->Copy(false);
-      meta->SetString("pk3",leaf);
+      meta->SetString("pk3",leaf);meta->SetBool("made",made);
       if(!SaveHeader(index.file,meta))return false;
       index.file.Close();
       if(!NoReparse(t.destination)||!MoveFileExW(temp.c_str(),t.destination.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))return false;
@@ -234,33 +229,60 @@ class Assets {
     src->file.Close();
     if(hash.Finish()==src->expected)PublishMap(t,name,d);
   }
-  // Only these files can ever be deleted for the page: maps players requested, never another map or a player's own.
-  static bool RequestedMap(const std::string& name){
-    if(name.size()!=24||name.rfind("req-",0)!=0||name.substr(20)!=".pk3")return false;
-    return name.find_first_not_of("0123456789abcdef",4)==20;
-  }
-  std::vector<std::string> RequestedMaps()const{
-    std::vector<std::string> names;std::error_code ec;
-    for(std::filesystem::directory_iterator it(directory_,ec),end;!ec&&it!=end&&names.size()<1000;it.increment(ec)){
-      const auto wide=it->path().filename().wstring();if(wide.size()!=24)continue;
-      std::string name;for(wchar_t c:wide)name+=c<128?static_cast<char>(c):'?';
-      if(RequestedMap(name))names.push_back(name);
-    }
-    return names;
-  }
-  int RemoveRequestedMaps(const std::vector<std::string>& names){
-    std::vector<std::string> removed;
-    for(const auto& name:names){const auto path=directory_/name;if(NoReparse(path)&&DeleteFileW(path.c_str()))removed.push_back(name);}   // (one in use stays until the next start)
-    if(removed.empty())return 0;
-    // Their index entries go too (one left behind only says the map is not stored).
-    std::vector<std::filesystem::path> stale;std::error_code ec;
+  struct Written {std::string key;int size=0;std::vector<std::filesystem::path> entries;};
+  /* The files of a kind that this client certainly wrote itself, by name, with their index entries. Assets are inside their own .asset file. A map is a pk3 next to its index, and a player may have put the
+     same pk3 there first: then the index says so (made), or, from clients before that note, was not written right after the file. */
+  std::map<std::wstring,Written> Made(const std::string& kind){
+    std::map<std::wstring,Written> found;std::map<std::wstring,std::vector<std::filesystem::path>> entries;std::error_code ec;
+    const auto ticks=[](const FILETIME& t){return static_cast<int64_t>((static_cast<uint64_t>(t.dwHighDateTime)<<32)|t.dwLowDateTime);};
+    constexpr int64_t second=10000000;
     for(std::filesystem::directory_iterator it(directory_,ec),end;!ec&&it!=end;it.increment(ec)){
-      std::error_code fec;if(it->path().extension()!=".asset"||!NoReparse(it->path())||std::filesystem::file_size(it->path(),fec)!=AssetHeader||fec)continue;
-      auto d=QrazyNativeMatch::NativeAssetHeader(it->path());if(!d||d->GetString("kind")!="map")continue;
-      const std::string leaf=d->GetString("pk3");if(std::find(removed.begin(),removed.end(),leaf)!=removed.end())stale.push_back(it->path());
+      const auto index=it->path();WIN32_FILE_ATTRIBUTE_DATA info{},file{};
+      if(index.extension()!=".asset"||!NoReparse(index)||!GetFileAttributesExW(index.c_str(),GetFileExInfoStandard,&info)||(info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))continue;
+      auto d=QrazyNativeMatch::NativeAssetHeader(index);if(!d||d->GetString("kind")!=kind||d->GetType("size")!=VTYPE_INT)continue;
+      const std::string key=d->GetString("key");const int size=d->GetInt("size");const uint64_t stored=(static_cast<uint64_t>(info.nFileSizeHigh)<<32)|info.nFileSizeLow;
+      if(!Key(kind,key)||size<1||size>Limit(kind)||Filename(kind,key)!=index)continue;
+      if(!d->HasKey("pk3")){if(stored==AssetHeader+static_cast<uint64_t>(size))found[index.filename().wstring()]={key,size,{}};continue;}
+      const std::string leaf=d->GetString("pk3");if(kind!="map"||stored!=AssetHeader||!QrazyNativeMatch::MapLeaf(leaf))continue;
+      const std::wstring name=CefString(leaf).ToWString();const auto path=directory_/name;
+      if(!NoReparse(path)||!GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&file)||(file.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||((static_cast<uint64_t>(file.nFileSizeHigh)<<32)|file.nFileSizeLow)!=static_cast<uint64_t>(size))continue;
+      const int64_t age=ticks(info.ftLastWriteTime)-ticks(file.ftLastWriteTime);if(age<-2*second)continue;   // the file was changed after its entry
+      entries[name].push_back(index);
+      if(d->HasKey("made")?d->GetType("made")==VTYPE_BOOL&&d->GetBool("made"):age<=60*second)found[name]={key,size,{}};
     }
-    for(const auto& path:stale)DeleteFileW(path.c_str());
-    return static_cast<int>(removed.size());
+    for(auto& [name,written]:found){const auto at=entries.find(name);if(at!=entries.end())written.entries=at->second;}
+    return found;
+  }
+  CefRefPtr<CefDictionaryValue> Files(const std::string& op,CefRefPtr<CefDictionaryValue> query){
+    const std::string kind=HostOps::Text(query,"kind");if(!Limit(kind))return Error("Invalid asset kind");
+    auto result=CefDictionaryValue::Create();auto list=CefListValue::Create();size_t n=0;
+    if(op=="files.list"){
+      for(const char* name:{"prefix","after"})if((query->HasKey(name)&&query->GetType(name)!=VTYPE_STRING)||query->GetString(name).length()>240)return Error("Invalid file query");
+      const std::wstring prefix=query->GetString("prefix").ToWString(),after=query->GetString("after").ToWString();
+      const auto wanted=[&](const std::wstring& name){return name.compare(0,prefix.size(),prefix)==0&&name>after;};
+      bool any=false,more=false;std::error_code ec;   // most questions are about a few files: nothing is read when there is none
+      for(std::filesystem::directory_iterator it(directory_,ec),end;!ec&&it!=end&&!any;it.increment(ec))any=wanted(it->path().filename().wstring());
+      if(any)for(const auto& [name,written]:Made(kind))if(wanted(name)){
+        if(n==1000){more=true;break;}
+        auto row=CefDictionaryValue::Create();row->SetString("name",name);row->SetString("key",written.key);row->SetInt("size",written.size);list->SetDictionary(n++,row);
+      }
+      result->SetList("files",list);result->SetBool("more",more);return Success(Value(result));
+    }
+    auto names=query->GetType("names")==VTYPE_LIST?query->GetList("names"):nullptr;
+    if(!names||!names->GetSize()||names->GetSize()>1000)return Error("Invalid file list");
+    std::vector<std::wstring> asked;
+    for(size_t i=0;i<names->GetSize();++i){
+      const std::wstring name=names->GetType(i)==VTYPE_STRING?names->GetString(i).ToWString():std::wstring();
+      if(name.empty()||name.size()>240||name.find_first_of(L"/\\:\"<>|?*")!=std::wstring::npos||std::any_of(name.begin(),name.end(),[](wchar_t c){return c<32||c==127;}))return Error("Invalid file list");
+      asked.push_back(name);
+    }
+    auto made=Made(kind);
+    for(const auto& name:asked){   // a name only selects; the files are the client's own list
+      const auto at=made.find(name);if(at==made.end()||!DeleteFileW((directory_/at->first).c_str()))continue;   // (one in use stays until the next start)
+      for(const auto& entry:at->second.entries)DeleteFileW(entry.c_str());   // one left behind only says the file is not stored
+      list->SetString(n++,name);made.erase(at);
+    }
+    result->SetList("removed",list);return Success(Value(result));
   }
   bool Idle()const{return transfers_.empty();}
   const std::filesystem::path& Directory()const{return directory_;}
@@ -284,17 +306,7 @@ class Assets {
       }
       auto value=CefValue::Create();value->SetList(results);return Success(value);
     }
-    if(op=="listRequestedMaps") {
-      auto list=CefListValue::Create();size_t n=0;for(const auto& name:RequestedMaps())list->SetString(n++,name);
-      auto value=CefValue::Create();value->SetList(list);return Success(value);
-    }
-    if(op=="removeRequestedMaps") {
-      auto list=args->GetSize()==1&&args->GetType(0)==VTYPE_LIST?args->GetList(0):nullptr;
-      if(!list||!list->GetSize()||list->GetSize()>1000)return Error("Invalid map list");
-      std::vector<std::string> names;
-      for(size_t i=0;i<list->GetSize();++i){std::string name=list->GetType(i)==VTYPE_STRING?list->GetString(i).ToString():std::string();if(!RequestedMap(name))return Error("Invalid map list");names.push_back(name);}
-      auto value=CefValue::Create();value->SetInt(RemoveRequestedMaps(names));return Success(value);
-    }
+    if(op=="files.list"||op=="files.remove")return Files(op,args->GetSize()==1&&args->GetType(0)==VTYPE_DICTIONARY?args->GetDictionary(0):nullptr);
     if(op=="has"||op=="openRead") {
       if(args->GetSize()!=2||args->GetType(0)!=VTYPE_STRING||args->GetType(1)!=VTYPE_STRING)return Error("Invalid asset key");
       std::string kind=args->GetString(0),key=args->GetString(1);if(!Key(kind,key))return Error("Invalid asset key");
@@ -360,14 +372,7 @@ class Assets {
     return Error("Unknown asset operation");
   }
 };
-inline CefRefPtr<CefDictionaryValue> ReplyEnvelope(int id, CefRefPtr<CefDictionaryValue> result) {
-  auto reply=CefDictionaryValue::Create();
-  reply->SetString("type","reply");
-  reply->SetInt("id",id);
-  reply->SetDictionary("value",result);
-  return reply;
-}
-struct AssetJob {int id;unsigned epoch;std::string op;CefString response;CefRefPtr<CefListValue> args;CefRefPtr<CefBinaryValue> binary;};
+struct AssetJob {int id;unsigned epoch;std::string op;CefString response;CefRefPtr<CefListValue> args;CefRefPtr<CefBinaryValue> binary;std::string saved;};
 class AssetWorker {
   Assets assets_;std::thread thread_;std::mutex mutex_;std::condition_variable wake_;
   std::deque<AssetJob> queue_,replies_;bool stopping_=false;size_t pending_=0;
@@ -388,15 +393,15 @@ class AssetWorker {
         continue;
       }
       wake_.wait(lock,[&]{return stopping_||!queue_.empty();});if(stopping_)break;job=std::move(queue_.front());queue_.pop_front();}if(job.op=="reset"||job.epoch==epoch.load()){
-      auto result=job.op=="model-read"?ModelRead(job.args):job.op=="config-read"||job.op=="config-write"?Config(job.op,job.args):job.op=="readBinary"?assets_.Call("readChunk",job.args,&job.binary):assets_.Call(job.op,job.args);
+      auto result=job.op=="file-read"?ReadChosen(job.args):job.op=="file-write"?WriteChosen(job.args,job.saved):job.op=="readBinary"?assets_.Call("readChunk",job.args,&job.binary):assets_.Call(job.op,job.args);
       if(job.id){
         auto value=CefValue::Create();
         value->SetDictionary(ReplyEnvelope(job.id,result));
         job.response=CefWriteJSON(value,JSON_WRITER_DEFAULT);
       }
     }{std::lock_guard<std::mutex> lock(mutex_);--pending_;if(job.id&&!job.response.empty())replies_.push_back(std::move(job));}}assets_.Reset();});return true;}
-  bool Submit(int id,const std::string& op,CefRefPtr<CefListValue> args){std::lock_guard<std::mutex> lock(mutex_);if(!thread_.joinable()||stopping_||pending_>=16)return false;++pending_;queue_.push_back({id,epoch.load(),op,{},args->Copy()});wake_.notify_one();return true;}
-  void Reset(){++epoch;std::lock_guard<std::mutex> lock(mutex_);pending_-=queue_.size();queue_.clear();replies_.clear();if(thread_.joinable()&&!stopping_){++pending_;queue_.push_back({0,epoch.load(),"reset",{},nullptr});wake_.notify_one();}}
+  bool Submit(int id,const std::string& op,CefRefPtr<CefListValue> args){std::lock_guard<std::mutex> lock(mutex_);if(!thread_.joinable()||stopping_||pending_>=16)return false;++pending_;queue_.push_back({id,epoch.load(),op,{},args->Copy(),nullptr,{}});wake_.notify_one();return true;}
+  void Reset(){++epoch;std::lock_guard<std::mutex> lock(mutex_);pending_-=queue_.size();queue_.clear();replies_.clear();if(thread_.joinable()&&!stopping_){++pending_;queue_.push_back({0,epoch.load(),"reset",{},nullptr,nullptr,{}});wake_.notify_one();}}
   std::deque<AssetJob> Take(){std::lock_guard<std::mutex> lock(mutex_);std::deque<AssetJob> result;result.swap(replies_);return result;}
   void Stop(){{std::lock_guard<std::mutex> lock(mutex_);stopping_=true;wake_.notify_one();}if(thread_.joinable()){CancelSynchronousIo(thread_.native_handle());thread_.join();}std::lock_guard<std::mutex> lock(mutex_);queue_.clear();replies_.clear();pending_=0;}
 };

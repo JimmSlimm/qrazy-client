@@ -4,6 +4,7 @@
 #include "nc_vk.h"
 #include "nc_assets.h"
 #include "nc_gpuexec.h"
+#include "nc_page_object.h"
 #include <functional>
 #include <memory>
 #include <string>
@@ -52,7 +53,6 @@ class World {
   void updateShadows(const QcShadow* shadows, int count);
   // Avatars (other players, the ghost): the host makes one node per part and writes the core's pose records into them.
   int addAvatarBody(const float rgb[3], int uniqueId);   // the core's ghost body (model 13) in this linear colour
-  bool addCharacter(const std::string& id, const std::vector<uint8_t>& file, const std::vector<uint8_t>& skin, int w, int h);   // a player model and its skin's pixels: the core draws every player who chose it from the next frame on
   int addAvatarGun(int weapon, int uniqueId);   // a held-gun node (model 14, the mesh named by the weapon number); -1 when there is no mesh
   int addAvatarAccessory(const float rgb[3], int uniqueId);   // rc_model_avatar_surface in this linear colour
   int addPlate(const uint8_t* rgba, int w, int h);   // a unit quad facing +z with this straight-alpha image
@@ -60,8 +60,9 @@ class World {
   int addRaceFlag();
   void setRaceFlag(int handle, const double pos[3], int kind, bool taken, bool expected, double markerScale = 1.0);
   void updateAvatarPoses(const QcPeerNode* parts, const int* handles, int count);
-  int addViewWeaponGlb(const std::vector<uint8_t>& glb, double scale);   // /custommodel: fitted by rc_fit_standard(scale)
-  int addObjectGlb(const std::vector<uint8_t>& glb, double size, uint32_t glow);   // /custompickup
+  // Something the page gave the match: the core makes of it what it is. handle < 0: refused, or image >= 0: that file holds an image the core wants unpacked first. weapon > 0: its view model is `handle` from now on, or its own again (own).
+  struct Given { int handle = -1, image = -1, weapon = 0; double at = 0, bytes = 0; bool own = false; };
+  Given give(const PageObject& object, const double feet[3], double yaw);
   void setLoadOptions(int picmip, bool mapFx);   // r_picmip, r_mapFx: read by load()
   void stopGraphics();
   const char* takeGraphicsNotice();

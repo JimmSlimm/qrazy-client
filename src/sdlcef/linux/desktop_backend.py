@@ -7,6 +7,9 @@ import base64, hashlib, json, os, pathlib, re, stat, struct, sys, time, uuid
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
 
 HEADER, CHUNK = 4096, 1048576
+LINE = 12000000  # one request; the host allows more than 1.5 million characters for a saved file only
+PICK = 8*CHUNK
+SAVE_TYPES = ('.qdemo','.cfg','.json','.txt','.png')
 LIMITS = {'map': 512*CHUNK, 'sound': 64*CHUNK, 'shader': 512*CHUNK, 'texture': 512*CHUNK, 'model': 16*CHUNK}
 TOTAL, RESERVE = 16*1024**3, 1024**3
 
@@ -53,8 +56,7 @@ def map_leaf(key):
 def valid_leaf(name):
     return isinstance(name,str) and 4<len(name.encode())<=240 and name.lower().endswith('.pk3') and not re.search(r'[\x00-\x1f\x7f/\\:"<>|?*]',name)
 
-# Only these files can ever be deleted for the page: maps players requested, never another map or a player's own.
-def requested_map(name): return isinstance(name,str) and bool(re.fullmatch(r'req-[a-f0-9]{16}\.pk3',name))
+def plain_name(name): return isinstance(name,str) and 0<len(name.encode('utf-8','replace'))<=240 and name not in ('.','..') and not re.search(r'[\x00-\x1f\x7f/\\:]',name)
 
 def asset_header(f):
     header=read_all(f,HEADER)
@@ -116,15 +118,16 @@ class Assets:
             for leaf in (name,index.stem+'.pk3'):
                 target=self.directory/leaf
                 if target.is_symlink(): continue
-                try: os.link(temp,target)
-                except FileExistsError: pass
+                # `made`: this client wrote the file, so it may delete it again. An identical file that was there already is the player's own, unless an entry says otherwise.
+                try: os.link(temp,target); made=True
+                except FileExistsError: made=leaf in self.made('map')
                 with open_file(target,os.O_RDONLY|os.O_NONBLOCK) as check:
                     if os.fstat(check.fileno()).st_size!=data['size']: continue
                     sha=hashlib.sha256()
                     for chunk in iter(lambda: check.read(CHUNK),b''): sha.update(chunk)
                     if sha.hexdigest()!=data['sha256']: continue
                 with open_file(meta,os.O_RDWR|os.O_CREAT|os.O_EXCL) as f:
-                    write_header(f,dict(data,pk3=leaf))
+                    write_header(f,dict(data,pk3=leaf,made=made))
                 sync_directory(self.directory)
                 os.replace(meta,index)
                 sync_directory(self.directory)
@@ -254,23 +257,86 @@ class Assets:
             if token in self.transfers: self.dispose(token)
             raise
     def abortWrite(self,token): self.transfer(token,'write'); self.dispose(token)
-    def listRequestedMaps(self): return sorted(p.name for p in self.directory.glob('req-*.pk3') if requested_map(p.name))[:1000]
-    def removeRequestedMaps(self, names):
-        if not isinstance(names,list) or not 1 <= len(names) <= 1000 or not all(requested_map(n) for n in names): raise ValueError('Invalid map list')
-        removed=set()
-        for name in names:
-            path=self.directory/name
+    def made(self, kind):
+        """The files of a kind that this client certainly wrote itself: {name: (key, size, its index files)}.
+
+        Assets are inside their own .asset file. A map is a pk3 next to its index, and a player may have put the same pk3
+        there first: then the index says so (made), or, from clients before that note, was not written right after the file.
+        """
+        found,entries={},{}
+        for index in self.directory.glob('*.asset'):
             try:
-                if stat.S_ISREG(path.lstat().st_mode): path.unlink(); removed.add(name)
-            except OSError: continue
-        # Their index entries go too (one left behind only says the map is not stored).
-        for index in self.directory.glob('*.asset') if removed else ():
-            try:
-                if index.lstat().st_size!=HEADER: continue
+                info=index.lstat()
+                if not stat.S_ISREG(info.st_mode): continue
                 with open_file(index,os.O_RDONLY) as f: data=asset_header(f)
-                if data.get('kind')=='map' and data.get('pk3') in removed: index.unlink()
-            except (OSError,ValueError): continue
-        return len(removed)
+                key,size=data.get('key'),data.get('size')
+                if data.get('kind')!=kind or not integer(size) or not 1<=size<=LIMITS[kind] or self.filename(kind,key)!=index: continue
+                if 'pk3' not in data:
+                    if info.st_size==HEADER+size: found[index.name]=(key,size,[])
+                    continue
+                name=data['pk3']
+                if kind!='map' or info.st_size!=HEADER or not valid_leaf(name): continue
+                file=(self.directory/name).lstat(); age=info.st_mtime-file.st_mtime
+                if not stat.S_ISREG(file.st_mode) or file.st_size!=size or age<-2: continue
+                entries.setdefault(name,[]).append(index)
+                if data.get('made') is True or 'made' not in data and age<=60: found[name]=(key,size,entries[name])
+            except (OSError,ValueError,TypeError,KeyError): continue
+        return found
+    def files(self, op, query):
+        kind=query.get('kind') if isinstance(query,dict) else None
+        if not isinstance(kind,str) or kind not in LIMITS: raise ValueError('Invalid asset kind')
+        if op=='files.list':
+            prefix,after=query.get('prefix',''),query.get('after','')
+            if not all(isinstance(v,str) and len(v)<=240 for v in (prefix,after)): raise ValueError('Invalid file query')
+            wanted=lambda name: name.startswith(prefix) and name>after
+            # Most questions are about a few files: nothing is read when there is none.
+            if not any(wanted(name) for name in os.listdir(self.directory)): return dict(files=[],more=False)
+            found=sorted((name,key,size) for name,(key,size,_) in self.made(kind).items() if wanted(name))
+            return dict(files=[dict(name=n,key=k,size=s) for n,k,s in found[:1000]],more=len(found)>1000)
+        names=query.get('names')
+        if not isinstance(names,list) or not 1<=len(names)<=1000 or not all(plain_name(n) for n in names): raise ValueError('Invalid file list')
+        made,removed=self.made(kind),[]
+        for name in sorted(set(names)&made.keys()):  # a name only selects; the files are the client's own list
+            try: (self.directory/name).unlink()
+            except OSError: continue
+            removed.append(name)
+        # Their index entries go too (one left behind only says the file is not stored).
+        for name in removed:
+            for index in made[name][2]:
+                try: index.unlink()
+                except OSError: pass
+        return dict(removed=removed)
+
+def chosen_file(path, types):
+    path=pathlib.Path(path)
+    if not path.is_absolute() or path.suffix.lower()[1:] not in types.split(';') or not path.suffix or path.is_symlink(): raise ValueError('Expected a regular file of the chosen type')
+    return path
+
+# Paths come only from the system's file window, never from the page.
+def read_chosen(path, types, limit):
+    path=chosen_file(path,types)
+    if not integer(limit) or not 1<=limit<=PICK: raise ValueError('Invalid size limit')
+    with open_file(path,os.O_RDONLY|os.O_NONBLOCK) as f:
+        size=os.fstat(f.fileno()).st_size
+        if size>limit: raise ValueError('The file is larger than '+(str(limit//CHUNK)+' MiB' if limit>=CHUNK else str(limit)+' bytes'))
+        data=read_all(f,size)
+    return dict(cancelled=False,name=path.name,size=size,base64=base64.b64encode(data).decode('ascii'))
+
+def write_chosen(path, types, text):
+    path=chosen_file(path,types[1:])
+    if types not in SAVE_TYPES: raise ValueError('This file type cannot be saved')
+    data=base64.b64decode(text,validate=True)
+    if len(data)>PICK: raise ValueError('The file is too large')
+    # Never over an existing file, also when the save window offered to replace it: a free name next to it.
+    for n in range(1,1000):
+        target=path if n==1 else path.with_name(path.stem+' ('+str(n)+')'+path.suffix)
+        try: f=open_file(target,os.O_RDWR|os.O_CREAT|os.O_EXCL,0o644)
+        except FileExistsError: continue
+        try:
+            with f: write_all(f,data); os.fsync(f.fileno())
+        except Exception: target.unlink(missing_ok=True); raise
+        return dict(cancelled=False,name=target.name)
+    raise ValueError('No free file name in this folder')
 
 DEMO_TYPE = 'application/x-qrazy-demo'
 
@@ -404,7 +470,7 @@ def serve(profile,update_fd=None):
     import fcntl
     lock=open_file(safe_directory(profile)/'desktop-worker.lock',os.O_RDWR|os.O_CREAT)
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    operations={'has':2,'hasMaps':1,'openRead':2,'readChunk':1,'closeRead':1,'beginWrite':1,'writeChunk':2,'finishWrite':1,'abortWrite':1,'listRequestedMaps':0,'removeRequestedMaps':1}
+    operations={'has':2,'hasMaps':1,'openRead':2,'readChunk':1,'closeRead':1,'beginWrite':1,'writeChunk':2,'finishWrite':1,'abortWrite':1}
     try: refresh_packaged_launcher(profile)
     except (OSError,ValueError,SyntaxError) as error:
         print('Qrazy launcher refresh failed: '+str(error),file=sys.stderr)
@@ -430,7 +496,7 @@ def serve(profile,update_fd=None):
             line=sys.stdin.buffer.readline()
             if not line: break
             try:
-                if len(line)>1500000: raise ValueError('Request too large')
+                if len(line)>LINE: raise ValueError('Request too large')
                 request=json.loads(line); op,args=request['op'],request['args']
                 if op=='reset': assets.reset(); value=None
                 elif op=='readBinary' and isinstance(args,list) and len(args)==1:
@@ -455,36 +521,9 @@ def serve(profile,update_fd=None):
                     value=None
                 elif op.startswith('update-') and update_fd is None:
                     value=run_update(profile,lock,op,args,sys.stdin.buffer)
-                elif op=='model-read':
-                    path=pathlib.Path(args[0])
-                    if len(args)!=1 or not path.is_absolute() or path.suffix.lower()!='.glb' or path.is_symlink(): raise ValueError('Expected a regular GLB file')
-                    with open_file(path,os.O_RDONLY) as f:
-                        size=os.fstat(f.fileno()).st_size
-                        if size<4 or size>8*CHUNK: raise ValueError('Model must be at most 8 MiB')
-                        data=f.read(8*CHUNK+1)
-                    if len(data)!=size or data[:4]!=b'glTF': raise ValueError('Expected a GLB file')
-                    value=dict(cancelled=False,name=path.name,base64=base64.b64encode(data).decode('ascii'))
-                elif op in ('config-read','config-write'):
-                    # Paths come only from SDL's native picker, never renderer args.
-                    path=pathlib.Path(args[0])
-                    if not path.is_absolute() or path.suffix.lower()!='.cfg' or path.is_symlink(): raise ValueError('Expected a regular cfg file')
-                    if op=='config-read':
-                        with open_file(path,os.O_RDONLY) as f:
-                            if os.fstat(f.fileno()).st_size>CHUNK: raise ValueError('Config exceeds 1 MiB')
-                            data=f.read(CHUNK+1)
-                            if len(data)>CHUNK: raise ValueError('Config exceeds 1 MiB')
-                        text=data.decode('utf-8-sig')
-                        if '\0' in text: raise ValueError('Invalid config text')
-                        value=dict(cancelled=False,name=path.name,text=text)
-                    else:
-                        data=args[1].encode()
-                        if len(data)>CHUNK or b'\0' in data: raise ValueError('Invalid config text')
-                        temp=path.with_name('.'+path.name+'.'+str(uuid.uuid4())+'.partial')
-                        try:
-                            with open_file(temp,os.O_RDWR|os.O_CREAT|os.O_EXCL) as f: write_all(f,data);os.fsync(f.fileno())
-                            os.replace(temp,path);sync_directory(path.parent)
-                        finally: temp.unlink(missing_ok=True)
-                        value=dict(cancelled=False)
+                elif op in ('files.list','files.remove') and len(args)==1: value=assets.files(op,args[0])
+                elif op=='file-read': value=read_chosen(*args)
+                elif op=='file-write': value=write_chosen(*args)
                 elif op in operations and isinstance(args,list) and len(args)==operations[op]: value=getattr(assets,op)(*args)
                 else: raise ValueError('Unknown desktop operation')
                 result=dict(ok=True,data=value)

@@ -138,12 +138,6 @@ void ReplayView::setPixelDensity(float density) {
   hud_.setPixelDensity(density);
 }
 
-int ReplayView::hit(double x, double y, double& fraction) const {
-  const double scale = hudReady_ ? hud_.uiScale() : 1.0;
-  CoreDispatchScope dispatch(replay_.core().dispatch());
-  return replay_.hit(x / scale, y / scale, fraction);
-}
-
 int ReplayView::prepare() {
   const int remaining = replay_.prepare();
   if (remaining || !audioReady_ || preloaded_) return remaining;

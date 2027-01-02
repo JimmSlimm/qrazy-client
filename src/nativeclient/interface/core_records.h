@@ -87,7 +87,8 @@ enum {
                              grow at its end. Load tables (SC_OP_WORLD / GROUP / READY) stay valid until that group is built or retired again, frame tables until the next SC_OP_FRAME, the
                              minimap's until the next SC_OP_MINIMAP. The frame ops allocate nothing. */
   CR_HUD_LIST = 37,       /* core -> client, the answer to CR_HUD_FRAME and to CR_HUD_OP_RESET (step 5): v1 = CrHudAnswer. Only for a client that announced it */
-  CR_UI_ACTION = 38,      /* core -> client, the answer to a CR_POINTER (step 5): v1 [what u8: 1 = the page's click: [element u32][index i32]; 2 = open a web address: [UTF-8]] */
+  CR_UI_ACTION = 38,      /* core -> client, the answer to a CR_POINTER (step 5): v1 [what u8: 1 = the page's click: [element u32][index i32]; 2 = open a web address: [UTF-8]];
+                             v2 (only for a client that announced version 2, which also leaves a replay's pointer to the core: send it all of it) [3 = the page's click with a value: [element u32][index i32][value f64]] */
   CR_SOUND_LIST = 39,     /* core -> client, the answer to CR_SOUND_OP_OPEN and CR_SOUND_OP_FRAME (step 6): v1 = CrSoundAnswer. Only for a client that announced it */
   CR_SOUND_PCM = 40,      /* core -> client, the answer to CR_SOUND_OP_RENDER (step 6): v1 [status u8: 0 ok, 1 unavailable, 2 the destination is too small][frames u32: written, or needed with status 2]
                              [rate u32: the samples' own rate, not always the asked one] */
@@ -186,10 +187,15 @@ enum { SC_OBJ_PICKUP = 1, SC_OBJ_PICKUP_FILE = 2, SC_OBJ_MODEL = 3, SC_OBJ_BOARD
        SC_OBJ_HOOK = 38, SC_OBJ_HOOK_END = 39, SC_OBJ_FX_UPDATE = 40, SC_OBJ_MARK_TIME = 41, SC_OBJ_WARM = 42, SC_OBJ_CHECK = 43,
        SC_OBJ_CHARACTER = 44 /* a player model: a0 / n0 the file (players/<id>.qchr of its pack), a1 / n1 its id (ASCII), a2 / n2 its skin as RGBA pixels, i0 / i1 the skin's width and height. From then on the core draws every
        player who chose it as that character: the host does nothing more */, SC_OBJ_COUNT = 45 };
+// Behind SC_OBJ_COUNT, which stays what released clients were built with.
+enum { SC_OBJ_GIVEN = 45 /* something the page gave the match (CR_PAGE_GIVE): i0 its type, a0 / n0 its files (ScFile rows), a1 / n1 its text, d0 to d7 its numbers, i1 how many; d8 to d10 the player's feet, d11 their view's
+       yaw. Only the core knows what it is. The answer: result and flags; SC_OBJ_NEEDS_IMAGE: see there */ };
+typedef struct ScFile { uint64_t data; uint32_t size; int32_t w, h /* an unpacked image: RGBA pixels, else 0 */, reserved; } ScFile;
 typedef struct ScCharacterFile { int32_t rows[19], image, imageBytes; } ScCharacterFile;   /* the start of a player model file, what a host reads of it: where its skin is (PNG), to unpack it on a worker before SC_OBJ_CHARACTER */
 typedef struct ScObjectIn { uint32_t what; int32_t handle, i[6]; double d[16]; uint64_t a[3]; uint32_t n[3], revision; } ScObjectIn;   /* a: addresses in this process, n: their element counts */
-enum { SC_OBJ_NONE = -1 /* there is no such object (data: why, ASCII) */, SC_OBJ_NEEDS_FILE = -2 /* ask again with the file's bytes */ };
-enum { SC_OBJ_FIRE_CLIP = 1 /* a view weapon with a "fire" clip */ };
+enum { SC_OBJ_NONE = -1 /* there is no such object (data: why, ASCII) */, SC_OBJ_NEEDS_FILE = -2 /* ask again with the file's bytes */,
+       SC_OBJ_NEEDS_IMAGE = -3 /* SC_OBJ_GIVEN: value0 a file's row, value1 / value2 where in it an encoded image (PNG, JPEG) is and its bytes: unpack it on a worker, add it as the next file, ask again */ };
+enum { SC_OBJ_FIRE_CLIP = 1 /* a view weapon with a "fire" clip */, SC_OBJ_HOLD = 2 /* SC_OBJ_GIVEN: value1 1: the view model of weapon value0 is the object `result` from now on; 0: its own again */ };
 enum { SC_CLIPS_UPDATE = 0 /* every frame it is held: d0 seconds, i1 trigger held */, SC_CLIPS_RESTART = 1, SC_CLIPS_FIRED = 2, SC_CLIPS_EMPTIED = 3 /* the trigger pulled with no ammo */ };   /* SC_OBJ_CLIPS i0; the core plays and poses, another handle than the last starts from idle */
 typedef struct ScObject { int32_t result /* a handle or a count */; uint32_t revision, flags, dataCount; uint64_t data; double value[6]; } ScObject;   /* data: SC_OBJ_CHECK: uint32 objects per `what` */
 typedef struct ScPlace { int32_t handle, visible; double position[3], yaw, haloY; } ScPlace;   /* SC_OBJ_PLACE: one shown pickup */
@@ -197,7 +203,7 @@ typedef struct ScSpirv { uint32_t program, vertexWords, fragmentWords, reserved;
 typedef struct ScRedo { uint32_t kind /* SC_IMAGE or SC_SET */, index; } ScRedo;
 
 #ifdef __cplusplus
-static_assert(sizeof(ScObjectIn) == 200 && sizeof(ScObject) == 72 && sizeof(ScPlace) == 48 && sizeof(ScSpirv) == 32, "scene objects");
+static_assert(sizeof(ScObjectIn) == 200 && sizeof(ScObject) == 72 && sizeof(ScPlace) == 48 && sizeof(ScFile) == 24 && sizeof(ScSpirv) == 32, "scene objects");
 static_assert(sizeof(ScHead) == 32 && sizeof(ScImage) == 56 && sizeof(ScSampler) == 28 && sizeof(ScProgram) == 44 && sizeof(ScPipeline) == 64 && sizeof(ScTarget) == 24, "scene rows");
 static_assert(sizeof(ScPass) == 40 && sizeof(ScRow) == 64 && sizeof(ScWorldIn) == 56 && sizeof(ScReadyIn) == 32 && sizeof(ScFrameIn) == 376 && sizeof(ScMinimapIn) == 80 && sizeof(ScDeriveIn) == 32, "scene inputs");
 #endif
@@ -426,7 +432,8 @@ typedef struct CrHubGhost {
 /* ---- The page's match messages (CR_PAGE_INPUT / CR_PAGE_PLAN, step 7): read and checked by the core. The client looks at the route, builds the command line from the rows, in order, out of its OWN options
    and its OWN store, and still applies its own limits to each. */
 enum { CR_PAGE_UNKNOWN = 0 /* refused: error says why */, CR_PAGE_HUB = 1 /* for CR_HUB_OP_PAGE */, CR_PAGE_START = 2, CR_PAGE_STOP = 3, CR_PAGE_RESUME = 4, CR_PAGE_MENU = 5,
-       CR_PAGE_MATCH = 6 /* for the running match, as it is */, CR_PAGE_MATCH_ALWAYS = 7 /* the same, also behind the menu */ };
+       CR_PAGE_MATCH = 6 /* for the running match, as it is */, CR_PAGE_MATCH_ALWAYS = 7 /* the same, also behind the menu */,
+       CR_PAGE_OBJECT = 8 /* for the running match, also behind the menu: what the rows 8 to 11 name, nothing of the message itself. Only for a page whose client said objects: 1 in its "started" answer */ };
 enum {                         /* CrPageRow.what */
   CR_PAGE_FLAG = 1,            /* option */
   CR_PAGE_VALUE = 2,           /* option + value; a = 1: quoted */
@@ -434,7 +441,11 @@ enum {                         /* CrPageRow.what */
   CR_PAGE_FILE = 4,            /* option + "value=<the stored asset (kind, key)>", quoted; skipped when it is not stored */
   CR_PAGE_PACKS = 5,           /* option + every stored asset of this kind whose key, up to a '?', starts with key and ends with value; newest first; those already in the command are skipped */
   CR_PAGE_DATA = 6,            /* option + the client's own file for it, holding value */
-  CR_PAGE_FORWARD = 7          /* not an option: the match gets key + the stored asset's path as JSON text + value instead of the message; the asset is (kind, name) */
+  CR_PAGE_FORWARD = 7          /* not an option: the match gets key + the stored asset's path as JSON text + value instead of the message; the asset is (kind, name) */,
+  CR_PAGE_GIVE = 8,            /* ask SC_OBJ_GIVEN once the files below are read: a = its type, name = its text, key = its numbers (f64 each, at most 8) */
+  CR_PAGE_STORED = 9,          /* its next file: in the stored asset (kind, key) the archive's entry `value`, or with no value the asset itself */
+  CR_PAGE_BYTES = 10,          /* its next file: value = its bytes as base64 text, inside the message itself (not zero-terminated) */
+  CR_PAGE_MOUNT = 11           /* the stored archive (kind, key) joins the match's files, behind those it has */
 };
 typedef struct CrPageText { uint64_t data; uint32_t size, reserved; } CrPageText;   /* also zero-terminated */
 typedef struct CrPageRow { uint32_t what; int32_t a; CrPageText name /* the option */, kind, key, value; } CrPageRow;

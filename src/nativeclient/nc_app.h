@@ -2,7 +2,9 @@
 #pragma once
 #include "nc_vk.h"
 #include "nc_replay.h"
+#include "nc_page_object.h"
 #include <atomic>
+#include <memory>
 #include <string>
 
 #if defined(NC_WINDOWS)
@@ -10,7 +12,7 @@ typedef HWND NativeWindow;
 #else
 struct SDL_Window; union SDL_Event;
 typedef SDL_Window* NativeWindow;
-int appPointerEvent(SDL_Window* window, const SDL_Event& e);   // a mouse event for the HUD, before appOnSdlEvent: as appPointer (an event that is not the mouse's: 0)
+int appPointerEvent(SDL_Window* window, const SDL_Event& e, bool replay = false);   // a mouse event for the HUD, before appOnSdlEvent: as appPointer (an event that is not the mouse's: 0)
 void appOnSdlEvent(const SDL_Event& e);   // the host forwards its keyboard / mouse / focus events (any thread)
 void appInputService();                   // Linux embedded: every host loop pass, on the thread that calls appOnSdlEvent
 bool appCaptureWanted();                  // the native view wants relative mouse mode: the host applies it on its main thread
@@ -40,6 +42,7 @@ bool appCursor();   // the mouse is free (chat / console open, or a clickable el
 void appSetPageHud(const std::string& json);    // embedded: chat lines and the typing line from the page (qrazyNativeHud), any thread
 void appSetSimOut(void (*f)(const char* json));   // embedded: the sim events the page may want for its HUD texts (pickups, deaths, run events ...): {"t": timerMs, "events": [...]}
 int appPointer(int kind, int button, double px, double py, unsigned mods, double notches);   // the free mouse on the HUD, for the core (kind: CR_POINTER_* 0 down, 1 move, 2 up, 3 wheel, 4 left; framebuffer px). 1: on something clickable, a press is not the game's
+void appGive(std::shared_ptr<nc::PageObject> object);   // embedded: something the page gave the running match, also behind the menu; any thread
 void appSimOp(const std::string& json);   // embedded: an op of the page for the running sim (respawn, mode, cmd ...), any thread; applied before the next tick
 bool appTyping();   // a text box (chat / console) is open: the page takes the keyboard
 // The core's text field (chat / team chat / console). Text input reaches it from the host window's thread; the keys come from raw input on the render thread.
@@ -59,7 +62,7 @@ void appCloseReplay(int id = 0);
 void appResetReplay();
 bool appReplayActive();
 bool appReplayHand();
-void appReplayPointer(int phase, double x, double y);  // 0 move, 1 down, 2 up
+void appReplayPointer(int kind, int button, double x, double y, unsigned mods = 0, double wheel = 0);   // as appPointer, but for the replay's copy of the core: all of the free mouse, it says what it means
 void appReplayKey(int action, double seekBy = 0);
 void appReplayTextKey(int scan, bool down, bool repeat);   // the console key, and every key while appTyping()
 // A key (platform scan code), mouse button (1000 + DOM button) or wheel notch (1100 up, 1101 down) the replay has no use for: goes to the page.

@@ -76,7 +76,7 @@ static bool bindReplayCore(void* module, ReplayCore& out) {
         bindSymbol(module, candidate.fx_commands, "qc_rp_fx_commands") &&
         bindSymbol(module, candidate.shots, "qc_rp_shots") &&
         bindSymbol(module, candidate.end, "qc_rp_end") &&
-        bindSymbol(module, candidate.hit, "text_hud_replay_hit") &&
+        bindSymbol(module, candidate.pointer, "text_hud_replay_pointer") &&
         bindSymbol(module, candidate.strip, "text_hud_replay_strip") &&
         bindSymbol(module, candidate.beginTrack, "qc_rp_begin_track") &&
         bindSymbol(module, candidate.reproduces, "qc_rp_reproduces"))) return false;

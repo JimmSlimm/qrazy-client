@@ -37,9 +37,6 @@ struct RenderPreferences {
   CefRefPtr<CefDictionaryValue> VSyncState(int startup=-1) const {
     auto d=CefDictionaryValue::Create();d->SetBool("enabled",vsync);d->SetBool("activeEnabled",startup<0?vsync:startup!=0);d->SetBool("restartRequired",startup>=0&&(startup!=0)!=vsync);d->SetBool("canDisable",true);return d;
   }
-  CefRefPtr<CefDictionaryValue> NativeWindowState(bool active) const {
-    auto d=CefDictionaryValue::Create();d->SetBool("enabled",native_window);d->SetBool("activeEnabled",active);d->SetBool("restartRequired",native_window!=active);return d;
-  }
   CefRefPtr<CefDictionaryValue> BackgroundMaxFpsState() const {
     auto d=CefDictionaryValue::Create();
     d->SetInt("value",background_fps);d->SetInt("minimum",0);

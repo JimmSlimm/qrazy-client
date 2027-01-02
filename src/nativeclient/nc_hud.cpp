@@ -97,9 +97,10 @@ void Hud::Impl::take(const uint8_t* out, uint32_t len) {
   CoreRecordReader r = {out, len, 0}; CoreRecord c;
   while (core_record_next(&r, &c)) {
     if (c.type == CR_HUD_LIST && c.version == 1) { answer = CrHudAnswer{}; memcpy(&answer, c.payload, std::min<size_t>(c.size, sizeof answer)); }
-    else if (c.type == CR_UI_ACTION && c.version == 1) {
+    else if (c.type == CR_UI_ACTION && c.version <= 2) {
       CoreFields f = {c.payload, c.size, 0, 0}; const uint8_t what = core_f8(&f);
       if (what == 1) { const uint32_t element = core_f32(&f); const int32_t index = (int32_t)core_f32(&f); if (!f.bad) tf::pageClick((int)element, index); }
+      else if (what == 3) { const uint32_t element = core_f32(&f); const int32_t index = (int32_t)core_f32(&f); const double value = core_fdouble(&f); if (!f.bad && std::isfinite(value)) tf::pageClick((int)element, index, value); }
       else if (what == 2 && c.size > 1) { const std::string url((const char*)c.payload + 1, c.size - 1); if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) openUrl(url); }   // web addresses only, whatever the core says
     }
   }
@@ -157,6 +158,7 @@ void Hud::logOp(int view, char op, const std::string& text, uint32_t rgba, uint3
   Impl& h = *m; if (!h.ok || view < 0 || view > 1) return; const uint32_t v = (uint32_t)view;
   HudOp(CR_HUD_OP_LOG).u8((uint8_t)view).u8((uint8_t)op).u32(rgba).u32(flags).u32(group).u32(n).str(text); h.send();
 }
+bool Hud::over() const { return (m->answer.flags & CR_HUD_A_OVER) != 0; }
 float Hud::uiScale() const { return m->uiScale; }
 uint32_t Hud::minimapWanted(bool& rotate) const { rotate = (m->answer.minimapFlags & 1u) != 0; return m->answer.minimapWanted; }
 bool Hud::minimapBox(float out[4]) const {
